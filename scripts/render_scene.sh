@@ -64,7 +64,7 @@ BLEND="$OUT/scene.blend"
 if [[ $REBUILD == 1 || ! -f "$BLEND" ]]; then
   say "1/4 build $(basename "$SCENE") ($QUALITY)"
   T=$(now)
-  "$BL" -b --python "$REPO/worldkit/render.py" -- build "$SCENE" "$OUT" "$QUALITY" "${SCENE_ARGS[@]}" \
+  "$BL" -b --python-exit-code 1 --python "$REPO/worldkit/render.py" -- build "$SCENE" "$OUT" "$QUALITY" "${SCENE_ARGS[@]}" \
     > "$OUT/logs/build.log" 2>&1 || { tail -30 "$OUT/logs/build.log"; echo "build failed: $OUT/logs/build.log"; exit 1; }
   grep -E "^(GPU|BUILD|STAGE)" "$OUT/logs/build.log" || true
   echo "build: $(( $(now) - T )) s"
@@ -80,7 +80,7 @@ find "$FRAME_DIR" -maxdepth 1 -type f -size 0 -delete
 
 job() {   # job LOG [extra blender args...] : one render process over the current range
   local log="$1"; shift
-  "$BL" -b -y "$BLEND" --python "$REPO/worldkit/render.py" "$@" -- device $SCALE > "$log" 2>&1
+  "$BL" -b -y "$BLEND" --python-exit-code 1 --python "$REPO/worldkit/render.py" "$@" -- device $SCALE > "$log" 2>&1
 }
 
 # ------------------------------------------------------------------ 2. tune
@@ -93,8 +93,11 @@ if [[ "$JOBS" == auto ]]; then
     for J in 1 2 3 4; do
       P="$OUT/probe/j$J"; rm -rf "$P"; mkdir -p "$P"
       PEAK_FILE="$P/peak"; echo 0 > "$PEAK_FILE"
+      echo 100 > "$P/ramfree"
       ( while :; do m=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1 | tr -d ' ')
-          [[ $m -gt $(cat "$PEAK_FILE") ]] && echo "$m" > "$PEAK_FILE"; sleep 1; done ) &
+          [[ $m -gt $(cat "$PEAK_FILE") ]] && echo "$m" > "$PEAK_FILE"
+          r=$(awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{print int(100*a/t)}' /proc/meminfo)
+          [[ $r -lt $(cat "$P/ramfree") ]] && echo "$r" > "$P/ramfree"; sleep 1; done ) &
       MON=$!
       T=$(date +%s.%N); PIDS=()
       PE=$(( FS + 3 * J - 1 )); PE=$(( PE > FE ? FE : PE ))
@@ -107,10 +110,12 @@ if [[ "$JOBS" == auto ]]; then
       N=$(find "$P" -name 'p_*.png' -size +0 | wc -l)
       PEAK=$(cat "$PEAK_FILE")
       TP=$(python3 -c "print(round(60 * $N / $W, 2))")
-      echo "jobs $J: $N frames in ${W%.*} s → $TP frames/min, VRAM peak $PEAK / $VRAM_TOTAL MiB" | tee -a "$OUT/tune.txt"
+      RAMFREE=$(cat "$P/ramfree")
+      echo "jobs $J: $N frames in ${W%.*} s → $TP frames/min, VRAM peak $PEAK / $VRAM_TOTAL MiB, RAM free min $RAMFREE %" | tee -a "$OUT/tune.txt"
       [[ $OK == 1 ]] || { echo "  (a job failed: $P/job_*.log) → stop"; break; }
       if python3 -c "import sys; sys.exit(0 if $TP > $BEST_TP * 1.08 else 1)"; then BEST=$J; BEST_TP=$TP; else break; fi
       python3 -c "import sys; sys.exit(0 if $PEAK > 0.9 * $VRAM_TOTAL else 1)" && { echo "  VRAM above 90 % → stop"; break; }
+      (( RAMFREE < 20 )) && { echo "  system RAM below 20 % free → stop (each job holds its own copy of the scene)"; break; }
       (( PE >= FE )) && break
     done
     JOBS=$BEST; echo "→ $JOBS parallel job(s)" | tee -a "$OUT/tune.txt"

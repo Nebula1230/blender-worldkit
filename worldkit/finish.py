@@ -157,6 +157,7 @@ def adaptive_subdivision(obj, dicing_rate=1.0):
     if sub is None:
         sub = obj.modifiers.new("adaptive", "SUBSURF")
     sub.subdivision_type = "SIMPLE"
+    sub.levels, sub.render_levels = 0, 1      # Cycles dices it itself; keep Blender's own evaluation light
     if hasattr(obj, "cycles"):
         obj.cycles.use_adaptive_subdivision = True
         obj.cycles.dicing_rate = dicing_rate
