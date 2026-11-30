@@ -93,6 +93,15 @@ Each video is a manifest in `jobs/<name>.json`: its type, its shots (scene scrip
 
 It then renders every shot with `render_scene.sh` and writes `JOB_REPORT.md`, with one line per shot and links to each shot's `REPORT.md`. To change video, change the manifest (or `WORLDKIT_JOB`), never the job.
 
+### A new video
+
+```bash
+python3 scripts/new_video.py alien --shots 8 --seconds 4 --dir /teamspace/studios/this_studio
+cd /teamspace/studios/this_studio/alien && python3 ~/blender-worldkit/scripts/job.py --preview
+```
+
+This creates `alien/job.json` and one scene per shot (`shots/A.py` …), already wired to the GPU presets. Each shot renders a placeholder until you replace its `build_world()` and `camera()`. Keep video folders outside this public repo: the manifest points to them by path. The job finds `./job.json` when run from the video's folder, or `WORLDKIT_JOB=/path/to/alien/job.json` from anywhere.
+
 ### As a Lightning AI Job
 
 Lightning AI **Jobs** (part of the Lightning AI platform, not the PyTorch Lightning library) run a command on a machine you choose, with no terminal kept open. Install the SDK with `pip install lightning-sdk`, then:
