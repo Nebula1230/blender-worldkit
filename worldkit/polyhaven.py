@@ -29,6 +29,7 @@ def _get(url):
 def _fetch(url, dest):
     if not os.path.exists(dest) or os.path.getsize(dest) == 0:
         os.makedirs(os.path.dirname(dest), exist_ok=True)
+        print("GET", os.path.relpath(dest, ROOT), flush=True)
         tmp = dest + ".part"
         with open(tmp, "wb") as fh:
             fh.write(_get(url))

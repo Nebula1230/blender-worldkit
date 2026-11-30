@@ -59,6 +59,7 @@ def build(frame_end=120, cull=False, vertical=False):
     sc.collection.objects.link(path)
     path.data.from_pydata([(-20, -1.6, 0), (20, -1.6, 0), (20, 1.6, 0), (-20, 1.6, 0)], [], [(0, 1, 2, 3)])
     path.hide_render = True
+    print("STAGE scatter sources", round(time.time() - t0, 1), "s", flush=True)
     lod = dict(max_polys=1200) if cull else {}
     grass = ph.model_collection(["grass_medium_01", "grass_medium_02"], "src_grass", **lod)
     stones = ph.model_collection(["namaqualand_stones_01", "stone_01"], "src_stones",
@@ -74,6 +75,7 @@ def build(frame_end=120, cull=False, vertical=False):
     scatter.layer("boulders", ground, boulders, density=0.02, min_distance=4, seed=3, scale=(0.5, 1.4),
                   avoid=path, avoid_distance=3, cull_distance=200 if cull else None)
 
+    print("STAGE props", round(time.time() - t0, 1), "s", flush=True)
     props = bpy.data.collections.new("Props")
     sc.collection.children.link(props)
     for aid, loc, rz in [("wooden_crate_01", (3.2, 2.6, 0), 20), ("wooden_crate_02", (3.9, 3.1, 0), -10),
@@ -83,6 +85,7 @@ def build(frame_end=120, cull=False, vertical=False):
             if o.parent is None:
                 o.location, o.rotation_euler.z = loc, math.radians(rz)
 
+    print("STAGE crowd (11 people, ~5 s each)", round(time.time() - t0, 1), "s", flush=True)
     C = {"walk": crowd.Clip("07_01"), "walk2": crowd.Clip("08_01"), "heavy": crowd.Clip("17_08"),
          "lift": crowd.Clip("26_10", root_motion=False), "scoop": crowd.Clip("02_06", root_motion=False),
          "sweep": crowd.Clip("13_23", root_motion=False), "talkA": crowd.Clip("18_08", root_motion=False),

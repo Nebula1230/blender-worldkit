@@ -4,13 +4,16 @@
 #   scripts/run_all.sh [--out DIR] [--seconds N] [--setup-args "--all"] [--skip-setup]
 #                      [--cpu] [--depth] [--foley "prompt"]
 #
-# 1. setup        GPU found (nvidia-smi) → scripts/gpu_cloud_setup.sh $SETUP_ARGS
+# 1. setup        GPU found (nvidia-smi) → scripts/gpu_cloud_setup.sh (core: Blender, assets, libs)
 #                 otherwise              → scripts/setup.sh --download-blender
+#                 the AI tools in --setup-args (ComfyUI/Wan, MMAudio, TRELLIS.2) install AFTER the
+#                 render (step 4), so you see a result first; a failed AI install doesn't stop the run
 # 2. preview      examples/yard.py preview (360x640) → OUT/preview.mp4
 # 3. final        GPU: Cycles gpu_final 1080x1920 every frame   (yard.py gpu,   reelpost --step 1)
 #                 CPU: Eevee final 720x1280 every 2nd frame     (yard.py after, reelpost --step 2)
 #                 → OUT/final.mp4   (--depth also writes OUT/final/depth/ for the AI realism pass)
-# 4. foley        --foley "prompt" and MMAudio installed → OUT/final_foley.mp4
+# 4. AI tools     GPU + --setup-args → gpu_cloud_setup.sh --skip-apt $SETUP_ARGS
+#    foley        --foley "prompt" and MMAudio installed → OUT/final_foley.mp4
 # 5. report       OUT/REPORT.md: hardware, mode, seconds per frame, timings, outputs
 #
 # Defaults: OUT=./out, 2 seconds of animation. BLENDER=/path overrides the Blender binary.
@@ -26,7 +29,7 @@ while [[ $# -gt 0 ]]; do
     --cpu) FORCE_CPU=1; shift;;
     --depth) DEPTH=1; shift;;
     --foley) FOLEY="$2"; shift 2;;
-    -h|--help) sed -n 2,19p "$0"; exit 0;;
+    -h|--help) sed -n 2,22p "$0"; exit 0;;
     *) echo "unknown option $1"; exit 2;;
   esac
 done
@@ -39,8 +42,7 @@ HAS_NVIDIA=0; command -v nvidia-smi >/dev/null && nvidia-smi >/dev/null 2>&1 && 
 if [[ $SKIP_SETUP == 0 ]]; then
   say "1/5 setup"
   if [[ $HAS_NVIDIA == 1 && $FORCE_CPU == 0 ]]; then
-    # shellcheck disable=SC2086
-    "$REPO/scripts/gpu_cloud_setup.sh" $SETUP_ARGS
+    "$REPO/scripts/gpu_cloud_setup.sh"
   elif [[ -n "${BLENDER:-}" ]]; then
     "$REPO/scripts/setup.sh" --blender "$BLENDER"
   else
@@ -63,7 +65,7 @@ fi
 if [[ "$GPU" != "None" ]]; then MODE=gpu; STEP=1; else MODE=after; STEP=2; fi
 echo "Render mode: $MODE  (Cycles GPU: $GPU)"
 
-blog() { grep -E "^(BUILD|FRAME|STATS)|Error|Traceback" | grep -v blenderkit || true; }
+blog() { grep --line-buffered -E "^(GET|STAGE|BUILD|FRAME|STATS)|Error|Traceback" | grep --line-buffered -v blenderkit || true; }
 
 # ------------------------------------------------------------------ 2. preview
 say "2/5 preview (360x640, a few frames)"
@@ -82,7 +84,15 @@ T=$(now)
 python3 "$REPO/post/reelpost.py" "$OUT/final/frames" "$OUT/final.mp4" --step "$STEP"
 T_POST=$(( $(now) - T ))
 
-# ------------------------------------------------------------------ 4. foley
+# ------------------------------------------------------------------ 4. AI tools + foley
+T_AI=0
+if [[ $SKIP_SETUP == 0 && $HAS_NVIDIA == 1 && $FORCE_CPU == 0 && -n "$SETUP_ARGS" ]]; then
+  say "4/5 AI tools ($SETUP_ARGS) — the render is already done: $OUT/final.mp4"
+  T=$(now)
+  # shellcheck disable=SC2086
+  "$REPO/scripts/gpu_cloud_setup.sh" --skip-apt $SETUP_ARGS || echo "WARN AI tool install failed (see above); render outputs are fine"
+  T_AI=$(( $(now) - T ))
+fi
 T_FOLEY=0
 if [[ -n "$FOLEY" ]]; then
   say "4/5 foley (MMAudio)"
@@ -123,6 +133,7 @@ MIN_RENDER=$(python3 -c "print(f'{$AVG*1440/$STEP/3600:.1f}')")
   echo "| Final render wall time | ${T_RENDER} s (includes ~1-2 min scene build) |"
   echo "| Per **final** frame | **${PER_FINAL} s** |"
   echo "| Post (reelpost) | ${T_POST} s for ${SECONDS_OF_VIDEO} s of video |"
+  echo "| AI tools install | ${T_AI} s |"
   echo "| Foley | ${T_FOLEY} s |"
   echo "| Projected 1-minute reel (render only) | **${MIN_RENDER} h** |"
   echo

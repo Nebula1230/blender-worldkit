@@ -26,7 +26,7 @@ git clone https://github.com/Nebula1230/blender-worldkit && cd blender-worldkit
 scripts/run_all.sh --setup-args "--all" --depth --foley "street ambience, footsteps"
 ```
 
-`run_all.sh` installs, detects the GPU, renders the test scene with Cycles (`gpu_final`), finishes it, runs AI foley and writes `out/REPORT.md` with real timings for your machine. To install only:
+`run_all.sh` installs the core, detects the GPU, renders the test scene with Cycles (`gpu_final`) and finishes it, **then** installs the AI tools from `--setup-args` (so you see a render first; a failed AI install does not stop the run), runs AI foley and writes `out/REPORT.md` with real timings for your machine. To install only:
 
 | `gpu_cloud_setup.sh` flag | Installs | Size |
 |---|---|---|
