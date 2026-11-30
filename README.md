@@ -76,6 +76,23 @@ scripts/render_scene.sh worldkit/examples/yard.py --quality gpu_final --jobs aut
 
 The command doesn't need a terminal session and resumes where it stopped: it reuses the saved scene and skips finished frames. That makes it a good fit for a background job on a rented GPU, including cheaper interruptible machines.
 
+### One fixed command: the job finds the video
+
+```bash
+python3 scripts/job.py              # final quality
+python3 scripts/job.py --preview    # a few stills per shot, preview quality
+python3 scripts/job.py --plan       # print what would run, render nothing
+python3 scripts/job.py --list       # available videos
+```
+
+Each video is a manifest in `jobs/<name>.json`: its type, its shots (scene script, frames, arguments), the quality for preview and final, the output folder, and an optional finishing command. `scripts/job.py` detects which one to render, in this order:
+1. a path given on the command line
+2. `$WORLDKIT_JOB` (a path, or a name such as `WORLDKIT_JOB=yard_test`)
+3. `./job.json`
+4. `jobs/active.json` (a symlink to the manifest you want next; today `yard_test.json`)
+
+It then renders every shot with `render_scene.sh` and writes `JOB_REPORT.md`, with one line per shot and links to each shot's `REPORT.md`. To change video, change the manifest (or `WORLDKIT_JOB`), never the job.
+
 ### As a Lightning AI Job
 
 Lightning AI **Jobs** (part of the Lightning AI platform, not the PyTorch Lightning library) run a command on a machine you choose, with no terminal kept open. Install the SDK with `pip install lightning-sdk`, then:
@@ -84,16 +101,17 @@ Lightning AI **Jobs** (part of the Lightning AI platform, not the PyTorch Lightn
 from lightning_sdk import Job, Machine
 
 job = Job.run(
-    name="yard-gpu-test",
+    name="worldkit-render",
     machine=Machine.L4,          # the GPU you use; check the exact name in your SDK version
     command="cd /teamspace/studios/this_studio/blender-worldkit && "
-            "scripts/render_scene.sh worldkit/examples/yard.py --quality gpu_final --jobs auto "
-            "--out /teamspace/studios/this_studio/out/yard -- --crowd 300 --haze --end 48",
+            "WORLDKIT_OUT_ROOT=/teamspace/studios/this_studio python3 scripts/job.py",
     interruptible=True,          # cheaper; if the machine is reclaimed, run the job again: it resumes
 )
 job.wait()
 print(job.status)
 ```
+
+The command never changes: `jobs/active.json` (or a `WORLDKIT_JOB=name` prefix) decides what is rendered. `WORLDKIT_OUT_ROOT` puts the output in persistent storage.
 
 Before you rely on it:
 

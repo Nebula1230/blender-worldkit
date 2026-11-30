@@ -2,7 +2,7 @@
 # Render any worldkit scene at full GPU throughput: build once, render with N self-balancing jobs.
 #
 #   scripts/render_scene.sh SCENE.py [--out DIR] [--quality gpu_final|gpu_max|gpu_hero|gpu_preview|final|preview]
-#                           [--frames A-B] [--jobs N|auto] [--scale PCT] [--rebuild] [--cpu] [-- scene args...]
+#                           [--frames A-B] [--every N] [--jobs N|auto] [--scale PCT] [--rebuild] [--cpu] [-- scene args...]
 #
 # 1. build     SCENE.py's build(quality, args) runs ONCE → OUT/scene.blend (+ scene.json, build.log).
 #              Reused on the next run unless --rebuild (resume after a crash costs nothing).
@@ -14,13 +14,14 @@
 # 4. report    OUT/REPORT.md: GPU, jobs, seconds per frame (per job and throughput), GPU utilisation,
 #              VRAM peak, missing frames. OUT/gpu_log.csv: nvidia-smi every 2 s.
 #
+# --every N    render every Nth frame only (preview stills across a shot).
 # --cpu        allow a gpu_* scene on the CPU (WORLDKIT_ALLOW_CPU=1): laptop tests, with --scale 25.
 # BLENDER=/path overrides the Blender binary; WORLDKIT_FRAME_PATTERN overrides OUT/frames/f_####.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ $# -ge 1 && "$1" != -* ]] || { sed -n 2,22p "$0"; exit 2; }
 SCENE="$(realpath "$1")"; shift
-OUT="$PWD/out/$(basename "$SCENE" .py)"; QUALITY=gpu_final; FRAMES=""; JOBS=auto; SCALE=""; REBUILD=0
+OUT="$PWD/out/$(basename "$SCENE" .py)"; QUALITY=gpu_final; FRAMES=""; JOBS=auto; SCALE=""; REBUILD=0; EVERY=1
 SCENE_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,6 +30,7 @@ while [[ $# -gt 0 ]]; do
     --frames) FRAMES="$2"; shift 2;;
     --jobs) JOBS="$2"; shift 2;;
     --scale) SCALE="$2"; shift 2;;
+    --every) EVERY="$2"; shift 2;;
     --rebuild) REBUILD=1; shift;;
     --cpu) export WORLDKIT_ALLOW_CPU=1; shift;;
     --) shift; SCENE_ARGS=("$@"); break;;
@@ -119,7 +121,7 @@ fi
 say "3/4 render frames $FS-$FE with $JOBS job(s) → $FRAME_DIR"
 T_RENDER0=$(now); PIDS=()
 for (( k = 0; k < JOBS; k++ )); do
-  job "$OUT/logs/job_$k.log" -s "$FS" -e "$FE" -a & PIDS+=($!)
+  job "$OUT/logs/job_$k.log" -s "$FS" -e "$FE" -j "$EVERY" -a & PIDS+=($!)
   sleep 3   # stagger: the jobs don't race for the same first frame
 done
 FAIL=0; for p in "${PIDS[@]}"; do wait "$p" || FAIL=1; done
@@ -127,13 +129,13 @@ T_RENDER=$(( $(now) - T_RENDER0 ))
 
 # ------------------------------------------------------------------ 4. report
 say "4/4 report"
-python3 - "$OUT" "$FS" "$FE" "$JOBS" "$T_RENDER" "$QUALITY" "$HAS_NVIDIA" "$(( $(now) - T0 ))" "$SCALE" <<'PY'
+python3 - "$OUT" "$FS" "$FE" "$JOBS" "$T_RENDER" "$QUALITY" "$HAS_NVIDIA" "$(( $(now) - T0 ))" "$SCALE" "$EVERY" <<'PY'
 import csv, glob, json, os, re, sys
-out, fs, fe, jobs, t_render, quality, has_gpu, total, scale = sys.argv[1:]
+out, fs, fe, jobs, t_render, quality, has_gpu, total, scale, every = sys.argv[1:]
 fs, fe, jobs, t_render = int(fs), int(fe), int(jobs), int(t_render)
 meta = json.load(open(os.path.join(out, "scene.json")))
 frame_dir = os.path.dirname(meta["pattern"])
-step = meta.get("frame_step", 1) or 1
+step = int(every) if int(every) > 1 else (meta.get("frame_step", 1) or 1)
 want = list(range(fs, fe + 1, step))
 pref = os.path.basename(meta["pattern"]).split("#")[0]
 digits = os.path.basename(meta["pattern"]).count("#")
