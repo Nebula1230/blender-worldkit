@@ -1,6 +1,11 @@
 """worldkit test scene: a populated outdoor work yard (not a reel shot).
 
     blender -b --python worldkit/examples/yard.py -- OUT_DIR MODE [START END]
+    scripts/render_scene.sh worldkit/examples/yard.py --quality gpu_final [-- --crowd 300 --haze]
+
+The second form uses the generic build-once / N-jobs pipeline (worldkit/render.py): build()
+below. --crowd N adds N instanced background people (crowd.agents + crowd.instance), --haze a
+path-traced haze volume (volumes.haze_box): both exercise the GPU-scale paths.
 
 MODE:
   gpu     Cycles on the GPU: finish.render_preset("gpu_final") (1080x1920, every frame), same look;
@@ -21,10 +26,10 @@ import time
 import bpy
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from worldkit import crowd, finish, polyhaven as ph, scatter  # noqa: E402
+from worldkit import crowd, finish, polyhaven as ph, scatter, volumes  # noqa: E402
 
 
-def build(frame_end=120, cull=False, vertical=False):
+def build_world(frame_end=120, cull=False, vertical=False, crowd_n=0, haze=False):
     t0 = time.time()
     bpy.ops.wm.read_factory_settings(use_empty=True)
     sc = bpy.context.scene
@@ -96,6 +101,21 @@ def build(frame_end=120, cull=False, vertical=False):
                   (3.0, 3.6, 200, "lift"), (2.3, 2.2, 160, "scoop"), (-2.0, 3.5, 30, "sweep"),
                   (-4.5, -3.2, 0, "talkA"), (-4.5, -4.4, 180, "talkB"), (0.5, -3.0, 210, "point")]
     crowd.populate(placements, C, frame_end=frame_end, seed=7, ground=ground)
+    if crowd_n:   # background crowd: instanced agents on a ring 14-19 m out
+        import random
+        print(f"STAGE instanced crowd ({crowd_n} people from a 3x2x3 agent library)", round(time.time() - t0, 1), "s", flush=True)
+        lib = crowd.agents({"walk": C["walk"], "lift": C["lift"]}, n_bodies=3, phases=3,
+                           frame_end=frame_end, seed=11)
+        rng = random.Random(5)
+        ring = []
+        for _ in range(crowd_n):
+            a = rng.uniform(0, 2 * math.pi)
+            r = rng.uniform(14, 19)
+            ring.append((r * math.cos(a), r * math.sin(a), math.degrees(a) + 90 + rng.uniform(-20, 20),
+                         rng.choice(("walk", "lift", "lift"))))
+        crowd.instance(ring, lib, seed=6, ground=ground)
+    if haze:
+        volumes.haze_box("yard_haze", (-20, 20, -20, 20, 0, 12), density=0.02, falloff_height=4)
 
     sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", "SUN"))
     sc.collection.objects.link(sun)
@@ -105,13 +125,26 @@ def build(frame_end=120, cull=False, vertical=False):
     return sc, cam
 
 
+def build(quality, args):
+    """worldkit/render.py contract: build + finish for `quality`, return the scene."""
+    crowd_n = int(args[args.index("--crowd") + 1]) if "--crowd" in args else 0
+    end = int(args[args.index("--end") + 1]) if "--end" in args else 48
+    sc, cam = build_world(frame_end=max(end, 120), cull=True, vertical=True, crowd_n=crowd_n, haze="--haze" in args)
+    sc.frame_start, sc.frame_end = 1, end
+    finish.render_preset(sc, quality)
+    finish.handheld(cam, "INVESTIGATION", influence=0.45)
+    finish.look(sc, haze=0.35, haze_color=(0.80, 0.76, 0.70), haze_start=4, haze_depth=60,
+                bloom=0.3, dispersion=0.012)
+    return sc
+
+
 def main():
     args = sys.argv[sys.argv.index("--") + 1:]
     out, mode = args[0], args[1]
     start, end = (int(args[2]), int(args[3])) if len(args) > 3 else (1, 48)
     os.makedirs(os.path.join(out, "frames"), exist_ok=True)
     after = mode in ("after", "preview", "gpu")
-    sc, cam = build(frame_end=max(end, 120), cull=after, vertical=after)
+    sc, cam = build_world(frame_end=max(end, 120), cull=after, vertical=after)
     if after:
         finish.render_preset(sc, {"after": "final", "preview": "preview", "gpu": "gpu_final"}[mode])
         finish.handheld(cam, "INVESTIGATION", influence=0.45)

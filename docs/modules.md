@@ -118,3 +118,33 @@ blender -b --python worldkit/examples/yard.py -- OUT_DIR MODE [START END]
 ```
 
 Modes: `before` (old settings, for comparison), `after` (CPU pipeline), `preview`, `gpu` (Cycles `gpu_final`). `WORLDKIT_DEPTH=1` also writes `OUT_DIR/depth/`. Writes `OUT_DIR/frames/####.png` and `OUT_DIR/stats.json` (average seconds per frame). `build()` can be imported to reuse the scene.
+
+## crowd at GPU scale: instanced agents
+
+```python
+lib = crowd.agents({"walk": crowd.Clip("07_01"), "lift": crowd.Clip("26_10", root_motion=False)},
+                   n_bodies=6, phases=4, frame_end=240, seed=1, spec=None)
+crowd.instance([(x, y, yaw_deg, "walk"), ...], lib, seed=2, ground=terrain)
+```
+
+- `populate()` builds one MPFB character per person (~5 s, ~30 MB). `agents()` builds only `n_bodies` characters, then makes shallow copies (new armature, shared mesh data) for every clip × phase and bakes each one: a library of `n_bodies × clips × phases` animated agents.
+- `instance()` places collection-instance empties, each showing a random agent of its clip. Cycles keeps one BVH per agent and instances are nearly free, so thousands of people cost about as much as the library. Neighbours pick different bodies and phases, so nobody moves in sync.
+- The library collections are not linked to the scene: they only render through instances. Root-motion clips walk away from each instance's origin along its yaw.
+- Use full `populate()` people (with `subdiv=True`) near the camera, instanced agents beyond ~20 m.
+
+## volumes: path-traced atmosphere
+
+```python
+volumes.haze_box("valley", (x0, x1, y0, y1, z0, z1), density=0.003, falloff_height=25)
+volumes.shaft_box("pit_air", bounds, density=0.012)      # sunlight through it draws shafts
+volumes.dust_plume("runners", (x, y, 0), radius=3, height=2.5)
+volumes.river_mist("dawn_mist", bounds)
+volumes.set_quality(0.0)                                 # drop them for quick previews
+```
+
+Bounded boxes with a Principled Volume (density per metre, forward scattering, optional noise and height falloff), no shadows of their own. They need `cycles.volume_bounces >= 1` (all `gpu_*` presets).
+
+## gpu and render: guard rails and the build-once pipeline
+
+- `gpu.require_gpu()` enables the best Cycles backend or raises; `gpu.nvidia_info()` returns card, VRAM and driver.
+- `render.py` is the in-Blender half of `scripts/render_scene.sh`: `build` imports a scene module and saves `scene.blend` (placeholders on, overwrite off) plus `scene.json`; `device` re-enables the GPU in each render job (device choice is a user preference, not saved in the `.blend`). See [gpu.md](gpu.md).

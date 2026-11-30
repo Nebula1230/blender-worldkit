@@ -46,14 +46,34 @@ The script prints which Cycles backend it found (`OPTIX` on RTX cards). Copy you
 
 ```python
 from worldkit import finish
-finish.render_preset(scene, "gpu_preview")   # 540×960, Cycles GPU, 32 spp
-finish.render_preset(scene, "gpu_final")     # 1080×1920, every frame, 128 spp, full GI, 12 bounces
-finish.render_preset(scene, "gpu_hero")      # 2160×3840, 256 spp
+finish.render_preset(scene, "gpu_preview")   # 540×960, noise 0.10, 1 volume bounce
+finish.render_preset(scene, "gpu_final")     # 1080×1920, noise 0.03, 12 bounces, 1 volume bounce
+finish.render_preset(scene, "gpu_hero")      # 2160×3840, noise 0.02, 2 volume bounces
+finish.render_preset(scene, "gpu_max", displacement=True)   # 1080×1920, noise 0.01, 16 bounces,
+                                                            # 2 volume bounces, true displacement
+finish.adaptive_subdivision(terrain)         # micro-displacement on this object (with displacement=True)
 ```
 
-`enable_gpu()` picks OPTIX → CUDA → HIP → oneAPI → Metal and enables only that backend's devices; if none is found it falls back to the CPU and prints nothing (check the `[finish] Cycles on …` log line). OIDN denoising is GPU-accelerated on RTX in Blender 4.x.
+- **No silent CPU fallback.** A `gpu_*` preset calls `worldkit.gpu.require_gpu()`, which raises if Cycles finds no OptiX/CUDA/HIP/oneAPI/Metal device and prints a `GPU {...}` line (backend, card, VRAM, driver). Set `WORLDKIT_ALLOW_CPU=1` (or `render_scene.sh --cpu`) to run a GPU scene on a laptop on purpose.
+- Sample counts are ceilings: adaptive sampling stops each pixel at the preset's noise threshold, and OIDN (on the GPU, with albedo + normal passes) cleans the rest. Glossy filtering is on and caustics are off, so sun glints don't make fireflies.
+- **Volumes** (`worldkit.volumes`: haze boxes, dust plumes, sun-shaft boxes, river mist) need ≥ 1 volume bounce, which every `gpu_*` preset has. Never use a world volume outdoors.
 
-**Keep the GPU busy.** Between frames Blender works on the CPU (animation, scatter, motion blur, saving the PNG), and Blender 4.5 runs the compositor and the OIDN denoiser on the CPU unless told otherwise; the first GPU run showed the GPU idle ~90% of the time at 2.8 GB of VRAM. The `gpu_*` presets now set `render.compositor_device = "GPU"` and `cycles.denoising_use_gpu = True`, and `run_all.sh --jobs N` renders N slices of the frames in parallel on the same GPU (default: one job per 4 CPU threads, max 4). Watch `nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv -l 2` during the final render: aim for >80%.
+### Render any scene at full throughput: `scripts/render_scene.sh`
+
+```bash
+scripts/render_scene.sh my_scene.py --quality gpu_final --jobs auto [--frames 1-240] [-- scene args]
+```
+
+A scene module defines `build(quality, args)` and returns the finished scene (see `worldkit/render.py`; `examples/yard.py` is one). Then:
+
+1. **Build once.** The scene is built a single time and saved as `OUT/scene.blend`. A re-run reuses it (`--rebuild` to rebuild), so resuming after a crash costs nothing.
+2. **Tune.** `--jobs auto` renders 3 probe frames per job with 1, 2, 3, 4 parallel Blender processes and keeps the count with the best frames per minute that stays under 90 % VRAM (`OUT/tune.txt`). Parallel jobs fill the gaps while one job's CPU prepares its next frame.
+3. **Render.** Every job opens the same `.blend` and walks the whole frame range; each frame is claimed with a placeholder file, so jobs balance themselves and no frame renders twice. Empty placeholders from a crashed run are deleted first, so the next run resumes.
+4. **Report.** `OUT/REPORT.md` (seconds per frame per job and overall throughput, mean/max GPU utilisation, VRAM peak, missing frames) and `OUT/gpu_log.csv` (`nvidia-smi` every 2 s).
+
+Test it on a laptop: `scripts/render_scene.sh worldkit/examples/yard.py --quality gpu_preview --cpu --scale 20 --frames 1-2`.
+
+**Keep the GPU busy.** Between frames Blender works on the CPU (animation, scatter, motion blur, saving the PNG); the first GPU run showed the GPU idle ~90 % of the time at 2.8 GB of VRAM. The presets run the compositor and OIDN on the GPU, and `render_scene.sh` adds parallel jobs. Aim for > 80 % mean utilisation in `REPORT.md`.
 
 Then finish without interpolation:
 
