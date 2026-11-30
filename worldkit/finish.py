@@ -112,7 +112,7 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
             gpu = gpu_mod.require_gpu()
         c.device = "GPU" if gpu else "CPU"
         if gpu:
-            print("[finish] Cycles on", gpu[0], gpu[1])
+            print("[finish] Cycles on", gpu.get("backend"), ", ".join(gpu.get("devices") or []), flush=True)
             # Both default to the CPU in 4.5: at 1080x1920 the compositor (haze, bloom, lens)
             # and OIDN then leave the GPU idle for most of each frame.
             if hasattr(r, "compositor_device"):
