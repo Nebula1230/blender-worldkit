@@ -3,6 +3,8 @@
     blender -b --python worldkit/examples/yard.py -- OUT_DIR MODE [START END]
 
 MODE:
+  gpu     Cycles on the GPU: finish.render_preset("gpu_final") (1080x1920, every frame), same look;
+          run post/reelpost.py with --step 1
   before  the first smoke test settings: Eevee defaults, 1280x720, every frame, no finish
   after   CPU pipeline: finish.render_preset("final") (720x1280, every 2nd frame, tuned Eevee),
           scatter camera culling, handheld camera, haze + bloom + dispersion;
@@ -105,13 +107,15 @@ def main():
     out, mode = args[0], args[1]
     start, end = (int(args[2]), int(args[3])) if len(args) > 3 else (1, 48)
     os.makedirs(os.path.join(out, "frames"), exist_ok=True)
-    after = mode in ("after", "preview")
+    after = mode in ("after", "preview", "gpu")
     sc, cam = build(frame_end=max(end, 120), cull=after, vertical=after)
     if after:
-        finish.render_preset(sc, "final" if mode == "after" else "preview")
+        finish.render_preset(sc, {"after": "final", "preview": "preview", "gpu": "gpu_final"}[mode])
         finish.handheld(cam, "INVESTIGATION", influence=0.45)
         finish.look(sc, haze=0.35, haze_color=(0.80, 0.76, 0.70), haze_start=4, haze_depth=60,
                     bloom=0.3, dispersion=0.012)
+        if os.environ.get("WORLDKIT_DEPTH") == "1":   # control video for the AI realism pass
+            finish.export_depth(sc, os.path.join(out, "depth"), near=0.5, far=25)
     else:
         sc.render.engine = "BLENDER_EEVEE_NEXT"
         sc.render.resolution_x, sc.render.resolution_y = 1280, 720

@@ -15,16 +15,27 @@ worldkit/          Blender-side Python package (runs inside `blender -b --python
   config.py        paths (env vars, defaults inside the repo)
   examples/yard.py integration test scene + before/after benchmark
 post/reelpost.py   frames → finished mp4: RIFE in-betweens, upscale, grade, vignette, grain
+post/foley.py      AI sound effects from the picture (MMAudio, GPU) muxed into the mp4
+scripts/run_all.sh ONE COMMAND: install → preview → final render (GPU or CPU) → post → report
 scripts/setup.sh   installs extensions, asset packs, mocap clips, RIFE, ffmpeg
-scripts/gpu_cloud_setup.sh   same on a rented Linux GPU box + GPU check (+ optional ComfyUI)
+scripts/gpu_cloud_setup.sh   same on a rented GPU box + ComfyUI/Wan VACE, MMAudio, TRELLIS.2
 docs/              how it works, CPU pipeline, GPU guide, assets & licences, pitfalls
 claude-skill/      SKILL.md to drop into a Claude Code project (.claude/skills/populated-worlds)
 ```
 
 ## Quick start
 
+One command does everything (installs, renders the test scene on the GPU if there is one, otherwise on the CPU, finishes it to mp4 and writes `out/REPORT.md` with the timings):
+
 ```bash
-git clone <this repo> && cd blender-worldkit
+git clone https://github.com/Nebula1230/blender-worldkit && cd blender-worldkit
+scripts/run_all.sh                                   # laptop or GPU machine, core install
+scripts/run_all.sh --setup-args "--all" --depth --foley "busy yard, footsteps, wind"   # GPU: + AI tools
+```
+
+Step by step:
+
+```bash
 scripts/setup.sh --download-blender          # or: --blender /path/to/blender (4.5 LTS)
 BL=tools/blender/blender
 
@@ -60,7 +71,7 @@ finish.look(scene, haze=0.35, bloom=0.3, dispersion=0.012)
 | Setting | Time per final frame | 1-minute reel (1,440 frames) |
 |---|---|---|
 | Before: Eevee defaults, 1280×720, every frame, full-detail scatter | 546 s | ~9 days |
-| After: CPU pipeline (720×1280, every 2nd frame + RIFE, LOD + culling) | **12.8 s** (+ post) | **~5 h render + ~35 min post** |
+| After: CPU pipeline (720×1280, every 2nd frame + RIFE, LOD + culling) | **12.8 s** busy machine / **6.8 s** quieter (+ post) | **~2.7–5 h render + ~35 min post** |
 | Estimate: rented RTX 4090, Cycles 1080×1920 every frame | ~10–20 s at much higher quality | ~2.5–5 h, ≈ $1–3 |
 
 The CPU numbers were measured while other heavy jobs shared the machine; a quiet machine should be faster. The GPU row is an estimate, see [docs/gpu.md](docs/gpu.md).

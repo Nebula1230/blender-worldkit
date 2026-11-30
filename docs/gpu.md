@@ -22,10 +22,23 @@ Recommended: a rented **RTX 4090 (24 GB)**. Enough VRAM for Cycles scenes with c
 ## Setup on a rented Linux GPU machine
 
 ```bash
-git clone <this repo> && cd blender-worldkit
-scripts/gpu_cloud_setup.sh                 # deps, Blender 4.5 LTS, extensions, packs, clips, GPU check
-scripts/gpu_cloud_setup.sh --with-comfyui  # + ComfyUI for the AI passes (large downloads)
+git clone https://github.com/Nebula1230/blender-worldkit && cd blender-worldkit
+scripts/run_all.sh --setup-args "--all" --depth --foley "street ambience, footsteps"
 ```
+
+`run_all.sh` installs, detects the GPU, renders the test scene with Cycles (`gpu_final`), finishes it, runs AI foley and writes `out/REPORT.md` with real timings for your machine. To install only:
+
+| `gpu_cloud_setup.sh` flag | Installs | Size |
+|---|---|---|
+| (none) | system libs, Blender 4.5 LTS, extensions, MakeHuman packs, CMU clips, RIFE, ffmpeg, GPU check | ~1 GB |
+| `--with-comfyui` | ComfyUI + Manager + VideoHelperSuite, PyTorch matched to the driver | ~6 GB |
+| `--with-wan` | + Wan 2.1 VACE 1.3B, umt5-xxl fp8, Wan VAE (Comfy-Org repackaged) | ~10 GB |
+| `--with-wan-14b` | + Wan 2.1 VACE 14B fp16 | ~35 GB |
+| `--with-mmaudio` | MMAudio (foley) | ~5 GB + weights on first run |
+| `--with-trellis` | TRELLIS.2 via its own conda setup (needs ≥ 24 GB VRAM and a CUDA 12.4 toolkit image) | ~15 GB |
+| `--all` | comfyui + wan 1.3B + mmaudio (+ trellis when VRAM ≥ 24 GB) | |
+
+Pick a Docker template that exposes the full driver (`NVIDIA_DRIVER_CAPABILITIES=all`): without it Eevee and RIFE can't use the GPU (Cycles still can).
 
 The script prints which Cycles backend it found (`OPTIX` on RTX cards). Copy your scene scripts and `data/polyhaven` cache across (`rsync -avz data/ host:blender-worldkit/data/`) to avoid re-downloading assets.
 
@@ -69,13 +82,15 @@ Idea: render the shot quickly in Blender (layout, camera move, people, light), e
 
 - **Reference setups:** [blender-wan-6gb](https://github.com/arasarkan/blender-wan-6gb) (Blender's exact depth pass → Wan 2.1 VACE 1.3B; 6 GB VRAM; Wan at 16 fps + RIFE to 24 fps; warns that a badly set depth range makes Wan invent stripes and noise) and [blender-unreal-comfyui-workflows](https://github.com/mcanozkulekci/blender-unreal-comfyui-workflows) (Wan 2.2 VACE-Fun + Depth Anything 3 + DWPose for people + a Flux reference frame; 16 GB).
 - **Official docs:** [ComfyUI Wan VACE video-to-video](https://docs.comfy.org/tutorials/video/wan/vace).
-- **Blender side:** enable `view_layer.use_pass_z` (or Mist, normalised 0–1 over the shot's real depth range, constant per shot), render it as a separate 16-bit PNG sequence, match aspect ratio and frame rate to the workflow.
+- **Blender side:** `finish.export_depth(scene, out_dir, near, far)` (or `WORLDKIT_DEPTH=1` / `run_all.sh --depth`) writes a 16-bit PNG depth sequence, near = white, from the mist pass with a constant range per shot. Match aspect ratio and frame rate to the workflow.
+- **ComfyUI side:** start it (`tools/ComfyUI/.venv/bin/python tools/ComfyUI/main.py --listen 127.0.0.1`), open it through an SSH tunnel, load Workflow → Browse Templates → Video → Wan VACE, feed the depth sequence as the control video and one graded beauty frame as the reference image. This step stays manual: workflows change with every ComfyUI/Wan release.
 - **Use it for** organic scenes (people, nature, streets). **Avoid it for** precise engineering mechanisms, text, diagrams and anything that must stay physically exact: details drift and flicker between chunks, and every "fact" it invents is unlabelled stylisation.
 
 ## AI sound from the picture (foley)
 
 - **[MMAudio](https://arxiv.org/pdf/2412.15322)** (open source): synchronised sound effects from video, optional text prompt. Fast on a GPU (seconds per 8 s clip).
 - **[HunyuanVideo-Foley](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley)** (open weights): stronger on several published metrics; XXL needs ~20 GB VRAM, ~12 GB with offloading.
+- `post/foley.py IN.mp4 OUT.mp4 --prompt "…" [--voice narration.wav]` cuts the clip into MMAudio's 8 s windows, generates and joins the audio, mixes it under the voice (−14 dB by default) and muxes the mp4.
 - Narration stays on **Kokoro** (Apache-2.0, runs on CPU).
 - Mix: voice on top, foley −12 to −18 dB under it, music bed lower; `reelpost.py --audio mix.wav` muxes the final track.
 

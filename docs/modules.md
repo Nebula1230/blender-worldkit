@@ -81,6 +81,7 @@ finish.enable_gpu()                       # → ("OPTIX", ["NVIDIA GeForce RTX 4
 finish.handheld(cam, kind="INVESTIGATION", influence=0.5, scale=1.0, speed=1.0)
 finish.look(scene, haze=0.0, haze_color=(...), haze_start=5, haze_depth=120, bloom=0.0,
             dispersion=0.0, distortion=0.0, exposure=0.0)
+finish.export_depth(scene, out_dir, near=0.5, far=60.0)   # 16-bit depth PNGs for the AI pass
 ```
 
 | Preset | Resolution | Frame step | Engine (default) | Samples |
@@ -116,4 +117,4 @@ For GPU renders at full frame rate use `--step 1` (no interpolation).
 blender -b --python worldkit/examples/yard.py -- OUT_DIR MODE [START END]
 ```
 
-Modes: `before` (old settings, for comparison), `after` (CPU pipeline), `preview`. Writes `OUT_DIR/frames/####.png` and `OUT_DIR/stats.json` (average seconds per frame). `build()` can be imported to reuse the scene.
+Modes: `before` (old settings, for comparison), `after` (CPU pipeline), `preview`, `gpu` (Cycles `gpu_final`). `WORLDKIT_DEPTH=1` also writes `OUT_DIR/depth/`. Writes `OUT_DIR/frames/####.png` and `OUT_DIR/stats.json` (average seconds per frame). `build()` can be imported to reuse the scene.

@@ -35,6 +35,8 @@ Work in three passes per shot:
 
 A 1-minute reel ≈ 720 rendered frames × 25.6 s ≈ **5 h**, plus ~35 min of post: one overnight run.
 
+Second measurement (`scripts/run_all.sh --cpu`, same scene, fewer competing jobs on the machine): **13.5 s per rendered frame = 6.8 s per final frame**, projecting ~2.7 h of rendering for a 1-minute reel. The machine's load matters as much as the settings.
+
 Where the time went: scatter was 20 of 22 s on a preview frame. 1,900 scattered stones at 5k–54k faces each was about 38 M polygons. Decimating sources to 400–1,200 faces and culling beyond 25 m took the preview from 22 s to 6 s per frame. People cost ~2.5 s per frame; scene evaluation per frame is ~0.1 s.
 
 ## Rejected on this hardware

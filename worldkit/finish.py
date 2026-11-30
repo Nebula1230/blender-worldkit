@@ -192,3 +192,34 @@ def look(scene, haze=0.0, haze_color=(0.75, 0.78, 0.82), haze_start=5.0, haze_de
     nt.links.new(img, out.inputs["Image"])
     nt.links.new(img, viewer.inputs["Image"])
     return nt
+
+
+def export_depth(scene, out_dir, near=0.5, far=60.0):
+    """Also write a depth sequence (16-bit PNG, near = white) next to the beauty render.
+
+    This is the control video for the AI realism pass (Wan VACE depth conditioning, see
+    docs/gpu.md). Keep near/far constant for the whole shot and close to the real depth range:
+    a badly set range makes the video model invent stripes and noise.
+    Call after look(), which rebuilds the compositor.
+    """
+    vl = scene.view_layers[0]
+    vl.use_pass_mist = True
+    w = scene.world
+    w.mist_settings.start, w.mist_settings.depth = near, far - near
+    w.mist_settings.falloff = "LINEAR"
+    scene.use_nodes = True
+    nt = scene.node_tree
+    rl = next((n for n in nt.nodes if n.bl_idname == "CompositorNodeRLayers"), None) \
+        or nt.nodes.new("CompositorNodeRLayers")
+    inv = nt.nodes.new("CompositorNodeMath")
+    inv.operation = "SUBTRACT"
+    inv.inputs[0].default_value = 1.0
+    nt.links.new(rl.outputs["Mist"], inv.inputs[1])
+    fo = nt.nodes.new("CompositorNodeOutputFile")
+    fo.base_path = out_dir
+    fo.format.file_format = "PNG"
+    fo.format.color_mode = "BW"
+    fo.format.color_depth = "16"
+    fo.file_slots[0].path = "depth_"
+    nt.links.new(inv.outputs[0], fo.inputs[0])
+    return fo
