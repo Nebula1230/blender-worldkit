@@ -134,7 +134,8 @@ def main():
         print(f"FRAME {f} {times[-1]:.1f}s", flush=True)
     stats = {"mode": mode, "frames": len(times), "avg_s": sum(times) / len(times),
              "res": [sc.render.resolution_x, sc.render.resolution_y], "step": sc.frame_step}
-    with open(os.path.join(out, "stats.json"), "w") as fh:
+    # parallel workers (scripts/run_all.sh --jobs) each write their own stats file
+    with open(os.environ.get("WORLDKIT_STATS") or os.path.join(out, "stats.json"), "w") as fh:
         json.dump(stats, fh)
     print("STATS", stats)
 

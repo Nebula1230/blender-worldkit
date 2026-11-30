@@ -53,6 +53,8 @@ finish.render_preset(scene, "gpu_hero")      # 2160×3840, 256 spp
 
 `enable_gpu()` picks OPTIX → CUDA → HIP → oneAPI → Metal and enables only that backend's devices; if none is found it falls back to the CPU and prints nothing (check the `[finish] Cycles on …` log line). OIDN denoising is GPU-accelerated on RTX in Blender 4.x.
 
+**Keep the GPU busy.** Between frames Blender works on the CPU (animation, scatter, motion blur, saving the PNG), and Blender 4.5 runs the compositor and the OIDN denoiser on the CPU unless told otherwise; the first GPU run showed the GPU idle ~90% of the time at 2.8 GB of VRAM. The `gpu_*` presets now set `render.compositor_device = "GPU"` and `cycles.denoising_use_gpu = True`, and `run_all.sh --jobs N` renders N slices of the frames in parallel on the same GPU (default: one job per 4 CPU threads, max 4). Watch `nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv -l 2` during the final render: aim for >80%.
+
 Then finish without interpolation:
 
 ```bash

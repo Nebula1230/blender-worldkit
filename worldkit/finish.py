@@ -92,6 +92,12 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
         c.device = "GPU" if gpu else "CPU"
         if gpu:
             print("[finish] Cycles on", gpu[0], gpu[1])
+            # Both default to the CPU in 4.5: at 1080x1920 the compositor (haze, bloom, lens)
+            # and OIDN then leave the GPU idle for most of each frame.
+            if hasattr(r, "compositor_device"):
+                r.compositor_device = "GPU"
+            if hasattr(c, "denoising_use_gpu"):
+                c.denoising_use_gpu = True
         c.samples = cy_samples
         c.use_adaptive_sampling = True
         c.adaptive_threshold = 0.05
