@@ -1,0 +1,11 @@
+# downloaded / generated (scripts/setup.sh recreates them)
+data/
+tools/
+*.blend
+*.blend1
+*.pkl
+out/
+renders/
+__pycache__/
+*.pyc
+.venv/

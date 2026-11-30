@@ -1,0 +1,85 @@
+# blender-worldkit
+
+Build **rich, lived-in Blender worlds from Python, headless**: crowds of distinct, dressed people animated with real motion capture, scattered vegetation and debris, real scanned props, physical skies — then render them fast on a **laptop CPU** or at full quality on a **GPU**, and finish them into vertical reels (9:16) with frame interpolation, grade and grain.
+
+Made for short science/engineering videos (Reels, Shorts, TikTok) where shots must be full of life instead of empty and repetitive. Everything is free and open: MPFB/MakeHuman (CC0 assets), CMU motion capture, OpenScatter, Camera Shakify, Poly Haven (CC0), RIFE, ffmpeg.
+
+```text
+worldkit/          Blender-side Python package (runs inside `blender -b --python`)
+  people.py        random, dressed, rigged humans (MPFB randomizer, `cmu_mb` rig)
+  mocap.py         CMU BVH → MPFB retargeting, baked to keyframes, seamless loop detection
+  crowd.py         many people with clips, random phase/speed, ground snapping
+  scatter.py       script-driven OpenScatter layers (density, masks, keep-out, culling, wind)
+  polyhaven.py     cached Poly Haven models / HDRIs / PBR materials, LOD decimation
+  finish.py        CPU + GPU render presets, handheld camera, haze/bloom/lens look
+  config.py        paths (env vars, defaults inside the repo)
+  examples/yard.py integration test scene + before/after benchmark
+post/reelpost.py   frames → finished mp4: RIFE in-betweens, upscale, grade, vignette, grain
+scripts/setup.sh   installs extensions, asset packs, mocap clips, RIFE, ffmpeg
+scripts/gpu_cloud_setup.sh   same on a rented Linux GPU box + GPU check (+ optional ComfyUI)
+docs/              how it works, CPU pipeline, GPU guide, assets & licences, pitfalls
+claude-skill/      SKILL.md to drop into a Claude Code project (.claude/skills/populated-worlds)
+```
+
+## Quick start
+
+```bash
+git clone <this repo> && cd blender-worldkit
+scripts/setup.sh --download-blender          # or: --blender /path/to/blender (4.5 LTS)
+BL=tools/blender/blender
+
+# 5-frame preview of the test yard (11 people, 3 scatter layers, props, haze, handheld camera)
+$BL -b --python worldkit/examples/yard.py -- /tmp/yard preview 1 9
+
+# 2 seconds at reel quality on a CPU, then finish to 1080x1920 mp4
+$BL -b --python worldkit/examples/yard.py -- /tmp/yard after 1 48
+python3 post/reelpost.py /tmp/yard/frames /tmp/yard/yard.mp4 --step 2
+```
+
+Using it in your own scene script:
+
+```python
+import sys; sys.path.insert(0, "/path/to/blender-worldkit")
+from worldkit import crowd, finish, polyhaven as ph, scatter
+
+ph.world_hdri("drackenstein_quarry_puresky")
+rocks = ph.model_collection(["boulder_01", "namaqualand_boulder_02"], "src_rocks", max_polys=6000)
+scatter.layer("rocks", ground, rocks, density=0.05, min_distance=3, scale=(0.5, 1.4),
+              avoid=path_mesh, cull_distance=200)
+
+clips = {"walk": crowd.Clip("08_01"), "lift": crowd.Clip("26_10", root_motion=False)}
+crowd.populate([(x, y, yaw_deg, "walk"), (2, 3, 160, "lift")], clips, frame_end=240, ground=ground)
+
+finish.render_preset(scene, "final")        # CPU laptop   | "gpu_final" on a GPU
+finish.handheld(camera, "INVESTIGATION", 0.45)
+finish.look(scene, haze=0.35, bloom=0.3, dispersion=0.012)
+```
+
+## Measured results (test yard, Blender 4.5.17, Intel i5-1345U laptop, no dedicated GPU)
+
+| Setting | Time per final frame | 1-minute reel (1,440 frames) |
+|---|---|---|
+| Before: Eevee defaults, 1280×720, every frame, full-detail scatter | 546 s | ~9 days |
+| After: CPU pipeline (720×1280, every 2nd frame + RIFE, LOD + culling) | **12.8 s** (+ post) | **~5 h render + ~35 min post** |
+| Estimate: rented RTX 4090, Cycles 1080×1920 every frame | ~10–20 s at much higher quality | ~2.5–5 h, ≈ $1–3 |
+
+The CPU numbers were measured while other heavy jobs shared the machine; a quiet machine should be faster. The GPU row is an estimate, see [docs/gpu.md](docs/gpu.md).
+
+## Documentation
+
+- [docs/modules.md](docs/modules.md): every module, its API and how it works (retargeting math, loop detection, scatter wiring)
+- [docs/cpu-pipeline.md](docs/cpu-pipeline.md): rendering on a laptop: presets, post, benchmark, what to stop while rendering
+- [docs/gpu.md](docs/gpu.md): GPU path: cloud GPUs and SheepIt, Cycles presets, AI realism pass (Wan VACE / ComfyUI), AI foley, image-to-3D, timings and costs
+- [docs/assets-and-licenses.md](docs/assets-and-licenses.md): every external asset and tool, version, licence, what was rejected and why
+- [docs/pitfalls.md](docs/pitfalls.md): bugs hit while building this and how the code avoids them
+
+## Requirements
+
+- Linux x86_64, Blender **4.5 LTS** (tested 4.5.17). Several alternatives (KIRI Scatter, Mixaify) need Blender 5; worldkit stays on 4.5.
+- `curl`, `unzip`, `tar`, Python 3.9+ (for `post/reelpost.py`, standard library only).
+- A Vulkan driver for RIFE (Intel/AMD Mesa or NVIDIA). CPU fallback works but is slower.
+- ~0.5 GB for tools and packs, plus Poly Haven downloads as you use them (cached in `data/`).
+
+## Licence
+
+GPL-3.0-or-later (see [LICENSE](LICENSE)), because the code runs inside Blender and drives GPL add-ons (MPFB, OpenScatter, Camera Shakify). Downloaded assets keep their own licences: see [docs/assets-and-licenses.md](docs/assets-and-licenses.md).

@@ -1,0 +1,99 @@
+# GPU guide
+
+Status: the **CPU path is measured**; the GPU path below is **written from documentation and published benchmarks, not yet run on a GPU with this repo**. The code pieces (`finish.enable_gpu`, the `gpu_*` presets, `scripts/gpu_cloud_setup.sh`) compile and follow Blender's API, but treat the timings as estimates until you benchmark (see the end of this page).
+
+## Why a GPU changes everything
+
+Rendering traces millions of light paths in parallel; a GPU does that 50–100× faster than a laptop CPU. That buys:
+
+- **Cycles path tracing** at full resolution and every frame: real bounce light, soft shadows, reflections, volumes. Eevee's raster look is a large part of the "video game" impression.
+- **AI models** that are impossible on a CPU: a realism pass over renders, sound effects generated from the picture, image-to-3D props.
+
+## Options
+
+| Option | Cost | Good for | Limits |
+|---|---|---|---|
+| **Rented GPU** (Vast.ai, RunPod, …) | RTX 4090 ≈ $0.13–0.50/h on marketplaces, ≈ $0.34/h RunPod community, ≈ $0.69–0.89/h secure tiers (late-2026 listings) | everything: Cycles, ComfyUI, foley, image-to-3D | needs an account and a card; data leaves your machine |
+| **[SheepIt](https://www.sheepit-renderfarm.com)** | free (you earn points by rendering for others) | Cycles/Eevee final renders, Blender 4.5–5.2 | only Blender's built-in engines; queue time; no AI models |
+| Own GPU (desktop/eGPU) | hardware cost | everything, offline | — |
+
+Recommended: a rented **RTX 4090 (24 GB)**. Enough VRAM for Cycles scenes with crowds and for Wan 2.x/HunyuanVideo-Foley with offloading. Pick a host with ≥ 64 GB disk if you install ComfyUI models.
+
+## Setup on a rented Linux GPU machine
+
+```bash
+git clone <this repo> && cd blender-worldkit
+scripts/gpu_cloud_setup.sh                 # deps, Blender 4.5 LTS, extensions, packs, clips, GPU check
+scripts/gpu_cloud_setup.sh --with-comfyui  # + ComfyUI for the AI passes (large downloads)
+```
+
+The script prints which Cycles backend it found (`OPTIX` on RTX cards). Copy your scene scripts and `data/polyhaven` cache across (`rsync -avz data/ host:blender-worldkit/data/`) to avoid re-downloading assets.
+
+## Rendering with Cycles on the GPU
+
+```python
+from worldkit import finish
+finish.render_preset(scene, "gpu_preview")   # 540×960, Cycles GPU, 32 spp
+finish.render_preset(scene, "gpu_final")     # 1080×1920, every frame, 128 spp, full GI, 12 bounces
+finish.render_preset(scene, "gpu_hero")      # 2160×3840, 256 spp
+```
+
+`enable_gpu()` picks OPTIX → CUDA → HIP → oneAPI → Metal and enables only that backend's devices; if none is found it falls back to the CPU and prints nothing (check the `[finish] Cycles on …` log line). OIDN denoising is GPU-accelerated on RTX in Blender 4.x.
+
+Then finish without interpolation:
+
+```bash
+python3 post/reelpost.py OUT/frames OUT/clip.mp4 --step 1
+```
+
+Scene-side, a GPU allows what the CPU path avoids: higher `max_polys` on scatter sources (2–5k), longer `cull_distance`, `subdiv=True` for mid-ground people, volumetric fog instead of mist-pass haze, real fire/smoke (Mantaflow) baked on the GPU machine's CPU cores.
+
+## Estimated time for a 1-minute reel (1,440 frames, 1080×1920) on one RTX 4090
+
+| Step | Estimate | Notes |
+|---|---|---|
+| Build scenes (crowds, scatter, assets) | 15–30 min | ~8 shots |
+| Final render, Cycles | 1.5–4 h | 720 frames at 10–20 s with `--step 2`; every frame doubles it; simple space shots are faster |
+| RIFE + upscale | 10–20 min | |
+| AI foley (MMAudio) | ~5 min | |
+| Voice + assembly | ~5 min | |
+| **Total without the AI realism pass** | **≈ 2.5–5 h, ≈ $1–3** | |
+| AI realism pass (Wan VACE) | +1–6 h | depends on model size and resolution; plan ~2× for retakes |
+| One-time setup | 30–60 min | Blender + ComfyUI + 50–80 GB of models on the rented disk |
+
+Previews in Eevee on a GPU take ~1–3 s per frame, so a whole 1-minute preview is 30–60 min: iteration gets much faster, and iteration is where most time goes.
+
+## AI realism pass: Blender passes → Wan 2.x VACE (ComfyUI)
+
+Idea: render the shot quickly in Blender (layout, camera move, people, light), export **depth** (and optionally normal, edges, OpenPose) passes, and let a video model repaint it photoreal while following the depth video, so the camera move and blocking stay yours.
+
+- **Reference setups:** [blender-wan-6gb](https://github.com/arasarkan/blender-wan-6gb) (Blender's exact depth pass → Wan 2.1 VACE 1.3B; 6 GB VRAM; Wan at 16 fps + RIFE to 24 fps; warns that a badly set depth range makes Wan invent stripes and noise) and [blender-unreal-comfyui-workflows](https://github.com/mcanozkulekci/blender-unreal-comfyui-workflows) (Wan 2.2 VACE-Fun + Depth Anything 3 + DWPose for people + a Flux reference frame; 16 GB).
+- **Official docs:** [ComfyUI Wan VACE video-to-video](https://docs.comfy.org/tutorials/video/wan/vace).
+- **Blender side:** enable `view_layer.use_pass_z` (or Mist, normalised 0–1 over the shot's real depth range, constant per shot), render it as a separate 16-bit PNG sequence, match aspect ratio and frame rate to the workflow.
+- **Use it for** organic scenes (people, nature, streets). **Avoid it for** precise engineering mechanisms, text, diagrams and anything that must stay physically exact: details drift and flicker between chunks, and every "fact" it invents is unlabelled stylisation.
+
+## AI sound from the picture (foley)
+
+- **[MMAudio](https://arxiv.org/pdf/2412.15322)** (open source): synchronised sound effects from video, optional text prompt. Fast on a GPU (seconds per 8 s clip).
+- **[HunyuanVideo-Foley](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley)** (open weights): stronger on several published metrics; XXL needs ~20 GB VRAM, ~12 GB with offloading.
+- Narration stays on **Kokoro** (Apache-2.0, runs on CPU).
+- Mix: voice on top, foley −12 to −18 dB under it, music bed lower; `reelpost.py --audio mix.wav` muxes the final track.
+
+## Image-to-3D props
+
+- **[TRELLIS.2](https://microsoft.github.io/TRELLIS.2)** (Microsoft, MIT): 4B-parameter image-to-3D with PBR textures, GLB export. A free alternative to paid APIs (Meshy, Hyper3D/Rodin).
+- **Hunyuan3D 2.1** (Tencent): two-stage shape + PBR texture models.
+- Import the GLB with `bpy.ops.import_scene.gltf`, decimate with `polyhaven.decimate(obj, max_polys)` before scattering.
+
+## Benchmark it yourself (≈ 15 min of GPU time, ≈ $0.10)
+
+```bash
+BL=tools/blender/blender
+$BL -b --python worldkit/examples/yard.py -- /tmp/yard after 1 48      # CPU preset on the GPU box (Eevee)
+$BL -b --python-expr "import sys; sys.path.insert(0,'.'); \
+from worldkit.examples import yard; from worldkit import finish; import bpy; \
+sc, cam = yard.build(cull=True, vertical=True); finish.render_preset(sc, 'gpu_final'); \
+sc.frame_set(41); sc.render.filepath='/tmp/yard_gpu_041.png'; bpy.ops.render.render(write_still=True)"
+```
+
+Compare the `FRAME … s` lines and the stills, then update the table above with real numbers.

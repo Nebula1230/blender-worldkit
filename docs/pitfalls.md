@@ -1,0 +1,21 @@
+# Pitfalls (each one was hit while building this)
+
+| Symptom | Cause | Fix in worldkit |
+|---|---|---|
+| Characters stay in rest pose although the action has keys | Blender 4.4+ slotted actions: fcurves created through `action.fcurves` live in a slot that isn't auto-assigned when the action was set first | `mocap.apply_clip` assigns `animation_data.action_slot` |
+| Most random people wear only shoes | MPFB keyword slots don't match MakeHuman system outfit names (`*suit*`); full-body slot chance is 25% | `people.default_spec` forces the full-body slot |
+| Every clip starts with a T-pose snap | cgspeed CMU BVH files add a T-pose as frame 1 | `load_clip` skips the first sampled frames |
+| Loading a clip takes minutes once a crowd exists | `frame_set` re-evaluates every character in the scene | sample in a throwaway scene through its own depsgraph |
+| `view_layer.depsgraph` is `None` | a new scene's depsgraph exists only after the first evaluation | `scene.frame_set(1)` before reading it |
+| BVH importer fails with `key "Hips" not found` under `temp_override(scene=...)` | the importer switches modes on the window's active object | import in the active scene, then move the armature |
+| Walkers walk in random directions | the performer's heading in the capture room is preserved | `face_forward`: yaw-align to the rig's front at the clip start |
+| Pose snaps at every loop | looping the whole clip joins dissimilar poses | `find_cycle` loops the most self-similar span |
+| Scatter layer renders nothing | OpenScatter samples the **Emitter** input; "Surface Object" only with "Use Custom Surface" | `scatter.layer` sets both |
+| Scatter makes frames 10× slower | Poly Haven scans are 5k–100k faces; 1,900 stones ≈ 38 M polygons | `model_collection(max_polys=…)` + `cull_distance` |
+| OpenScatter options set the wrong input | several inputs share a name (three "Seed") | keys are `"Panel/Name"`; `socket_ids()` lists them |
+| `rife-ncnn-vulkan` segfaults | the 20221029 build crashes on symlinked input files | `reelpost.py` hard-links or copies |
+| Upscaled frames look painted | Real-ESRGAN `animevideov3` is tuned for anime | Lanczos + unsharp instead |
+| Haze turns the sky grey | mist pass is 1.0 on the sky | transparent film + Environment pass, haze only under the alpha |
+| BlenderKit prints `'WindowManager' object has no attribute 'blenderkitUI'` headless | its UI handlers run in background mode | harmless; use `--no-blenderkit` for headless-only machines |
+| Character feet float or sink on rolling ground | people are placed at z=0 | `crowd.populate(..., ground=obj)` raycasts the start height |
+| A saved crowd .blend is ~340 MB | MPFB meshes + textures per person | save only what you need; use `subdiv=False` for background people |

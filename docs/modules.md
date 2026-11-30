@@ -1,0 +1,119 @@
+# Modules and how they work
+
+All modules run **inside Blender** (`blender -b --python your_scene.py`). Add the repo root to `sys.path` first. Paths come from [`worldkit/config.py`](../worldkit/config.py) (env vars `WORLDKIT_DATA`, `WORLDKIT_CMU`, `WORLDKIT_MOCAP_CACHE`, `WORLDKIT_POLYHAVEN`, `WORLDKIT_TOOLS`, `WORLDKIT_EXT_REPO`).
+
+## people: random dressed humans
+
+```python
+rig = people.make_person(seed=7, location=(0, 0, 0), yaw_deg=90, spec=None, collection=None, subdiv=True)
+spec = people.default_spec(subdiv=False, outfits="casual,work,sport", head_chance=0)
+```
+
+- Uses MPFB's own randomizer (`characterbuilder.build_character`): phenotype, skin, eyes, hair, eyebrows, clothes, with the **`cmu_mb` rig**, whose bone names match the CMU BVH files exactly.
+- Returns the armature; body, clothes and hair are its children and deform with it.
+- **Clothes:** the MakeHuman system assets ship whole outfits named `*_casualsuitNN`, `*_worksuit01`, `*_elegantsuit01`, `*_sportsuit01`. MPFB's randomizer only matches them through the full-body slot (default chance 25%), so by default ~75% of people come out in shoes only. `default_spec` forces the full-body slot and filters outfit families by keyword.
+- About 5 s per person. Use `subdiv=False` for anyone not close to camera.
+
+## mocap: CMU BVH → MPFB, baked
+
+```python
+clip = mocap.load_clip(path_to_bvh, fps=None, cache_dir=config.MOCAP_CACHE)
+mocap.apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=True, face_forward=True)
+start, end = mocap.find_cycle(clip)
+```
+
+**Sampling.** `load_clip` imports the BVH with Blender's importer, moves the armature into a throwaway scene and samples every frame there through that scene's depsgraph. This matters: `frame_set` on the real scene would re-evaluate every character already built (minutes per clip once a crowd exists). Samples are pickled (`<clip>.bvh.<fps>fps.v2.pkl`). The first sampled frame is skipped: the cgspeed CMU release adds a T-pose as frame 1.
+
+**Retargeting.** Rest poses differ (BVH: T-pose-ish; MPFB: A-pose), as do bone rolls and proportions. The transfer works on world-space deltas:
+
+```text
+target_rot(f) = source_rot(f) · source_rest_rot⁻¹ · target_calib_rot
+```
+
+`target_calib` is the MPFB rest skeleton swung bone by bone (top-down, minimal rotation) so each bone points where the BVH rest bone points. Per-bone twist differences cancel because both rest frames are related by a constant. From the desired armature-space matrices, each bone's `matrix_basis = (parent_pose · parent_rest⁻¹ · rest)⁻¹ · desired` is computed directly in Python (no depsgraph per bone), quaternions are made sign-continuous, and keys are written with `fcurve.keyframe_points.foreach_set`.
+
+- **Facing:** a yaw `F` aligns the performer's hips (LeftUpLeg − RightUpLeg) with the target's. With `face_forward`, an extra yaw makes the performer face the rig's −Y at the clip's first frame, so **the rig object's rotation is the walking direction** (yaw 0 → −Y, yaw 90 → +X).
+- **Scale:** root translation is scaled by the leg-length ratio (`LeftUpLeg+LeftLeg+LeftFoot`), so feet stay planted for any body.
+- **Loops:** `find_cycle` searches the most self-similar pose pair (poses relative to the hips, so heading and travel don't count) away from the clip ends; loops replay that span and advance root motion by one span's travel per lap. Measured: no pose snap, the largest per-frame foot travel is normal stride speed (0.13–0.21 m).
+- **Blender 4.4+ slotted actions:** keys created through the legacy `action.fcurves` API land in a slot that is not auto-assigned; `apply_clip` assigns it (otherwise the character silently stays in rest pose).
+
+## crowd: many people at once
+
+```python
+C = {"walk": crowd.Clip("07_01"), "lift": crowd.Clip("26_10", root_motion=False, loop=True, speed=(0.9, 1.1))}
+rigs = crowd.populate([(x, y, yaw_deg, "walk"), ...], C, frame_end=240, seed=0,
+                      collection_name="Crowd", subdiv=False, outfits="casual,work,sport", ground=None)
+```
+
+Preloads every clip once, builds each person with a different seed, and starts each clip at a random phase and speed so nobody moves in sync. `ground` raycasts each start height (walkers keep that height, so keep paths on gentle terrain). `crowd.Clip("07_01")` resolves to `<WORLDKIT_CMU>/07_01.bvh`; a path works too.
+
+## scatter: OpenScatter from scripts
+
+```python
+scatter.layer(name, surface, instances, density=10.0, min_distance=0.0, seed=0, scale=(1, 1),
+              random_rotation=(0, 0, 1), align_to_surface=False, slope_max=None, height_max=None,
+              avoid=None, avoid_distance=1.0, cull_distance=None, collection=None, raw=None)
+scatter.socket_ids()   # {"Panel/Name": "Socket_N"} for every input
+```
+
+OpenScatter's UI operators are generated code that needs a 3D View, so worldkit appends its `GN_ScatterSystem` node group from the installed extension and sets the modifier inputs directly. Many inputs share names (three "Seed"), so keys are `"Panel/Name"`. The group samples the **"Emitter"** input; "Surface Object" is only read with "Use Custom Surface" on. Everything else (noise/lines/tiles/image masks, wind, collision, proximity, attraction/repulsion between layers) is reachable through `raw={...}`. Instances still render when their source collection is hidden.
+
+`cull_distance` enables OpenScatter's camera culling (only instances in the scene camera's view and closer than N metres).
+
+## polyhaven: cached CC0 assets
+
+```python
+ph.search("models", categories=None)
+ph.model(asset_id, res="1k", collection=None)            # glTF import, returns objects
+ph.model_collection(ids, name, res="1k", hide=True, max_polys=None)   # scatter sources
+ph.decimate(obj, max_polys)
+ph.world_hdri(asset_id, res="2k", strength=1.0, rotation_z=0.0)
+ph.material(asset_id, res="1k", scale=1.0, displacement=0.0)          # PBR from a texture set
+```
+
+Downloads go to `<WORLDKIT_POLYHAVEN>/<id>/<res>/` with the API's file manifest cached. **Always pass `max_polys` for anything scattered by the hundreds**: Poly Haven scans are 5k–100k faces each (see [pitfalls](pitfalls.md)).
+
+## finish: render presets and look
+
+```python
+step = finish.render_preset(scene, quality="final", engine=None, vertical=True, motion_blur=True)
+finish.enable_gpu()                       # → ("OPTIX", ["NVIDIA GeForce RTX 4090"]) or None
+finish.handheld(cam, kind="INVESTIGATION", influence=0.5, scale=1.0, speed=1.0)
+finish.look(scene, haze=0.0, haze_color=(...), haze_start=5, haze_depth=120, bloom=0.0,
+            dispersion=0.0, distortion=0.0, exposure=0.0)
+```
+
+| Preset | Resolution | Frame step | Engine (default) | Samples |
+|---|---|---|---|---|
+| `preview` | 360×640 | 2 | Eevee | 8 |
+| `final` | 720×1280 | 2 | Eevee | 32 (Cycles CPU: 24) |
+| `hero` | 1080×1920 | 1 | Eevee | 64 |
+| `gpu_preview` | 540×960 | 1 | Cycles GPU | 32 |
+| `gpu_final` | 1080×1920 | 1 | Cycles GPU | 128 |
+| `gpu_hero` | 2160×3840 | 1 | Cycles GPU | 256 |
+
+- CPU presets turn off Eevee ray tracing, use one shadow ray, persistent data and AgX. Cycles on CPU uses adaptive sampling, OIDN, light tree, fast GI and short bounces.
+- `handheld` adds a Camera Shakify shake (real recorded camera motion): `INVESTIGATION`, `THE_CLOSEUP`, `THE_WEDDING`, `WALK_TO_THE_STORE`, `HANDYCAM_RUN`, `OUT_CAR_WINDOW`. Influence 0.3–0.6 reads like a real operator.
+- `look` builds the compositor in the art-direction order: **depth haze** from the mist pass that never touches the sky (transparent film, the sky comes back from the Environment pass), then bloom (Glare), then lens dispersion/distortion. Vignette, grade and grain happen in `post/reelpost.py`.
+
+## post/reelpost.py: frames → mp4
+
+```bash
+python3 post/reelpost.py FRAMES_DIR OUT.mp4 [--step 2] [--fps 24] [--size 1080x1920] [--audio a.wav]
+        [--grain 6] [--vignette 0.35] [--ca 1] [--contrast 1.04] [--saturation 1.06] [--no-rife] [--keep]
+```
+
+1. With `--step 2`, **RIFE v4.6** (ncnn-vulkan, runs on Intel/AMD/NVIDIA via Vulkan) rebuilds the skipped frames: N rendered → 2N−1.
+2. Lanczos upscale + light unsharp to `--size`.
+3. Subtle S-curve grade, 1 px chromatic aberration, vignette, temporal grain.
+4. H.264 CRF 17, yuv420p, `+faststart`; optional audio track.
+
+For GPU renders at full frame rate use `--step 1` (no interpolation).
+
+## examples/yard.py: the test scene
+
+```bash
+blender -b --python worldkit/examples/yard.py -- OUT_DIR MODE [START END]
+```
+
+Modes: `before` (old settings, for comparison), `after` (CPU pipeline), `preview`. Writes `OUT_DIR/frames/####.png` and `OUT_DIR/stats.json` (average seconds per frame). `build()` can be imported to reuse the scene.
