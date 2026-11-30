@@ -157,6 +157,7 @@ def adaptive_subdivision(obj, dicing_rate=1.0):
     if sub is None:
         sub = obj.modifiers.new("adaptive", "SUBSURF")
     sub.subdivision_type = "SIMPLE"
+    sub.levels, sub.render_levels = 0, 1      # Cycles dices it itself; keep Blender's own evaluation light
     if hasattr(obj, "cycles"):
         obj.cycles.use_adaptive_subdivision = True
         obj.cycles.dicing_rate = dicing_rate
@@ -174,8 +175,12 @@ def handheld(cam, kind="INVESTIGATION", influence=0.5, scale=1.0, speed=1.0):
     """
     import importlib
     mod = config.ext_module("camera_shakify")
-    addon_utils.enable(mod, default_set=True)
-    rebuild_camera_shakes = importlib.import_module(mod).rebuild_camera_shakes
+    try:
+        addon_utils.enable(mod, default_set=True)
+        rebuild_camera_shakes = importlib.import_module(mod).rebuild_camera_shakes
+    except Exception as e:                      # optional: a steady camera beats a failed render
+        print(f"[finish] handheld skipped: Camera Shakify unavailable ({type(e).__name__}: {e})", flush=True)
+        return None
     shake = cam.camera_shakes.add()
     shake.shake_type = kind
     shake.influence, shake.scale, shake.speed = influence, scale, speed
