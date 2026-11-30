@@ -78,7 +78,14 @@ def device(scale=None):
 if __name__ == "__main__":
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     if argv and argv[0] == "build":
-        build(argv[1], argv[2], argv[3], argv[4:])
+        try:
+            build(argv[1], argv[2], argv[3], argv[4:])
+        except BaseException:                      # Blender would exit 0 after a script error: make it fail
+            import traceback
+            traceback.print_exc()
+            print("BUILD FAILED", flush=True)
+            sys.stdout.flush()
+            os._exit(1)
     elif argv and argv[0] == "device":
         # Blender runs this script where --python appears, then its own -s/-e/-a flags
         device(argv[1] if len(argv) > 1 and argv[1].isdigit() else None)

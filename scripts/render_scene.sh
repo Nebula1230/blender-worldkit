@@ -65,8 +65,10 @@ if [[ $REBUILD == 1 || ! -f "$BLEND" ]]; then
   say "1/4 build $(basename "$SCENE") ($QUALITY)"
   T=$(now)
   "$BL" -b --python-exit-code 1 --python "$REPO/worldkit/render.py" -- build "$SCENE" "$OUT" "$QUALITY" "${SCENE_ARGS[@]}" \
-    > "$OUT/logs/build.log" 2>&1 || { tail -30 "$OUT/logs/build.log"; echo "build failed: $OUT/logs/build.log"; exit 1; }
-  grep -E "^(GPU|BUILD|STAGE)" "$OUT/logs/build.log" || true
+    > "$OUT/logs/build.log" 2>&1 || { tail -40 "$OUT/logs/build.log"; echo "build failed: $OUT/logs/build.log"; exit 1; }
+  grep -E "^(GPU|BUILD|STAGE|GET|\[finish\])" "$OUT/logs/build.log" || true
+  [[ -f "$OUT/scene.json" ]] || { echo "--- build.log (last 40 lines) ---"; tail -40 "$OUT/logs/build.log";
+                                  echo "build did not save the scene: see $OUT/logs/build.log"; exit 1; }
   echo "build: $(( $(now) - T )) s"
 else
   say "1/4 build: reusing $BLEND (--rebuild to rebuild)"
