@@ -3,6 +3,7 @@
     from worldkit import finish
     finish.render_preset(scene, "final")            # CPU: 720x1280, every 2nd frame, tuned Eevee
     finish.render_preset(scene, "gpu_final")        # GPU: 1080x1920, every frame, Cycles 128 spp
+    finish.render_preset(scene, "gpu_max", displacement=True)   # GPU, everything on (see below)
     finish.handheld(cam, "INVESTIGATION", 0.5)      # real recorded camera shake (Camera Shakify)
     finish.look(scene, haze=0.3, bloom=0.4, dispersion=0.01)
 
@@ -26,6 +27,18 @@ PRESETS = {
     "gpu_preview": ((540, 960),  1,    16,            32),
     "gpu_final":   ((1080, 1920), 1,   64,            128),
     "gpu_hero":    ((2160, 3840), 1,   128,           256),
+    "gpu_max":     ((1080, 1920), 1,   128,           512),
+}
+
+# GPU path-tracing settings per preset: adaptive-sampling noise threshold (lower = cleaner, slower;
+# the sample count is only a ceiling), volume bounces (sun shafts / dust need >= 1), and the
+# light-path depth. Values for the CPU fallback are in render_preset().
+GPU_TUNING = {
+    #               noise   volume  max  diffuse  glossy  transmission
+    "gpu_preview": (0.10,   1,      8,   3,       3,      4),
+    "gpu_final":   (0.03,   1,      12,  4,       4,      8),
+    "gpu_hero":    (0.02,   2,      12,  4,       4,      8),
+    "gpu_max":     (0.01,   2,      16,  6,       6,      12),
 }
 
 GPU_BACKENDS = ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL")
@@ -53,11 +66,16 @@ def enable_gpu(prefer=GPU_BACKENDS):
     return None
 
 
-def render_preset(scene, quality="final", engine=None, vertical=True, motion_blur=True):
-    """Resolution, frame step and sampling tuned for a laptop CPU / Intel iGPU.
+def render_preset(scene, quality="final", engine=None, vertical=True, motion_blur=True,
+                  noise_threshold=None, displacement=False):
+    """Resolution, frame step and sampling: laptop presets (Eevee) or gpu_* presets (Cycles).
 
     frame_step 2 = render every second frame; reelpost.py restores them with RIFE.
-    gpu_* presets default to Cycles on the GPU (enable_gpu); the others default to Eevee.
+    gpu_* presets default to Cycles on the GPU and REFUSE to fall back to the CPU silently
+    (worldkit.gpu.require_gpu; set WORLDKIT_ALLOW_CPU=1 to test a GPU scene on a laptop).
+    noise_threshold: override the adaptive-sampling threshold (GPU_TUNING).
+    displacement: Cycles experimental feature set, so objects passed to adaptive_subdivision()
+    get true micro-displacement from their material's Displacement output.
     Returns the frame step.
     """
     if engine is None:
@@ -88,7 +106,10 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
     else:
         r.engine = "CYCLES"
         c = scene.cycles
-        gpu = enable_gpu() if quality.startswith("gpu") else None
+        gpu = None
+        if quality.startswith("gpu"):
+            from . import gpu as gpu_mod
+            gpu = gpu_mod.require_gpu()
         c.device = "GPU" if gpu else "CPU"
         if gpu:
             print("[finish] Cycles on", gpu[0], gpu[1])
@@ -100,16 +121,49 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
                 c.denoising_use_gpu = True
         c.samples = cy_samples
         c.use_adaptive_sampling = True
-        c.adaptive_threshold = 0.05
         c.use_denoising = True
         c.denoiser = "OPENIMAGEDENOISE"   # also GPU-accelerated on RTX/Arc in 4.x
+        if hasattr(c, "denoising_input_passes"):
+            c.denoising_input_passes = "RGB_ALBEDO_NORMAL"
         c.use_light_tree = True
-        c.max_bounces, c.diffuse_bounces, c.glossy_bounces = (12, 4, 4) if gpu else (6, 2, 2)
-        c.transmission_bounces, c.volume_bounces, c.transparent_max_bounces = 4, 0, 8
+        if quality in GPU_TUNING:
+            noise, vol, mx, dif, glo, tra = GPU_TUNING[quality]
+        else:
+            noise, vol, mx, dif, glo, tra = 0.05, 0, 6, 2, 2, 4
+        c.adaptive_threshold = noise if noise_threshold is None else noise_threshold
+        c.max_bounces, c.diffuse_bounces, c.glossy_bounces = mx, dif, glo
+        c.transmission_bounces, c.volume_bounces, c.transparent_max_bounces = tra, vol, 16
+        c.blur_glossy = 1.0                       # filter glossy: no fireflies from sun glints
+        c.caustics_reflective = c.caustics_refractive = False
         c.use_fast_gi = not gpu          # full GI when a GPU can afford it
         c.fast_gi_method = "REPLACE"
         c.ao_bounces_render = 1
+        if displacement:
+            c.feature_set = "EXPERIMENTAL"
+            c.dicing_rate = 1.0 if gpu else 2.0  # micropolygon size in pixels
+            c.offscreen_dicing_scale = 8.0       # coarse dicing outside the camera view
+            c.max_subdivisions = 12
     return step
+
+
+def adaptive_subdivision(obj, dicing_rate=1.0):
+    """True micro-displacement on `obj` (Cycles, needs render_preset(..., displacement=True)).
+
+    Adds a Subdivision Surface modifier last and turns on adaptive subdivision, so the mesh is
+    diced to ~dicing_rate pixels where the camera sees it. The material must drive its
+    Displacement output (polyhaven.material(..., displacement=0.1)).
+    """
+    sub = next((m for m in obj.modifiers if m.type == "SUBSURF"), None)
+    if sub is None:
+        sub = obj.modifiers.new("adaptive", "SUBSURF")
+    sub.subdivision_type = "SIMPLE"
+    if hasattr(obj, "cycles"):
+        obj.cycles.use_adaptive_subdivision = True
+        obj.cycles.dicing_rate = dicing_rate
+    for m in obj.data.materials if obj.type == "MESH" else []:
+        if m is not None:
+            m.displacement_method = "BOTH"
+    return sub
 
 
 def handheld(cam, kind="INVESTIGATION", influence=0.5, scale=1.0, speed=1.0):

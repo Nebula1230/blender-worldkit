@@ -66,6 +66,69 @@ finish.handheld(camera, "INVESTIGATION", 0.45)
 finish.look(scene, haze=0.35, bloom=0.3, dispersion=0.012)
 ```
 
+## Rendering on a GPU
+
+Any scene module that defines `build(quality, args)` renders with one command. The command builds the scene once, picks how many parallel jobs the card can take, renders, and writes `OUT/REPORT.md`. See [docs/gpu.md](docs/gpu.md).
+
+```bash
+scripts/render_scene.sh worldkit/examples/yard.py --quality gpu_final --jobs auto -- --crowd 300 --haze --end 48
+```
+
+The command doesn't need a terminal session and resumes where it stopped: it reuses the saved scene and skips finished frames. That makes it a good fit for a background job on a rented GPU, including cheaper interruptible machines.
+
+### One fixed command: the job finds the video
+
+```bash
+python3 scripts/job.py              # final quality
+python3 scripts/job.py --preview    # a few stills per shot, preview quality
+python3 scripts/job.py --plan       # print what would run, render nothing
+python3 scripts/job.py --list       # available videos
+```
+
+Each video is a manifest in `jobs/<name>.json`: its type, its shots (scene script, frames, arguments), the quality for preview and final, the output folder, and an optional finishing command. `scripts/job.py` detects which one to render, in this order:
+1. a path given on the command line
+2. `$WORLDKIT_JOB` (a path, or a name such as `WORLDKIT_JOB=yard_test`)
+3. `./job.json`
+4. `jobs/active.json` (a symlink to the manifest you want next; today `yard_test.json`)
+
+It then renders every shot with `render_scene.sh` and writes `JOB_REPORT.md`, with one line per shot and links to each shot's `REPORT.md`. To change video, change the manifest (or `WORLDKIT_JOB`), never the job.
+
+### A new video
+
+```bash
+python3 scripts/new_video.py alien --shots 8 --seconds 4 --dir /teamspace/studios/this_studio
+cd /teamspace/studios/this_studio/alien && python3 ~/blender-worldkit/scripts/job.py --preview
+```
+
+This creates `alien/job.json` and one scene per shot (`shots/A.py` …), already wired to the GPU presets. Each shot renders a placeholder until you replace its `build_world()` and `camera()`. Keep video folders outside this public repo: the manifest points to them by path. The job finds `./job.json` when run from the video's folder, or `WORLDKIT_JOB=/path/to/alien/job.json` from anywhere.
+
+### As a Lightning AI Job
+
+Lightning AI **Jobs** (part of the Lightning AI platform, not the PyTorch Lightning library) run a command on a machine you choose, with no terminal kept open. Install the SDK with `pip install lightning-sdk`, then:
+
+```python
+from lightning_sdk import Job, Machine
+
+job = Job.run(
+    name="worldkit-render",
+    machine=Machine.L4,          # the GPU you use; check the exact name in your SDK version
+    command="cd /teamspace/studios/this_studio/blender-worldkit && "
+            "WORLDKIT_OUT_ROOT=/teamspace/studios/this_studio python3 scripts/job.py",
+    interruptible=True,          # cheaper; if the machine is reclaimed, run the job again: it resumes
+)
+job.wait()
+print(job.status)
+```
+
+The command never changes: `jobs/active.json` (or a `WORLDKIT_JOB=name` prefix) decides what is rendered. `WORLDKIT_OUT_ROOT` puts the output in persistent storage.
+
+Before you rely on it:
+
+1. **The job must see the installed tools:** Blender in `tools/blender`, the extensions under `~/.config/blender`, the MakeHuman packs and the mocap clips. If your jobs start from the Studio environment, run `scripts/gpu_cloud_setup.sh` once in the Studio. If they start from a bare image, put `scripts/gpu_cloud_setup.sh &&` at the front of the command; that takes several minutes and ~1 GB on every run.
+2. **Write `--out` to persistent storage** (your Studio folder or teamspace storage), not the job's temporary disk. Deleting a finished job can delete its artifacts.
+3. **Machine names and `interruptible`** depend on your SDK version and plan. Check them in the [Lightning SDK](https://github.com/lightning-ai/sdk).
+4. **Run the same command once in a Studio terminal first.** Once it works there, move it into a job.
+
 ## Measured results (test yard, Blender 4.5.17, Intel i5-1345U laptop, no dedicated GPU)
 
 | Setting | Time per final frame | 1-minute reel (1,440 frames) |

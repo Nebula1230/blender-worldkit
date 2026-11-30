@@ -1,0 +1,12 @@
+{
+  "name": "yard-test",
+  "type": "GPU benchmark (test yard: 11 mocap people, 300 instanced, haze, scatter)",
+  "out": "out/yard-test",
+  "quality": {"preview": "gpu_preview", "final": "gpu_final"},
+  "preview_every": 12,
+  "shots": [
+    {"id": "yard", "scene": "worldkit/examples/yard.py", "frames": "1-48",
+     "args": ["--crowd", "300", "--haze", "--end", "48"]}
+  ],
+  "after": "python3 {repo}/post/reelpost.py {out}/yard/frames {out}/yard.mp4 --step 1"
+}

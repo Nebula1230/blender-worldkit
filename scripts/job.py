@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""One fixed command for every video: the job finds out what to render from a manifest.
+
+    python3 scripts/job.py                      # detect the manifest, render it (final quality)
+    python3 scripts/job.py --preview            # same video, preview quality, a few stills per shot
+    python3 scripts/job.py jobs/yard_test.json  # a specific manifest
+    python3 scripts/job.py --list               # the manifests available
+    python3 scripts/job.py --plan               # print what would run, render nothing
+    python3 scripts/job.py --only A,D           # some shots only
+
+Detection order (the first that exists wins):
+  1. the manifest path given on the command line
+  2. $WORLDKIT_JOB (a path, or a name in jobs/: WORLDKIT_JOB=pyramid_gpu)
+  3. ./job.json in the current directory
+  4. jobs/active.json in the repo (a copy or symlink of the manifest you want next)
+
+So a Lightning AI Job (or any scheduler) keeps the same command forever, and you choose the video by
+setting WORLDKIT_JOB or by pointing jobs/active.json at another manifest.
+
+Manifest (JSON):
+{
+  "name": "yard-test",
+  "type": "test",                               # free text, shown in the plan and the report
+  "out": "out/yard-test",                       # relative to $WORLDKIT_OUT_ROOT or the current dir
+  "quality": {"preview": "gpu_preview", "final": "gpu_final"},
+  "preview_every": 12,                          # preview renders every Nth frame of each shot
+  "env": {"WORLDKIT_POLYHAVEN": "/data/polyhaven"},   # optional extra environment
+  "shots": [
+    {"id": "yard", "scene": "worldkit/examples/yard.py", "frames": "1-48",
+     "args": ["--crowd", "300", "--haze", "--end", "48"], "quality": {"final": "gpu_max"}}
+  ],
+  "after": "python3 post/reelpost.py {out}/yard/frames {out}/yard.mp4 --step 1"   # optional, final only
+}
+Scene paths are resolved against the manifest's folder first, then the repo root.
+"""
+import glob
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+JOBS = os.path.join(REPO, "jobs")
+
+
+def find_manifest(arg):
+    cands = []
+    if arg:
+        cands.append(("command line", arg))
+    env = os.environ.get("WORLDKIT_JOB")
+    if env:
+        cands.append(("$WORLDKIT_JOB", env))
+        cands.append(("$WORLDKIT_JOB (name)", os.path.join(JOBS, env if env.endswith(".json") else env + ".json")))
+    cands.append(("./job.json", os.path.join(os.getcwd(), "job.json")))
+    cands.append(("jobs/active.json", os.path.join(JOBS, "active.json")))
+    for how, path in cands:
+        if os.path.isfile(path):
+            return how, os.path.realpath(path)
+    raise SystemExit("job.py: no manifest found. Give one (python3 scripts/job.py jobs/NAME.json), set "
+                     "WORLDKIT_JOB, or create jobs/active.json. Available:\n  " + "\n  ".join(list_manifests()))
+
+
+def list_manifests():
+    out = []
+    for p in sorted(glob.glob(os.path.join(JOBS, "*.json"))):
+        if os.path.basename(p) == "active.json":
+            continue
+        try:
+            m = json.load(open(p))
+            out.append(f"{os.path.relpath(p, REPO)}: {m.get('name', '?')} ({m.get('type', '?')}, {len(m.get('shots', []))} shots)")
+        except (OSError, ValueError) as e:
+            out.append(f"{os.path.relpath(p, REPO)}: unreadable ({e})")
+    return out
+
+
+def resolve(path, base):
+    if os.path.isabs(path):
+        return path
+    for root in (base, REPO):
+        p = os.path.join(root, path)
+        if os.path.exists(p):
+            return os.path.realpath(p)
+    return os.path.join(base, path)
+
+
+def frames_count(rng):
+    a, b = (int(x) for x in rng.split("-"))
+    return b - a + 1
+
+
+def main():
+    args = sys.argv[1:]
+    if "--list" in args:
+        print("\n".join(list_manifests()) or "no manifests in jobs/")
+        return
+    mode = "preview" if "--preview" in args else "final"
+    plan_only = "--plan" in args
+    only = None
+    if "--only" in args:
+        only = set(args[args.index("--only") + 1].split(","))
+    pos = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--only")]
+    how, path = find_manifest(pos[0] if pos else None)
+    m = json.load(open(path))
+    base = os.path.dirname(path)
+    out_root = os.environ.get("WORLDKIT_OUT_ROOT", os.getcwd())
+    out = m.get("out", os.path.join("out", m.get("name", "job")))
+    out = out if os.path.isabs(out) else os.path.join(out_root, out)
+    env = dict(os.environ, **{k: str(v) for k, v in m.get("env", {}).items()})
+    shots = [s for s in m["shots"] if only is None or s["id"] in only]
+
+    print(f"== job: {m.get('name')} ({m.get('type', 'video')}), manifest {path} [found via {how}]")
+    print(f"   mode {mode}, {len(shots)} shot(s), output {out}")
+    cmds = []
+    for s in shots:
+        q = (s.get("quality") or {}).get(mode) or m.get("quality", {}).get(mode) or \
+            ("gpu_preview" if mode == "preview" else "gpu_final")
+        cmd = [os.path.join(REPO, "scripts", "render_scene.sh"), resolve(s["scene"], base),
+               "--quality", q, "--out", os.path.join(out, mode, s["id"]), "--jobs", str(s.get("jobs", m.get("jobs", "auto")))]
+        if s.get("frames"):
+            cmd += ["--frames", s["frames"]]
+        if mode == "preview":
+            cmd += ["--every", str(s.get("preview_every", m.get("preview_every", 12)))]
+        if s.get("args"):
+            cmd += ["--"] + [str(a) for a in s["args"]]
+        cmds.append((s["id"], q, cmd))
+        print(f"   shot {s['id']:>6}: {q:<12} frames {s.get('frames', 'scene range'):<10} {os.path.relpath(cmd[1], REPO) if cmd[1].startswith(REPO) else cmd[1]}")
+    if plan_only:
+        return
+
+    t0 = time.time()
+    results = []
+    for sid, q, cmd in cmds:
+        print(f"\n######## shot {sid} ({q})", flush=True)
+        t = time.time()
+        rc = subprocess.call(cmd, env=env)
+        results.append((sid, q, rc, time.time() - t))
+        if rc != 0:
+            print(f"shot {sid} failed (exit {rc}); continuing with the next shot", flush=True)
+    if mode == "final" and m.get("after") and all(r[2] == 0 for r in results):
+        cmd = m["after"].format(out=os.path.join(out, mode), repo=REPO)
+        print(f"\n######## after: {cmd}", flush=True)
+        results.append(("after", "-", subprocess.call(cmd, shell=True, env=env, cwd=base), 0))
+
+    lines = [f"# Job report: {m.get('name')} ({mode})", "", f"- Manifest: `{path}` (found via {how})",
+             f"- Output: `{os.path.join(out, mode)}`", "", "| Shot | Quality | Result | Time |", "|---|---|---|---|"]
+    for sid, q, rc, dt in results:
+        rep = os.path.join(out, mode, sid, "REPORT.md")
+        lines.append(f"| {sid} | {q} | {'ok' if rc == 0 else f'FAILED ({rc})'} | {dt / 60:.1f} min"
+                     + (f" ([report]({rep}))" if os.path.exists(rep) else "") + " |")
+    lines += ["", f"Total: {(time.time() - t0) / 60:.1f} min"]
+    os.makedirs(os.path.join(out, mode), exist_ok=True)
+    with open(os.path.join(out, mode, "JOB_REPORT.md"), "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    sys.exit(0 if all(r[2] == 0 for r in results) else 1)
+
+
+if __name__ == "__main__":
+    main()
