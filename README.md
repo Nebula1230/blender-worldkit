@@ -66,6 +66,42 @@ finish.handheld(camera, "INVESTIGATION", 0.45)
 finish.look(scene, haze=0.35, bloom=0.3, dispersion=0.012)
 ```
 
+## Rendering on a GPU
+
+Any scene module that defines `build(quality, args)` renders with one command. The command builds the scene once, picks how many parallel jobs the card can take, renders, and writes `OUT/REPORT.md`. See [docs/gpu.md](docs/gpu.md).
+
+```bash
+scripts/render_scene.sh worldkit/examples/yard.py --quality gpu_final --jobs auto -- --crowd 300 --haze --end 48
+```
+
+The command doesn't need a terminal session and resumes where it stopped: it reuses the saved scene and skips finished frames. That makes it a good fit for a background job on a rented GPU, including cheaper interruptible machines.
+
+### As a Lightning AI Job
+
+Lightning AI **Jobs** (part of the Lightning AI platform, not the PyTorch Lightning library) run a command on a machine you choose, with no terminal kept open. Install the SDK with `pip install lightning-sdk`, then:
+
+```python
+from lightning_sdk import Job, Machine
+
+job = Job.run(
+    name="yard-gpu-test",
+    machine=Machine.L4,          # the GPU you use; check the exact name in your SDK version
+    command="cd /teamspace/studios/this_studio/blender-worldkit && "
+            "scripts/render_scene.sh worldkit/examples/yard.py --quality gpu_final --jobs auto "
+            "--out /teamspace/studios/this_studio/out/yard -- --crowd 300 --haze --end 48",
+    interruptible=True,          # cheaper; if the machine is reclaimed, run the job again: it resumes
+)
+job.wait()
+print(job.status)
+```
+
+Before you rely on it:
+
+1. **The job must see the installed tools:** Blender in `tools/blender`, the extensions under `~/.config/blender`, the MakeHuman packs and the mocap clips. If your jobs start from the Studio environment, run `scripts/gpu_cloud_setup.sh` once in the Studio. If they start from a bare image, put `scripts/gpu_cloud_setup.sh &&` at the front of the command; that takes several minutes and ~1 GB on every run.
+2. **Write `--out` to persistent storage** (your Studio folder or teamspace storage), not the job's temporary disk. Deleting a finished job can delete its artifacts.
+3. **Machine names and `interruptible`** depend on your SDK version and plan. Check them in the [Lightning SDK](https://github.com/lightning-ai/sdk).
+4. **Run the same command once in a Studio terminal first.** Once it works there, move it into a job.
+
 ## Measured results (test yard, Blender 4.5.17, Intel i5-1345U laptop, no dedicated GPU)
 
 | Setting | Time per final frame | 1-minute reel (1,440 frames) |
