@@ -191,4 +191,4 @@ def test_gen3d_licence_depends_on_export(spec_file, registry):
     text = BASE.replace("meta: {name: t, fps: 30}", "meta: {name: t, fps: 30}\nassets: {ai: true}") \
         .replace("      - {use: core.plane", "      - {use: gen3d.model, name: jar, export: EXPORT}\n      - {use: core.plane")
     assert check(spec_file, text.replace("EXPORT", "vertex-colors")).ok
-    assert "gen3d.model: licence 'non-commercial: nvdiffrast" in errors(check(spec_file, text.replace("EXPORT", "textured")))
+    assert "gen3d.model: licence 'non-commercial: nvdiffrast" in errors(check(spec_file, text.replace("EXPORT", "textured-noncommercial")))

@@ -173,6 +173,17 @@ def eval_z(meshes):
     return (lo, hi) if lo <= hi else (0.0, 0.0)
 
 
+def rest_pose(rig):
+    """Every pose bone back to rest (identity). glTF clips key only the channels they move: an unkeyed bone must sit
+    at rest, not keep the pose of the last clip evaluated (Blender keeps it: a pack dog played "idle" lying in its
+    "death" pose)."""
+    for pb in rig.pose.bones:
+        pb.location = (0.0, 0.0, 0.0)
+        pb.rotation_mode = "QUATERNION"
+        pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        pb.scale = (1.0, 1.0, 1.0)
+
+
 def _collection(collection):
     if collection is not None:
         return collection
@@ -353,38 +364,53 @@ def _import_glb(path, col):
         arm.animation_data.action = None
         for t in list(arm.animation_data.nla_tracks):
             arm.animation_data.nla_tracks.remove(t)
+    if arm is not None:
+        rest_pose(arm)
+        _z_up(arm)
     return arm, meshes, acts
+
+
+def _z_up(arm):
+    """Bake the armature object's rotation into its bones: the glTF importer leaves armature space Y-up (glTF) under
+    a quaternion object rotation, while retargeting, gaits and speed estimates work in a Z-up armature space facing
+    -Y (MPFB's convention). Pose keys are bone-relative, so clips stay valid; the scale stays on the object (location
+    keys keep their units). Afterwards the object uses Euler rotation, so a facing turn about Z takes effect."""
+    bpy.context.view_layer.update()
+    if arm.matrix_world.to_quaternion().angle > 1e-4:
+        kids = [(o, o.matrix_world.copy()) for o in arm.children]
+        with bpy.context.temp_override(active_object=arm, object=arm, selected_objects=[arm],
+                                       selected_editable_objects=[arm]):
+            bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
+        for o, mw in kids:                                 # children keep their world placement
+            o.matrix_world = mw
+    arm.rotation_mode = "XYZ"
+    arm.rotation_euler = (0.0, 0.0, 0.0)
 
 
 def _clip_name(act):
     return act.name.split("|")[-1].split(".")[0].lower()
 
 
-def _front_y(rig, clips=None):
-    """> 0 when the character faces +Y in its armature space: toes ahead of the feet (humanoids, rest pose), or the
-    head ahead of the tail / hips in the pack's idle or walk clip (creatures: their rest pose may be turned)."""
+LR_PAIRS = (("LeftUpLeg", "RightUpLeg"), ("FrontUpperLeg.L", "FrontUpperLeg.R"), ("FrontLeg.L", "FrontLeg.R"),
+            ("BackUpperLeg.L", "BackUpperLeg.R"), ("BackLeg.L", "BackLeg.R"), ("UpperLeg.L", "UpperLeg.R"))
+
+
+def facing_turn(rig):
+    """Degrees to turn `rig` about Z so it faces -Y (MPFB's convention, agents' instance yaw pi): its forward is
+    left x up, with `left` from a left/right leg pair of its rest skeleton (Z-up armature space). Snapped to the
+    nearest 90 degrees when within 10."""
     B = rig.data.bones
-    if "LeftToeBase" in B and "LeftFoot" in B:
-        return B["LeftToeBase"].head_local.y - B["LeftFoot"].head_local.y
-    head = next((n for n in ("Head", "Neck3", "Neck") if n in B), None)
-    back = next((n for n in ("Tail1", "Tail", "Hips", "Back", "Body") if n in B), None)
-    if not head or not back:
+    pair = next(((a, b) for a, b in LR_PAIRS if a in B and b in B), None)
+    if pair is None:
         return 0.0
-    act = next((clips[k] for k in ("idle", "walk") if clips and k in clips), None)
-    sc = bpy.context.scene
-    f = sc.frame_current
-    if act is not None:
-        rig.animation_data_create()
-        rig.animation_data.action = act
-        if hasattr(rig.animation_data, "action_slot") and act.slots:
-            rig.animation_data.action_slot = act.slots[0]
-        sc.frame_set(int(act.frame_range[0]) + 1)
-    pb = rig.pose.bones
-    d = pb[head].head.y - pb[back].head.y
-    if act is not None:
-        rig.animation_data.action = None
-        sc.frame_set(f)
-    return d
+    left = B[pair[0]].head_local - B[pair[1]].head_local
+    fwd = Vector((left.y, -left.x))                       # left x up (z) in the XY plane
+    if fwd.length < 1e-6:
+        return 0.0
+    turn = math.degrees(-math.pi / 2 - math.atan2(fwd.y, fwd.x))
+    turn = (turn + 180.0) % 360.0 - 180.0
+    snap = round(turn / 90.0) * 90.0
+    return snap if abs(turn - snap) < 10.0 else turn
 
 
 def _mesh_speed(ch, act, L, f0, duty=0.6, step=2):
@@ -393,33 +419,34 @@ def _mesh_speed(ch, act, L, f0, duty=0.6, step=2):
     import numpy as np
     sc = bpy.context.scene
     rig = ch.rig
-    dg = bpy.context.evaluated_depsgraph_get()
 
     def local():
+        """World vertex positions as (across, along the rig's Y axis, up), in metres: robust to any parenting or
+        parent-inverse matrix a glTF import leaves between the mesh and its armature."""
+        dg = bpy.context.evaluated_depsgraph_get()        # fetched after the action change (relations rebuilt)
+        R = rig.matrix_world.to_3x3().normalized()
+        ax = np.array([R.col[0][:], R.col[1][:], (0.0, 0.0, 1.0)])
         out = []
-        inv = rig.matrix_world.inverted()
         for o in ch.meshes:
             ev = o.evaluated_get(dg)
             me = ev.to_mesh()
-            M = inv @ o.matrix_world
+            M = o.matrix_world
             co = np.empty(len(me.vertices) * 3)
             me.vertices.foreach_get("co", co)
             co = co.reshape(-1, 3) @ np.array(M.to_3x3()).T + np.array(M.translation)
             out.append(co)
             ev.to_mesh_clear()
-        return np.concatenate(out) * rig.scale[0]
+        return np.concatenate(out) @ ax.T
 
     prev = sc.frame_current
     rig.animation_data_create()
     keep = rig.animation_data.action
-    rig.data.pose_position = "REST"
-    sc.frame_set(prev)
-    rest = local()
-    rig.data.pose_position = "POSE"
-    low = rest[:, 2] < rest[:, 2].min() + 0.06 * (rest[:, 2].max() - rest[:, 2].min())
     rig.animation_data.action = act
     if hasattr(rig.animation_data, "action_slot") and act.slots:
         rig.animation_data.action_slot = act.slots[0]
+    sc.frame_set(int(f0))
+    first = local()                                       # the feet: lowest vertices in the clip's own first pose
+    low = first[:, 2] < first[:, 2].min() + 0.06 * (first[:, 2].max() - first[:, 2].min())
     ys = []
     for f in range(int(f0), int(f0 + L) + 1, step):
         sc.frame_set(f)
@@ -459,7 +486,7 @@ def _cast_pack(spec, name, col):
         pb.rotation_mode = "QUATERNION"
     turn = spec.get("turn")
     if turn is None:                                      # face -Y like MPFB (agents' instance yaw pi then fits)
-        turn = 180.0 if _front_y(arm, clips) > 0 else 0.0
+        turn = facing_turn(arm)
     arm.rotation_euler.z += math.radians(turn)
     if spec.get("height"):
         arm.data.pose_position = "REST"
@@ -469,7 +496,7 @@ def _cast_pack(spec, name, col):
         arm.scale = tuple(c * spec["height"] / max(z1 - z0, 1e-6) for c in arm.scale)
     title = meta.get("title", spec["name"])
     assets._credit_add({"text": f"{title}: {credit}" + (f", {meta['url']}" if meta.get("url") else ""), "license": lic})
-    return Character("pack", name, arm, meshes, skeleton, source=path, licence=lic, clips=clips, bone_map=key)
+    return Character("pack", name, arm, meshes, skeleton, source=path, licence=lic, clips=clips, bone_map=key, turn=turn)
 
 
 # ---------------------------------------------------------------- AI / plain meshes: auto-rigging
@@ -1069,6 +1096,7 @@ def loop(rig, action, L, frames=(1, 250), phase=0, scale=1.0, f0=None):
     f0 = action.frame_range[0] if f0 is None else f0
     rig.animation_data_create()
     rig.animation_data.action = None
+    rest_pose(rig)                                        # bones a clip leaves unkeyed play at rest
     for t in list(rig.animation_data.nla_tracks):
         rig.animation_data.nla_tracks.remove(t)
     trk = rig.animation_data.nla_tracks.new()

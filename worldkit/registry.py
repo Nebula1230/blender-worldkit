@@ -350,7 +350,8 @@ def check(name, params, path=()):
 _PERMISSIVE = ("procedural", "cc0", "public domain", "public-domain", "pd", "mit", "apache-2.0", "apache", "bsd",
                "bsd-2-clause", "bsd-3-clause", "isc", "zlib", "mpl-2.0", "ofl", "unlicense", "gpl", "gpl-2.0", "gpl-3.0",
                "gpl-3.0-or-later", "lgpl", "lgpl-3.0", "cc-by", "cc-by-4.0", "cc-by-3.0", "cc-by-sa", "cc-by-sa-4.0",
-               "cc0/cc-by (filtered)", "own", "engine")
+               "cc0/cc-by (filtered)", "own", "engine", "cmu mocap", "cmu", "nvidia open model license",
+               "mixamo", "adobe mixamo")
 
 
 def licence_class(lic):
