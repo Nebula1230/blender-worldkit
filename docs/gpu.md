@@ -199,3 +199,8 @@ On a machine with more than one GPU (e.g. Lightning's T4 x2), `render_scene.sh` 
 card, round-robin (`CUDA_VISIBLE_DEVICES`), so `--jobs 2` on 2 cards = one job per card, `--jobs 4` = two per card;
 `--jobs auto` probes up to 4. `WORLDKIT_PIN_GPUS=0` gives every job every card (Blender's default). Look passes run
 2 jobs by default (`look_jobs` in the manifest).
+
+**Tuning limits** (environment): `WORLDKIT_MAX_JOBS` (default 4) caps how many parallel renders `--jobs auto`
+probes, `WORLDKIT_VRAM_CAP` (default 0.90) the share of VRAM a job count may peak at, `WORLDKIT_RAM_FREE_MIN`
+(default 20 %) the system RAM that must stay free. To fill the card: `WORLDKIT_MAX_JOBS=6 WORLDKIT_VRAM_CAP=0.95`.
+More VRAM in use only helps while frames/minute still rise; the probe keeps the fastest count it measured.

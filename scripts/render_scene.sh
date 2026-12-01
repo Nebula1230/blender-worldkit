@@ -132,7 +132,7 @@ if [[ "$JOBS" == auto ]]; then
   else
     say "2/4 tune: probing 1..4 parallel jobs (3 frames each)"
     BEST=1; BEST_TP=0
-    for J in 1 2 3 4; do
+    for J in $(seq 1 "${WORLDKIT_MAX_JOBS:-4}"); do
       P="$OUT/probe/j$J"; rm -rf "$P"; mkdir -p "$P"
       PEAK_FILE="$P/peak"; echo 0 > "$PEAK_FILE"
       echo 100 > "$P/ramfree"
@@ -156,8 +156,8 @@ if [[ "$JOBS" == auto ]]; then
       echo "jobs $J: $N frames in ${W%.*} s → $TP frames/min, VRAM peak $PEAK / $VRAM_TOTAL MiB, RAM free min $RAMFREE %" | tee -a "$OUT/tune.txt"
       [[ $OK == 1 ]] || { echo "  (a job failed: $P/job_*.log) → stop"; break; }
       if python3 -c "import sys; sys.exit(0 if $TP > $BEST_TP * 1.08 else 1)"; then BEST=$J; BEST_TP=$TP; else break; fi
-      python3 -c "import sys; sys.exit(0 if $PEAK > 0.9 * $VRAM_TOTAL else 1)" && { echo "  VRAM above 90 % → stop"; break; }
-      (( RAMFREE < 20 )) && { echo "  system RAM below 20 % free → stop (each job holds its own copy of the scene)"; break; }
+      python3 -c "import sys; sys.exit(0 if $PEAK > ${WORLDKIT_VRAM_CAP:-0.90} * $VRAM_TOTAL else 1)" && { echo "  VRAM above the cap (${WORLDKIT_VRAM_CAP:-0.90}) → stop"; break; }
+      (( RAMFREE < ${WORLDKIT_RAM_FREE_MIN:-20} )) && { echo "  system RAM below 20 % free → stop (each job holds its own copy of the scene)"; break; }
       (( PE >= FE )) && break
     done
     JOBS=$BEST; echo "→ $JOBS parallel job(s)" | tee -a "$OUT/tune.txt"
