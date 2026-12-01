@@ -204,3 +204,11 @@ card, round-robin (`CUDA_VISIBLE_DEVICES`), so `--jobs 2` on 2 cards = one job p
 probes, `WORLDKIT_VRAM_CAP` (default 0.90) the share of VRAM a job count may peak at, `WORLDKIT_RAM_FREE_MIN`
 (default 20 %) the system RAM that must stay free. To fill the card: `WORLDKIT_MAX_JOBS=6 WORLDKIT_VRAM_CAP=0.95`.
 More VRAM in use only helps while frames/minute still rise; the probe keeps the fastest count it measured.
+
+## Several shots at once
+`job.py --parallel-shots N` runs N shots side by side on the same GPU(s), each with `WORLDKIT_JOBS_PER_SHOT`
+renders (default 1) instead of the auto probe (probes would fight over VRAM). Use it when a shot's renders wait on
+the CPU (heavy animated crowds): another shot keeps the GPU busy. Each shot logs to `OUT/<mode>/<shot>/logs/run.log`.
+Mind VRAM: N shots x renders per shot x the heaviest shot's memory must fit (on an L4, 2 x 1 or 2 x 2 for most reels).
+To use several machines instead, split with `--only` (e.g. `--only A,B,C` and `--only D,E,F`) and import every
+results archive on the laptop.
