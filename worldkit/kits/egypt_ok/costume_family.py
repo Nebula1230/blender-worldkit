@@ -386,9 +386,17 @@ def sheath_dress(body, i):
     mesh.attributes.remove(mesh.attributes["ag_ang"])
     ob.parent = rig
     ob.modifiers.new("arm", "ARMATURE").object = rig
-    sol = ob.modifiers.new("cloth", "SOLIDIFY")
-    sol.thickness, sol.offset, sol.use_even_offset = 0.003, 1.0, True
+    safe_solidify(ob.modifiers.new("cloth", "SOLIDIFY"), 0.003)
     return ob, skirt, _leg_colliders(body)
+
+
+def safe_solidify(sol, thickness):
+    """Cloth thickness without spikes: even-thickness solidify shoots vertices metres away where swaying cloth folds
+    sharply (measured: 28 m on one frame of a baked dress), so no even offset and a clamped offset."""
+    sol.thickness, sol.offset = thickness, 1.0
+    sol.use_even_offset = False
+    sol.thickness_clamp = 1.0
+    return sol
 
 
 def shorten(ob, rig, skirt, top, bottom, new_bottom, keep=0.04):
@@ -430,11 +438,24 @@ def dress(body):
         knee = rig.data.bones[AG.bone_name(rig, "LeftLeg")].head_local
         top, bottom = hips.z + 0.07, hips.z - 0.44
         shorten(out["kilt"], rig, out["skirt"], top, bottom, knee.z + 0.3 * (hips.z - knee.z))
+        sol = out["kilt"].modifiers.get("cloth")
+        if sol is not None:
+            safe_solidify(sol, sol.thickness)
     return out
 
 
+DRESS_BAKE = dict(stiffness=150.0, damping=9.0, margin=0.02, project=True)   # long skirts: stiffer than a kilt
+
+
 def bake(body, rig, act, frames, walker):
-    return BASE.bake(body, rig, act, frames, walker)
+    """Kilts: the base costume's bake. Dresses: the same solver, stiffer (their skirt bones are twice a kilt's
+    length, so the base settings let the hem swing ~0.5 m)."""
+    if not body.get("dress"):
+        return BASE.bake(body, rig, act, frames, walker)
+    from worldkit import mocap
+    wind = (0.0, 0.8, 0.0) if walker else (0.0, 0.0, 0.0)
+    return mocap.bake_skirt(rig, act, body["skirt"], AG.bone_name(rig, "Hips"), body["colliders"], frames, wind=wind,
+                            **DRESS_BAKE)
 
 
 # ---------------------------------------------------------------- props

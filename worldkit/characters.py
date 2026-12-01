@@ -149,11 +149,28 @@ class Character:
 
     @property
     def height(self):
-        zs = [(o.matrix_world @ Vector(c)).z for o in self.meshes for c in o.bound_box]
-        return (max(zs) - min(zs)) if zs else 0.0
+        """Height of the deformed meshes at the current frame (skinned glTF meshes deform from their bind data, so
+        their undeformed bounding boxes do not tell)."""
+        z0, z1 = eval_z(self.meshes)
+        return z1 - z0
 
     def __repr__(self):
         return f"<Character {self.kind}:{self.name} {self.skeleton} bones={len(self.rig.data.bones)}>"
+
+
+def eval_z(meshes):
+    """(zmin, zmax) in world space of the deformed meshes at the current frame and pose."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    lo, hi = float("inf"), float("-inf")
+    for o in meshes:
+        ev = o.evaluated_get(dg)
+        me = ev.to_mesh()
+        M = o.matrix_world
+        for v in me.vertices:
+            z = (M @ v.co).z
+            lo, hi = min(lo, z), max(hi, z)
+        ev.to_mesh_clear()
+    return (lo, hi) if lo <= hi else (0.0, 0.0)
 
 
 def _collection(collection):
@@ -310,7 +327,9 @@ def _fcurves(act):
 def _import_glb(path, col):
     """Import a glTF; returns (armature or None, meshes, new actions). Empties and parents removed."""
     before_o, before_a = set(bpy.data.objects), set(bpy.data.actions)
-    bpy.ops.import_scene.gltf(filepath=path)
+    # TEMPERANCE: bones point at their child with real lengths (the default heuristic leaves Quaternius bones ~0.1 mm
+    # long, which breaks leg-length scaling of retargeted clips)
+    bpy.ops.import_scene.gltf(filepath=path, bone_heuristic="TEMPERANCE")
     new = [o for o in bpy.data.objects if o not in before_o]
     acts = [a for a in bpy.data.actions if a not in before_a]
     arm = next((o for o in new if o.type == "ARMATURE"), None)
@@ -341,6 +360,76 @@ def _clip_name(act):
     return act.name.split("|")[-1].split(".")[0].lower()
 
 
+def _front_y(rig, clips=None):
+    """> 0 when the character faces +Y in its armature space: toes ahead of the feet (humanoids, rest pose), or the
+    head ahead of the tail / hips in the pack's idle or walk clip (creatures: their rest pose may be turned)."""
+    B = rig.data.bones
+    if "LeftToeBase" in B and "LeftFoot" in B:
+        return B["LeftToeBase"].head_local.y - B["LeftFoot"].head_local.y
+    head = next((n for n in ("Head", "Neck3", "Neck") if n in B), None)
+    back = next((n for n in ("Tail1", "Tail", "Hips", "Back", "Body") if n in B), None)
+    if not head or not back:
+        return 0.0
+    act = next((clips[k] for k in ("idle", "walk") if clips and k in clips), None)
+    sc = bpy.context.scene
+    f = sc.frame_current
+    if act is not None:
+        rig.animation_data_create()
+        rig.animation_data.action = act
+        if hasattr(rig.animation_data, "action_slot") and act.slots:
+            rig.animation_data.action_slot = act.slots[0]
+        sc.frame_set(int(act.frame_range[0]) + 1)
+    pb = rig.pose.bones
+    d = pb[head].head.y - pb[back].head.y
+    if act is not None:
+        rig.animation_data.action = None
+        sc.frame_set(f)
+    return d
+
+
+def _mesh_speed(ch, act, L, f0, duty=0.6, step=2):
+    """Ground speed (m per frame) of an in-place cycle: the feet (lowest vertices at rest) slide back by one stride
+    during stance, in the character's own frame."""
+    import numpy as np
+    sc = bpy.context.scene
+    rig = ch.rig
+    dg = bpy.context.evaluated_depsgraph_get()
+
+    def local():
+        out = []
+        inv = rig.matrix_world.inverted()
+        for o in ch.meshes:
+            ev = o.evaluated_get(dg)
+            me = ev.to_mesh()
+            M = inv @ o.matrix_world
+            co = np.empty(len(me.vertices) * 3)
+            me.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3) @ np.array(M.to_3x3()).T + np.array(M.translation)
+            out.append(co)
+            ev.to_mesh_clear()
+        return np.concatenate(out) * rig.scale[0]
+
+    prev = sc.frame_current
+    rig.animation_data_create()
+    keep = rig.animation_data.action
+    rig.data.pose_position = "REST"
+    sc.frame_set(prev)
+    rest = local()
+    rig.data.pose_position = "POSE"
+    low = rest[:, 2] < rest[:, 2].min() + 0.06 * (rest[:, 2].max() - rest[:, 2].min())
+    rig.animation_data.action = act
+    if hasattr(rig.animation_data, "action_slot") and act.slots:
+        rig.animation_data.action_slot = act.slots[0]
+    ys = []
+    for f in range(int(f0), int(f0 + L) + 1, step):
+        sc.frame_set(f)
+        ys.append(local()[low, 1])
+    rig.animation_data.action = keep
+    sc.frame_set(prev)
+    ys = np.array(ys)
+    return float(np.median(ys.max(0) - ys.min(0))) / max(1.0, duty * L)
+
+
 def _cast_pack(spec, name, col):
     pack = spec.get("pack", "quaternius")
     path = spec.get("path") or os.path.join(ROOT, pack, f"{spec['name']}.glb")
@@ -366,14 +455,18 @@ def _cast_pack(spec, name, col):
         skeleton = "cmu"
     elif any(all(f in arm.data.bones for f in feet) for feet in QUAD_FEET):
         skeleton = "quadruped"
-    if spec.get("turn"):                                  # explicit facing fix (degrees about Z)
-        arm.rotation_euler.z += math.radians(spec["turn"])
-    if spec.get("height"):
-        bpy.context.view_layer.update()
-        zs = [(arm.matrix_world.inverted() @ (o.matrix_world @ Vector(c))).z for o in meshes for c in o.bound_box]
-        arm.scale = (spec["height"] / max(max(zs) - min(zs), 1e-6),) * 3        # armature units -> metres
     for pb in arm.pose.bones:
         pb.rotation_mode = "QUATERNION"
+    turn = spec.get("turn")
+    if turn is None:                                      # face -Y like MPFB (agents' instance yaw pi then fits)
+        turn = 180.0 if _front_y(arm, clips) > 0 else 0.0
+    arm.rotation_euler.z += math.radians(turn)
+    if spec.get("height"):
+        arm.data.pose_position = "REST"
+        bpy.context.view_layer.update()
+        z0, z1 = eval_z(meshes)
+        arm.data.pose_position = "POSE"
+        arm.scale = tuple(c * spec["height"] / max(z1 - z0, 1e-6) for c in arm.scale)
     title = meta.get("title", spec["name"])
     assets._credit_add({"text": f"{title}: {credit}" + (f", {meta['url']}" if meta.get("url") else ""), "license": lic})
     return Character("pack", name, arm, meshes, skeleton, source=path, licence=lic, clips=clips, bone_map=key)
@@ -989,22 +1082,6 @@ def loop(rig, action, L, frames=(1, 250), phase=0, scale=1.0, f0=None):
     return st
 
 
-def _foot_speed(rig, act, L, f0, duty=0.6):
-    """Ground speed (m per frame, armature units) of an in-place cycle from its feet sliding back during stance."""
-    from . import mocap
-    feet = next((f for f in QUAD_FEET if all(b in rig.data.bones for b in f)),
-                [b for b in ("LeftFoot", "RightFoot") if b in rig.data.bones])
-    if not feet:
-        return 0.0
-    fr = list(range(int(f0), int(f0 + L) + 1))
-    tr = mocap.pose_track(rig, act, fr, feet)
-    vs = []
-    for b in feet:
-        y = [(T[b] @ Vector((0, rig.data.bones[b].length, 0))).y for T in tr]
-        vs.append((max(y) - min(y)) / max(1.0, duty * L))
-    return sum(vs) / len(vs)
-
-
 def motion_action(ch, motion, **kw):
     """(action, cycle frames, ground speed m/frame) for `motion` on character `ch` (cached per motion key)."""
     from . import mocap
@@ -1016,7 +1093,8 @@ def motion_action(ch, motion, **kw):
         act = ch.clips[clipkey]
         f0, f1 = act.frame_range
         L = max(2, int(round(f1 - f0)))
-        v = _foot_speed(ch.rig, act, L, f0) * ch.rig.scale[0] if "walk" in clipkey or "run" in clipkey or "gallop" in clipkey else 0.0
+        moving = any(k in clipkey for k in ("walk", "run", "gallop", "trot"))
+        v = _mesh_speed(ch, act, L, f0) if moving else 0.0
         out = (act, L, v, f0)
     elif ch.skeleton == "cmu":
         clip = _clip(motion)
@@ -1034,8 +1112,9 @@ def motion_action(ch, motion, **kw):
         ch.rig.animation_data.action = None
         out = (act, L, v, 1)
     else:
-        act, L, v = gait(ch.rig, kind=motion if motion in GAITS else "walk", **kw)
-        out = (act, L, v * ch.rig.scale[0], 1)
+        kind = motion if motion in GAITS else "walk"
+        act, L, v = gait(ch.rig, kind=kind, **kw)
+        out = (act, L, _mesh_speed(ch, act, L, 1, duty=GAITS[kind]["duty"]) if kind != "idle" else 0.0, 1)
     ch.actions[key] = out
     return out
 
