@@ -323,7 +323,7 @@ PY
 if [[ $STILLCHECK == 1 ]]; then
   say "5/5 still checks"
   PY=python3
-  python3 -c "import numpy" 2>/dev/null || PY="$(ls "$(dirname "$(realpath "$BL")")"/*/python/bin/python3* 2>/dev/null | head -1)"
+  python3 -c "import numpy" 2>/dev/null || PY="$(ls "$(dirname "$(realpath "$BL")")"/*/python/bin/python3* 2>/dev/null | head -1 || true)"
   if [[ -n "$PY" ]]; then
     if [[ "$FRAME_DIR" == "$OUT/frames" ]]; then
       "$PY" "$REPO/post/stillcheck.py" "$OUT" || echo "still checks failed (not fatal)"
