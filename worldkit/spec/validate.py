@@ -562,7 +562,7 @@ def _cue(res, cue, path, shot=None):
 
 
 POST_KEYS = ("name", "fps", "size", "out_dir", "frames", "tools", "narrator", "voice", "grade", "edit", "mix", "music",
-             "overlay", "sound", "segments", "shots")
+             "overlay", "sound", "segments", "shots", "realism")
 
 
 def _post(res, post):

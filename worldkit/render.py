@@ -461,6 +461,13 @@ def build(scene_path, out, quality, args):
             print("TRACKS", tp, flush=True)
     except Exception as e:
         print(f"[render] tracks not written ({type(e).__name__}: {e})", flush=True)
+    try:
+        from worldkit import passes                 # control passes for the AI realism pass (post/realism.py)
+        pp = passes.write(out, sc)
+        if pp:
+            print("PASSES", pp, flush=True)
+    except Exception as e:
+        print(f"[render] passes.json not written ({type(e).__name__}: {e})", flush=True)
     if os.environ.get("WORLDKIT_FINGERPRINT") == "1":
         from worldkit import fingerprint                # compare builds without rendering (refactors)
         print("FINGERPRINT", fingerprint.write(out, sc), flush=True)

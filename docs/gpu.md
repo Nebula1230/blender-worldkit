@@ -108,6 +108,50 @@ Idea: render the shot quickly in Blender (layout, camera move, people, light), e
 - **ComfyUI side:** start it (`tools/ComfyUI/.venv/bin/python tools/ComfyUI/main.py --listen 127.0.0.1`), open it through an SSH tunnel, load Workflow → Browse Templates → Video → Wan VACE, feed the depth sequence as the control video and one graded beauty frame as the reference image. This step stays manual: workflows change with every ComfyUI/Wan release.
 - **Use it for** organic scenes (people, nature, streets). **Avoid it for** precise engineering mechanisms, text, diagrams and anything that must stay physically exact: details drift and flicker between chunks, and every "fact" it invents is unlabelled stylisation.
 
+### Automated realism pass (`post/realism.py` + `worldkit.passes`)
+The manual steps above as one command, per shot, guided by our 3D so layout, camera and the hero stay ours.
+
+1. **Passes at render time:** call `passes.enable(scene)` at the end of the shot build (spec step `passes.enable`,
+   stage `atmosphere`). Renders then also write `OUT/passes/{depth,normal,lineart,people}/f_####.png`:
+   16-bit inverse depth with one range per shot (camera rays over the shot), camera-space normals, line art
+   (Sobel of normals + depth), the people mask (object index of the agent collections). Optional Cryptomatte
+   (multilayer EXR, ~20 MB/frame). Cost: a few GPU compositor nodes, ~40 MB of film memory.
+2. **On the GPU machine:**
+   ```
+   scripts/gpu_cloud_setup.sh --with-comfyui --with-wan --with-wan-14b-fp8    # once (~45 GB download)
+   python3 post/realism.py serve                                              # ComfyUI on 127.0.0.1:8188
+   python3 post/realism.py run out/<video>/preview --spec reel.json [--shots A,G] [--dry-run]
+   ```
+   It needs finished frames, so it runs after the renders: by hand after a preview job, or as a final job's
+   `after` hook (`"after": "python3 {repo}/post/realism.py serve && python3 {repo}/post/realism.py run {out}
+   --spec ../reel.json"`; job.py runs `after` for finals only). Not a `gpu_tasks` entry: those start while
+   the shots still render.
+3. **What it does:** 16 fps, 81-frame chunks overlapping by 8, each continuing from the previous chunk's last
+   frames (kept by the VACE mask). Control = depth (or `depth_pose`: DWPose skeletons over the depth inside the
+   people mask). The latent starts from our beauty frames, with denoise = the people strength. A noise mask
+   (differential diffusion) gives the set `strength / people` of it. The reference image is our beauty frame
+   (or an accepted library `texture/ref_*`).
+4. **Caching:** per chunk in `OUT/<shot>/realism/cache/<key>` (inputs, settings, workflow and previous chunk
+   hashed), so a re-run only redoes what changed.
+5. **QA:** the hero track (`tracks.json`) located by template matching in every 8th AI frame. If it drifts more
+   than `max_drift_px` (p90), loses contrast (`min_contrast`, the mark) or is not found, the chunk falls back to
+   our 3D frames. Flicker at the joins is measured against the 3D input. `contact.png` is an A/B sheet.
+6. **Output:** cross-faded overlaps, RIFE back to the shot's fps, Lanczos to the beauty size:
+   `OUT/<shot>/realism/frames/f_####.png` (same numbers as `frames/`; feed them to reelpost with `--step 1`),
+   `realism/REALISM.md`, `realism.json`, and an "AI-enhanced" block in `OUT/<shot>/CREDITS.md`.
+
+**Models and cost (estimates, not measured yet):**
+
+| `model` | VRAM | 720×1280, 81 frames, 20 steps |
+|---|---|---|
+| `wan21-vace-1.3b` | ~10–12 GB | ~6–10 min on an L4 (trained at 480p: try 480×832 for looks) |
+| `wan21-vace-14b-fp8` | ~20–23 GB on a 24 GB card (text encoder offloaded after encoding) | ~30–45 min on an L4 |
+| `wan21-vace-14b` (fp16) | 40 GB+ (A100/H100) | ~10–15 min on an A100 |
+
+A 6 s shot is 2 chunks. Iterate looks with the 1.3B model on 1–2 shots, then run the 14B on the shots that need it.
+Presets (`realism_preset/<name>`) and accepted reference frames (`texture/ref_<video>_<shot>`) live in the
+asset library: `realism.py preset save|list`, `realism.py accept OUT/<shot> --spec reel.json`.
+
 ## AI sound from the picture (foley)
 
 - **[MMAudio](https://arxiv.org/pdf/2412.15322)** (open source): synchronised sound effects from video, optional text prompt. Fast on a GPU (seconds per 8 s clip).

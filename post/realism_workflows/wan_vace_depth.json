@@ -1,0 +1,287 @@
+{
+ "meta": {
+  "doc": "Wan 2.1 VACE video-to-video guided by our 3D: the control video is the depth pass (the first `overlap` frames are the previous chunk's output, masked as kept), the latent starts from our beauty frames (denoise = strength), a per-pixel noise mask (differential diffusion) lets people change more than the environment, and the graded beauty frame is the VACE reference image. Placeholders {{name}} are filled by post/realism.py.",
+  "save_node": "40",
+  "custom_nodes": {
+   "VHS_LoadImagesPath": "ComfyUI-VideoHelperSuite"
+  },
+  "licence": "Apache-2.0 (Wan 2.1) + GPL-3.0 (ComfyUI)"
+ },
+ "prompt": {
+  "1": {
+   "class_type": "UNETLoader",
+   "inputs": {
+    "unet_name": "{{unet}}",
+    "weight_dtype": "{{weight_dtype}}"
+   }
+  },
+  "2": {
+   "class_type": "CLIPLoader",
+   "inputs": {
+    "clip_name": "{{clip}}",
+    "type": "wan",
+    "device": "default"
+   }
+  },
+  "3": {
+   "class_type": "VAELoader",
+   "inputs": {
+    "vae_name": "{{vae}}"
+   }
+  },
+  "4": {
+   "class_type": "ModelSamplingSD3",
+   "inputs": {
+    "model": [
+     "1",
+     0
+    ],
+    "shift": "{{shift}}"
+   }
+  },
+  "5": {
+   "class_type": "DifferentialDiffusion",
+   "inputs": {
+    "model": [
+     "4",
+     0
+    ]
+   }
+  },
+  "6": {
+   "class_type": "CLIPTextEncode",
+   "inputs": {
+    "text": "{{prompt}}",
+    "clip": [
+     "2",
+     0
+    ]
+   }
+  },
+  "7": {
+   "class_type": "CLIPTextEncode",
+   "inputs": {
+    "text": "{{negative}}",
+    "clip": [
+     "2",
+     0
+    ]
+   }
+  },
+  "10": {
+   "class_type": "VHS_LoadImagesPath",
+   "inputs": {
+    "directory": "{{control_dir}}",
+    "image_load_cap": 0,
+    "skip_first_images": 0,
+    "select_every_nth": 1
+   }
+  },
+  "11": {
+   "class_type": "VHS_LoadImagesPath",
+   "inputs": {
+    "directory": "{{beauty_dir}}",
+    "image_load_cap": 0,
+    "skip_first_images": 0,
+    "select_every_nth": 1
+   }
+  },
+  "12": {
+   "class_type": "VHS_LoadImagesPath",
+   "inputs": {
+    "directory": "{{vace_mask_dir}}",
+    "image_load_cap": 0,
+    "skip_first_images": 0,
+    "select_every_nth": 1
+   }
+  },
+  "13": {
+   "class_type": "ImageToMask",
+   "inputs": {
+    "image": [
+     "12",
+     0
+    ],
+    "channel": "red"
+   }
+  },
+  "14": {
+   "class_type": "VHS_LoadImagesPath",
+   "inputs": {
+    "directory": "{{noise_mask_dir}}",
+    "image_load_cap": 0,
+    "skip_first_images": 0,
+    "select_every_nth": 1
+   }
+  },
+  "15": {
+   "class_type": "ImageToMask",
+   "inputs": {
+    "image": [
+     "14",
+     0
+    ],
+    "channel": "red"
+   }
+  },
+  "16": {
+   "class_type": "VHS_LoadImagesPath",
+   "inputs": {
+    "directory": "{{ref_dir}}",
+    "image_load_cap": 1,
+    "skip_first_images": 0,
+    "select_every_nth": 1
+   }
+  },
+  "20": {
+   "class_type": "VAEEncode",
+   "inputs": {
+    "pixels": [
+     "11",
+     0
+    ],
+    "vae": [
+     "3",
+     0
+    ]
+   }
+  },
+  "21": {
+   "class_type": "VAEEncode",
+   "inputs": {
+    "pixels": [
+     "16",
+     0
+    ],
+    "vae": [
+     "3",
+     0
+    ]
+   }
+  },
+  "22": {
+   "class_type": "LatentConcat",
+   "inputs": {
+    "samples1": [
+     "21",
+     0
+    ],
+    "samples2": [
+     "20",
+     0
+    ],
+    "dim": "t"
+   }
+  },
+  "23": {
+   "class_type": "SetLatentNoiseMask",
+   "inputs": {
+    "samples": [
+     "22",
+     0
+    ],
+    "mask": [
+     "15",
+     0
+    ]
+   }
+  },
+  "24": {
+   "class_type": "WanVaceToVideo",
+   "inputs": {
+    "positive": [
+     "6",
+     0
+    ],
+    "negative": [
+     "7",
+     0
+    ],
+    "vae": [
+     "3",
+     0
+    ],
+    "width": "{{width}}",
+    "height": "{{height}}",
+    "length": "{{length}}",
+    "batch_size": 1,
+    "strength": "{{vace_strength}}",
+    "control_video": [
+     "10",
+     0
+    ],
+    "control_masks": [
+     "13",
+     0
+    ],
+    "reference_image": [
+     "16",
+     0
+    ]
+   }
+  },
+  "30": {
+   "class_type": "KSampler",
+   "inputs": {
+    "model": [
+     "5",
+     0
+    ],
+    "seed": "{{seed}}",
+    "steps": "{{steps}}",
+    "cfg": "{{cfg}}",
+    "sampler_name": "{{sampler}}",
+    "scheduler": "{{scheduler}}",
+    "positive": [
+     "24",
+     0
+    ],
+    "negative": [
+     "24",
+     1
+    ],
+    "latent_image": [
+     "23",
+     0
+    ],
+    "denoise": "{{denoise}}"
+   }
+  },
+  "31": {
+   "class_type": "TrimVideoLatent",
+   "inputs": {
+    "samples": [
+     "30",
+     0
+    ],
+    "trim_amount": [
+     "24",
+     3
+    ]
+   }
+  },
+  "32": {
+   "class_type": "VAEDecode",
+   "inputs": {
+    "samples": [
+     "31",
+     0
+    ],
+    "vae": [
+     "3",
+     0
+    ]
+   }
+  },
+  "40": {
+   "class_type": "SaveImage",
+   "inputs": {
+    "images": [
+     "32",
+     0
+    ],
+    "filename_prefix": "{{prefix}}"
+   }
+  }
+ }
+}

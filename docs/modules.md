@@ -415,3 +415,42 @@ GPU scripts print "skipped" and exit 0 without an NVIDIA GPU. Non-commercial bac
 | MDM, MoMask | code MIT; weights trained on HumanML3D / AMASS (no commercial use or training); MDM loads SMPL | non-commercial only |
 | GVHMR (+ SMPL / SMPL-X) | education, research, non-profit only; SMPL non-commercial | non-commercial only |
 | HY-Motion (Tencent) | licence excludes the EU, UK and South Korea | not used |
+
+## passes and realism: the AI realism pass, guided by our 3D
+`worldkit.passes` (Blender) writes the control passes; `post/realism.py` (plain Python, on the GPU machine) drives
+ComfyUI + Wan 2.1 VACE with them. Details, models and costs: `docs/gpu.md` "Automated realism pass".
+
+```python
+from worldkit import passes
+passes.enable(scene)                      # end of the shot build: depth / normal / lineart / people (+ cryptomatte=True)
+passes.reapply(scene)                     # after anything that clears the compositor (finish.look)
+passes.write(out_dir, scene)              # OUT/passes/passes.json (depth range, settings)
+passes.depth_range(scene)                 # (near, far) metres: camera rays over the shot, else scene bounds
+```
+```
+python3 post/realism.py serve
+python3 post/realism.py run OUT --spec reel.json [--shots A,B] [--server URL] [--dry-run] [--force] [--keep-work]
+python3 post/realism.py check --spec reel.json
+python3 post/realism.py preset save|list [NAME --spec reel.json --shot A --tags t1,t2]
+python3 post/realism.py accept OUT/<shot> --spec reel.json     # reference frame -> library texture/ref_<video>_<shot>
+```
+- **Compositor:** the nodes only branch off the Render Layers node into File Output nodes (`OUT/passes/<kind>/f_####.png`).
+  The atmosphere haze, camera streak and Composite chain are not touched. Every node is tagged: `enable` is idempotent, `remove` takes them out.
+- **Depth:** the Z pass, not mist (the atmosphere owns mist), as 16-bit inverse depth (near/z) with one range for the whole shot.
+  `depth_mode="linear"` is the alternative.
+- **Normals:** camera space, through 9 camera-matrix drivers.
+- **Line art:** Sobel of normals + depth.
+- **People:** collections `AG_*`, `characters`, `Crowd*`, `people*`, `Agents*` (and their instancers) get `pass_index` 17 and an anti-aliased ID mask.
+- **Spec** (reel.json `realism`, or video.yaml `post.realism`, plug-in `realism.pass`):
+  `{model, workflow, defaults, shots: {A: {prompt, style, strength, people, preset, ref, ...}}, qa, server}`.
+  Per shot, settings merge in this order: built-in < model < defaults < library preset < shot.
+  Validated by `realism.validate()`.
+- **Settings:** `prompt`, `style` (appended), `negative`, `strength` (the set's denoise), `people` (the people's denoise), `vace_strength`,
+  `steps`, `cfg`, `seed` (+ chunk index), `shift`, `sampler`, `scheduler`, `width`×`height` (720×1280), `fps` 16,
+  `window` 81 (4n+1), `overlap` 8, `ref` (`middle` | `first` | `last` | frame | image path | `texture/<name>`),
+  `control` (`depth` | `lineart` | `normal`), `workflow` (`depth` | `depth_pose` | a template .json), `upscale`, `enabled`.
+- **QA:** `{track, max_drift_px 24, min_contrast 0.5, min_match 0.3, max_flicker 2.5, sample_every 8}`.
+- **Workflows:** `post/realism_workflows/*.json` are ComfyUI API prompts with `{{placeholders}}` plus a `meta` block
+  (`save_node`, `custom_nodes`). `preflight()` checks the server has every node class and model file before the first chunk.
+- **Library:** `realism_preset/<name>` units hold the look settings (no QA, no shot timing). `texture/ref_<video>_<shot>` holds the accepted reference frames.
+

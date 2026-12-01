@@ -1,34 +1,39 @@
 #!/usr/bin/env bash
 # Set up blender-worldkit on a rented Linux GPU machine (Vast.ai / RunPod / any Ubuntu + NVIDIA).
 #
-#   scripts/gpu_cloud_setup.sh [--all] [--with-comfyui] [--with-wan] [--with-wan-14b]
+#   scripts/gpu_cloud_setup.sh [--all] [--with-comfyui] [--with-wan] [--with-wan-14b] [--with-wan-14b-fp8]
 #                              [--with-mmaudio] [--with-trellis] [--skip-apt]
 #
 #   (no flag)        system libs, Blender 4.5 LTS, extensions, MakeHuman packs, CMU clips,
 #                    RIFE, ffmpeg, Cycles GPU check                                (~1 GB)
 #   --with-comfyui   ComfyUI + ComfyUI-Manager in tools/ComfyUI/.venv              (~6 GB)
 #   --with-wan       + Wan 2.1 VACE 1.3B, umt5-xxl fp8 text encoder, Wan VAE        (~10 GB)
-#   --with-wan-14b   + Wan 2.1 VACE 14B fp16 (needs a 24 GB+ GPU with offloading)  (~35 GB)
+#   --with-wan-14b   + Wan 2.1 VACE 14B fp16 (needs a 40 GB+ GPU, or offloading)   (~35 GB)
+#   --with-wan-14b-fp8  + Wan 2.1 VACE 14B for 24 GB cards (L4, 4090): loaded as fp8 (UNETLoader
+#                    weight_dtype fp8_e4m3fn, ~14 GB of weights); WAN14_FP8_URL=<url> fetches a
+#                    pre-quantised file instead of the fp16 one                     (~35 GB / ~18 GB)
+#                    post/realism.py runs the automated pass (docs/gpu.md "AI realism pass")
 #   --with-mmaudio   MMAudio (video-to-audio foley, ~6 GB VRAM) in tools/MMAudio/.venv
 #   --with-trellis   TRELLIS.2 image-to-3D (needs >= 24 GB VRAM, conda, CUDA toolkit 12.4)
 #   --all            comfyui + wan + mmaudio (+ trellis when the GPU has >= 24 GB)
 #
-# Re-runnable: finished steps are skipped. The AI tools are installed, not wired into a
-# one-click pass: docs/gpu.md explains how to use each. Not yet run end-to-end on a rented GPU.
+# Re-runnable: finished steps are skipped. The realism pass is automated (post/realism.py); the other
+# AI tools are installed only: docs/gpu.md explains how to use each. Not yet run end-to-end on a rented GPU.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
-COMFY=0; WAN=0; WAN14=0; MMAUDIO=0; TRELLIS=0; SKIP_APT=0
+COMFY=0; WAN=0; WAN14=0; WAN14FP8=0; MMAUDIO=0; TRELLIS=0; SKIP_APT=0
 for a in "$@"; do
   case "$a" in
     --all) COMFY=1; WAN=1; MMAUDIO=1; TRELLIS=auto;;
     --with-comfyui) COMFY=1;;
     --with-wan) COMFY=1; WAN=1;;
     --with-wan-14b) COMFY=1; WAN=1; WAN14=1;;
+    --with-wan-14b-fp8) COMFY=1; WAN=1; WAN14FP8=1;;
     --with-mmaudio) MMAUDIO=1;;
     --with-trellis) TRELLIS=1;;
     --skip-apt) SKIP_APT=1;;
-    -h|--help) sed -n 2,19p "$0"; exit 0;;
+    -h|--help) sed -n 2,23p "$0"; exit 0;;
     *) echo "unknown option $a"; exit 2;;
   esac
 done
@@ -91,6 +96,8 @@ if [[ $COMFY == 1 ]]; then
     git clone --depth 1 https://github.com/ltdrdata/ComfyUI-Manager "$C/custom_nodes/ComfyUI-Manager"
   [[ -d "$C/custom_nodes/ComfyUI-VideoHelperSuite" ]] || \
     git clone --depth 1 https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite "$C/custom_nodes/ComfyUI-VideoHelperSuite"
+  [[ -d "$C/custom_nodes/comfyui_controlnet_aux" ]] || \
+    git clone --depth 1 https://github.com/Fannovel16/comfyui_controlnet_aux "$C/custom_nodes/comfyui_controlnet_aux"
   if [[ ! -x "$C/.venv/bin/python" ]]; then
     python3 -m venv "$C/.venv"
     "$C/.venv/bin/pip" install -q --upgrade pip
@@ -98,6 +105,9 @@ if [[ $COMFY == 1 ]]; then
     "$C/.venv/bin/pip" install -q -r "$C/requirements.txt"
     "$C/.venv/bin/pip" install -q -r "$C/custom_nodes/ComfyUI-VideoHelperSuite/requirements.txt" || true
   fi
+  [[ -f "$C/custom_nodes/comfyui_controlnet_aux/.wk_deps" ]] || {   # DWPose for the depth_pose realism workflow
+    "$C/.venv/bin/pip" install -q -r "$C/custom_nodes/comfyui_controlnet_aux/requirements.txt" \
+      && touch "$C/custom_nodes/comfyui_controlnet_aux/.wk_deps" || echo "comfyui_controlnet_aux deps failed (depth_pose only)"; }
   if [[ $WAN == 1 ]]; then
     say "Wan 2.1 VACE models (Comfy-Org repackaged, Apache-2.0)"
     HF="https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files"
@@ -105,13 +115,21 @@ if [[ $COMFY == 1 ]]; then
     fetch "$HF/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors" "$C/models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"
     fetch "$HF/vae/wan_2.1_vae.safetensors" "$C/models/vae/wan_2.1_vae.safetensors"
     [[ $WAN14 == 1 ]] && fetch "$HF/diffusion_models/wan2.1_vace_14B_fp16.safetensors" "$C/models/diffusion_models/wan2.1_vace_14B_fp16.safetensors"
+    if [[ $WAN14FP8 == 1 ]]; then             # 24 GB cards: fp8 weights (post/realism.py picks the file it finds)
+      if [[ -n "${WAN14_FP8_URL:-}" ]]; then
+        fetch "$WAN14_FP8_URL" "$C/models/diffusion_models/wan2.1_vace_14B_fp8_e4m3fn.safetensors"
+      else                                    # cast to fp8 as ComfyUI loads it (the fp16 file passes through RAM: ~36 GB RAM or swap)
+        fetch "$HF/diffusion_models/wan2.1_vace_14B_fp16.safetensors" "$C/models/diffusion_models/wan2.1_vace_14B_fp16.safetensors"
+      fi
+    fi
   fi
   cat <<EOF
 ComfyUI: $C
   start   $C/.venv/bin/python $C/main.py --listen 127.0.0.1 --port 8188
   open    ssh -L 8188:127.0.0.1:8188 <host>   then http://127.0.0.1:8188 (never a public port)
-  use     Workflow → Browse Templates → Video → "Wan VACE" (video-to-video / control video);
-          load OUT/depth/ (from WORLDKIT_DEPTH=1 renders) as the control video. See docs/gpu.md.
+  auto    python3 post/realism.py serve && python3 post/realism.py run OUT --spec reel.json
+          (render with worldkit.passes.enable for the depth / people control passes). See docs/gpu.md.
+  manual  Workflow → Browse Templates → Video → "Wan VACE" (video-to-video / control video).
 EOF
 fi
 
