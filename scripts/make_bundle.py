@@ -4,6 +4,13 @@
     python3 scripts/make_bundle.py path/to/job.json            # -> the tarball named in the manifest
     python3 scripts/make_bundle.py path/to/job.json --list     # print what would go in, write nothing
 
+Delta uploads (a slow uplink): ship only what the GPU machine does not have yet.
+    python3 scripts/make_bundle.py --index /teamspace/studios/this_studio/reels > have.json   # on the GPU machine
+    python3 scripts/make_bundle.py path/to/job.json --have have.json   # here: <out>_delta.tar.gz, changed files only
+    python3 scripts/make_bundle.py path/to/job.json --delta            # vs the last full bundle built here
+                                                                       #   (<out>.index.json, written by every full build)
+Unpack a delta like the full bundle (tar -xzf ... -C reels): it only adds and overwrites files.
+
 Manifest (job.json) section:
   "bundle": {
     "root": "../..",                       # paths below are relative to this (itself relative to the manifest)
@@ -21,6 +28,7 @@ every "licensed" filter (credit lines needed). The bundle is private whenever "p
 """
 import fnmatch
 import glob
+import hashlib
 import json
 import os
 import sys
@@ -90,21 +98,68 @@ def collect(manifest_path):
     return os.path.join(root, b["out"]), out, bool(b.get("private"))
 
 
+def fingerprint(path, chunk=1 << 20):
+    """Size + hash of the first and last MiB: fast on GB of textures, and any re-export changes it."""
+    n = os.path.getsize(path)
+    h = hashlib.sha1(str(n).encode())
+    with open(path, "rb") as fh:
+        h.update(fh.read(chunk))
+        if n > 2 * chunk:
+            fh.seek(-chunk, os.SEEK_END)
+            h.update(fh.read(chunk))
+    return f"{n}:{h.hexdigest()[:16]}"
+
+
+def index(root):
+    """{path relative to root: fingerprint} of every file under root (what a GPU machine already has)."""
+    root = os.path.abspath(root)
+    out = {}
+    for dp, _, fs in os.walk(root):
+        for f in fs:
+            p = os.path.join(dp, f)
+            if os.path.isfile(p) and not os.path.islink(p):
+                out[os.path.relpath(p, root)] = fingerprint(p)
+    return out
+
+
+def _opt(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv and sys.argv.index(name) + 1 < len(sys.argv) else None
+
+
 def main():
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
+    if sys.argv[1] == "--index":
+        json.dump(index(sys.argv[2] if len(sys.argv) > 2 else "."), sys.stdout, separators=(",", ":"))
+        print()
+        return
     target, items, private = collect(sys.argv[1])
+    full_index = {a: fingerprint(p) for p, a in items}
+    have_file = _opt("--have") or (target + ".index.json" if "--delta" in sys.argv else None)
+    if have_file:
+        if not os.path.exists(have_file):
+            raise SystemExit(f"make_bundle: no index {have_file} (build a full bundle first, or pass --have FILE)")
+        have = json.load(open(have_file))
+        items = [(p, a) for p, a in items if have.get(a) != full_index[a]]
+        target = target.replace(".tar.gz", "") + "_delta.tar.gz"
     size = sum(os.path.getsize(p) for p, _ in items)
     if "--list" in sys.argv:
         for p, a in items:
             print(a)
         print(f"{len(items)} files, {size / 1e6:.0f} MB")
         return
+    if have_file and not items:
+        print("make_bundle: the GPU machine already has everything: nothing to upload")
+        return
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with tarfile.open(target, "w:gz") as tf:
         for p, a in items:
             tf.add(p, arcname=a)
+    if not have_file:                                       # what a full bundle ships: the base of later --delta
+        with open(target + ".index.json", "w") as fh:
+            json.dump(full_index, fh, separators=(",", ":"))
     print(f"{target}: {len(items)} files, {os.path.getsize(target) / 1e6:.0f} MB"
+          + (f" (only what {os.path.basename(have_file)} lacks)" if have_file else "")
           + ("  (contains licensed files: keep it private)" if private else ""))
 
 
