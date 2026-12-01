@@ -32,7 +32,7 @@ from worldkit import agents as AG
 
 N_SKIRT = 16                                             # skirt bones around the kilt
 LEG_Q = 0.7                                              # leg capsule radius: this quantile of the thigh/shin flesh
-MARGIN = 0.02                                            # kilt collision offset (m) on top of the capsules
+MARGIN = 0.03                                            # kilt collision offset (m) on top of the capsules
 # Egyptian skin tones (linear RGB): light olive-brown to deep red-brown
 TONES = [(0.36, 0.21, 0.12), (0.30, 0.17, 0.095), (0.42, 0.26, 0.15), (0.25, 0.14, 0.08), (0.33, 0.19, 0.11),
          (0.28, 0.155, 0.085), (0.39, 0.23, 0.13), (0.22, 0.12, 0.07), (0.35, 0.20, 0.10), (0.31, 0.18, 0.12)]
