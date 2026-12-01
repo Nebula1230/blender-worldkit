@@ -1,0 +1,80 @@
+# CI: pure-Python tests on every push; then headless CPU scene builds (no render) with Blender 4.5 LTS.
+# The Blender job is optional: if the download fails it is skipped, never red.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pyyaml pytest
+      - name: pytest (registry, spec, compile, bundle, fingerprint)
+        run: python -m pytest -q tests
+      - name: spec CLI on the example
+        run: |
+          python scripts/video.py check examples/specs/demo_cairo.yaml
+          python scripts/video.py compile examples/specs/demo_cairo.yaml -o "$RUNNER_TEMP/demo"
+          python scripts/video.py catalogue --out "$RUNNER_TEMP/catalogue.md"
+          diff -q docs/catalogue.md "$RUNNER_TEMP/catalogue.md" || echo "::warning::docs/catalogue.md is stale: run scripts/video.py catalogue"
+
+  blender-build:
+    needs: tests
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      BLENDER_VERSION: "4.5.17"
+      BLENDER_SERIES: "4.5"
+      WORLDKIT_ALLOW_CPU: "1"
+      WORLDKIT_FINGERPRINT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pyyaml
+      - name: Blender cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+      - name: Download Blender (headless)
+        id: get
+        if: steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          mkdir -p ~/blender
+          url="https://download.blender.org/release/Blender${BLENDER_SERIES}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          curl -fsSL --retry 3 "$url" | tar -xJ -C ~/blender --strip-components=1
+      - name: Blender available?
+        id: have
+        run: |
+          if [ -x ~/blender/blender ]; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "ok=false" >> "$GITHUB_OUTPUT";
+            echo "::warning::Blender download failed: build checks skipped"; fi
+      - name: System libraries for headless Blender
+        if: steps.have.outputs.ok == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libxkbcommon0 libsm6 >/dev/null
+      - name: Build the reel template scene (CPU, no render)
+        if: steps.have.outputs.ok == 'true'
+        run: |
+          python scripts/new_video.py ci_reel --template reel --shots 2 --seconds 1 --dir "$RUNNER_TEMP"
+          ~/blender/blender -b --python-exit-code 1 --python worldkit/render.py -- \
+            build "$RUNNER_TEMP/ci_reel/scene.py" "$RUNNER_TEMP/out_reel/A" gpu_preview --seg A
+          python -c "import json,sys; f=json.load(open(sys.argv[1])); print('template A:', f['objects'], 'objects,', f['mesh_faces'], 'faces')" "$RUNNER_TEMP/out_reel/A/fingerprint.json"
+      - name: Build the example spec video (CPU, no render)
+        if: steps.have.outputs.ok == 'true'
+        run: |
+          python scripts/video.py compile examples/specs/demo_cairo.yaml -o "$RUNNER_TEMP/demo"
+          for s in A B C; do
+            ~/blender/blender -b --python-exit-code 1 --python worldkit/render.py -- \
+              build "$RUNNER_TEMP/demo/video_scene.py" "$RUNNER_TEMP/out_demo/$s" gpu_preview --seg "$s"
+            python -c "import json,sys; f=json.load(open(sys.argv[1])); print(sys.argv[2], f['objects'], 'objects,', f['mesh_faces'], 'faces, frames', f['frames'])" "$RUNNER_TEMP/out_demo/$s/fingerprint.json" "$s"
+          done

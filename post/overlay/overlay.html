@@ -174,11 +174,17 @@ const LIB = {
     const e = root(c);
     const re = new RegExp(c.split || '[^.?!;:]+[.?!;:]+', 'g'), lead = c.lead ?? 0.05, tail = c.tail ?? 0.3, fade = c.fade ?? 0.12;
     const V = [];
-    TL.voice.forEach((v, i) => {                                          // each line split in phrases, timed by characters
-      const s0 = v[0], d = CFG.voice_lines ? CFG.voice_lines[i][1] : v[1] - v[0], parts = v[2].match(re) || [v[2]];
-      const tot = parts.reduce((a, p) => a + p.length, 0); let acc = 0;
+    // each line split in phrases, timed by characters; a line spoken in parts ("..." pauses) carries its real part
+    // times in voice_lines.json, and the character timing then runs inside each part
+    const split = (s0, d, text, hold) => {                                // hold: how long the last phrase stays up
+      const parts = text.match(re) || [text], tot = parts.reduce((a, p) => a + p.length, 0); let acc = 0;
       parts.forEach((p, k) => { const a = s0 + d * acc / tot; acc += p.length;
-        V.push({ start: a, end: k === parts.length - 1 ? s0 + d + tail : s0 + d * acc / tot, text: p.trim() }); });
+        V.push({ start: a, end: k === parts.length - 1 ? s0 + d + hold : s0 + d * acc / tot, text: p.trim() }); });
+    };
+    TL.voice.forEach((v, i) => {
+      const L = CFG.voice_lines ? CFG.voice_lines[i] : null, d = L ? L[1] : v[1] - v[0], P = L && L[3];
+      if (P) P.forEach(([a, b, text], k) => split(v[0] + a, b - a, text, k === P.length - 1 ? tail : P[k + 1][0] - b));
+      else split(v[0], d, v[2], tail);
     });
     return (fr) => {
       const t = fr.t, v = V.find((x) => t >= x.start - lead && t < x.end);

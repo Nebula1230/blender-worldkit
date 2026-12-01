@@ -44,7 +44,8 @@ class Hero:
         if mark:
             img = decal.image(mark.get("image_name", self.name + "_mark"), mark["strokes"], size=mark.get("image_size", (1024, 512)))
             m = decal.material(mark.get("material_name", self.name + "_paint"), img,
-                               colour=mark.get("colour", ((0.30, 0.065, 0.03), (0.52, 0.12, 0.05))), reveal=mark.get("reveal"))
+                               colour=mark.get("colour", ((0.30, 0.065, 0.03), (0.52, 0.12, 0.05))), reveal=mark.get("reveal"),
+                               wear=mark.get("wear", 0.0), opacity=mark.get("opacity", 0.93))
             self.mark = decal.on_face(ob, face, size, m, name=ob.name + "_mark", fill=mark.get("fill", 0.86),
                                       aspect=mark.get("aspect", 2.0))
         return ob

@@ -1,0 +1,20 @@
+{
+ "about": "CC0 rigged characters fetched by scripts/characters_setup.sh into $WORLDKIT_CHARACTERS/<pack>/<name>.glb (+ <name>.json). Licence checked on each poly.pizza model page (\"Public Domain (CC0)\") and quaternius.com/faq.html on 2026-12-01; some other Quaternius uploads are CC-BY 3.0: check before adding one.",
+ "quaternius": [
+  {"name": "donkey", "id": "ca29f94e-0874-41b6-8334-66642af56a61", "title": "Donkey", "url": "https://poly.pizza/m/qmX6nhnvp7", "license": "cc0"},
+  {"name": "cow", "id": "382b3d4a-a7c9-4c03-9858-3df630d90047", "title": "Cow", "url": "https://poly.pizza/m/26zM1outCr", "license": "cc0"},
+  {"name": "bull", "id": "5704ef69-2c27-4de8-a942-70a29458af21", "title": "Bull", "url": "https://poly.pizza/m/a8PIIYwF7r", "license": "cc0"},
+  {"name": "dog", "id": "de55d76a-f578-4979-97ff-2a62edac32f3", "title": "Dog", "url": "https://poly.pizza/m/2kUk0QqpCg", "license": "cc0"},
+  {"name": "cat", "id": "67f5e3fe-37ee-4c86-95c8-d269d8c9f8ba", "title": "Cat", "url": "https://poly.pizza/m/qKICY6xla2", "license": "cc0"},
+  {"name": "sheep", "id": "d42145b6-ae20-48cd-ba36-63b03f901c32", "title": "Sheep", "url": "https://poly.pizza/m/rgJXF570ZK", "license": "cc0"},
+  {"name": "pig", "id": "6277c120-ea5c-405d-9614-0d3d7e0b829d", "title": "Pig", "url": "https://poly.pizza/m/u35l6uP5vj", "license": "cc0"},
+  {"name": "human", "id": "170235d2-cdeb-4cb2-a82f-4828585138fe", "title": "Animated Human", "url": "https://poly.pizza/m/c3Ibh9I3udk", "license": "cc0"},
+  {"name": "woman_dress", "id": "a642af96-e239-4c5f-b50d-7661ff51deec", "title": "Woman in Dress", "url": "https://poly.pizza/m/zMyPlQXBzq", "license": "cc0"}
+ ],
+ "faceunits01": {"url": "https://files.makehumancommunity.org/functional/faceunits01.zip", "license": "cc0", "source": "http://static.makehumancommunity.org/assets/assetpacks.html"},
+ "mediapipe": {
+  "face_landmarker.task": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
+  "pose_landmarker_full.task": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task",
+  "license": "Apache-2.0 (model cards)"
+ }
+}

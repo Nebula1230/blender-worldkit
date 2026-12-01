@@ -147,6 +147,23 @@ Compare the `FRAME … s` lines and the stills, then update the table above with
 
 Manifests can set the same as `"final_every"` and `"jobs"`. Take N from a previous run's `tune.txt`.
 
+## Look passes and still checks
+
+An art-direction iteration should cost minutes of GPU, not hours:
+
+```bash
+python3 scripts/job.py --look --only E,F          # out/<name>/look/<shot>/frames + REPORT.md + STILLCHECK.md
+python3 scripts/job.py --look --rebuild           # after a code change (the build is reused otherwise)
+```
+
+`--look` renders the normal build (the manifest's preview quality) with render-time overrides: ~360x640
+(33 % of 1080x1920, `WORLDKIT_LOOK_SCALE`), 8 samples + OIDN (`WORLDKIT_LOOK_SPP`), no motion blur, every
+15th frame (`--every`, manifest `"look_every"`), one job without the tuning probe (`--jobs`, `"look_jobs"`).
+After each shot `post/stillcheck.py` writes `STILLCHECK.md`: exposure, clipping, sky fraction, horizon tilt,
+empty frames and the hero's place from `tracks.json`; `--preview` runs it too. Composition, light direction
+and framing read fine at this size; judge noise, fine texture and motion blur on a preview or a final.
+Compositor blur sizes were set for the build's resolution, so haze edges look slightly softer at look size.
+
 ## Keeping the GPU fed (`gpu.freeze_for_gpu`, run by `render.py build` for gpu_* presets)
 
 The first pyramid preview (Tesla T4) showed the GPU sampling ~3 s of each 12-22 s frame (mean utilisation

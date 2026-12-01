@@ -34,7 +34,11 @@ Roles (the dict values; every key optional except clip / fbx):
                                                            name in AIM ("shoulder": load on the right shoulder)
     fbx       instead of clip: a Mixamo FBX (path passed in, never shipped) retargeted onto Mixamo-rigged bodies
               built from `rope_bodies`; frames = the source frames to bake (one cycle)
-    walker    True: the instance travels forward at the clip's speed     bodies  group name or [indices] (all)
+    walker    True: the instance travels forward at the clip's speed; its hips keep the clip's surge and sway
+              around the mean travel (foot_lock, default on), so planted feet do not slide
+    bodies    group name or [indices] (all)        look    head-turn variants, degrees (e.g. (-50, -25, 25, 50))
+    mixamo    search terms for a Mixamo FBX in the `mixamo` dirs ("hammering kneeling", ...): played on
+              Mixamo-rigged copies of the same bodies when found, else the role's CMU `clip`
     phases    time offsets per body (3)          speed   playback-rate jitter range ((0.93, 1.07))
     offsets   None: random phases, or (base, per phase, per body) frames (deterministic, rope crews)
     yaw       instance turn added to `facing` (pi: MPFB characters face -Y)
@@ -57,6 +61,11 @@ Without a costume the bodies get a plain skin and no clothes, heads or props.
 
 Placement: an instance never shows the same body as anyone placed within 2 m (same parent) nor as the last
 few people placed (the no-twins rule). POOL caps the distinct agents used per role (None = all).
+    person(role, loc, facing, cast="leader")     a pinned identity across shots (CAST table: body, head, roles)
+    person(role, loc, facing, look_at=(x, y, z)) the head turned toward a target (nearest look variant)
+    person("walk", loc, facing, speed=0.35)      feet planted at any speed: stride change or time-warp
+    pts = rope_points(inst, along=d); rope = <curve through pts>; hook_rope(rope)   rope held in both hands
+    slide_stats(col), grips(col)                 foot slide per step, measured hand grips (checks, ropes)
 """
 import importlib
 import math
@@ -71,8 +80,9 @@ from mathutils import Matrix, Quaternion, Vector, kdtree
 from . import config
 
 LIB = {}                                                 # role -> [collection]; filled in place, never rebound
+LOOKS = {}                                               # role -> [collection]: head-turn variants (col["look"] deg)
 STATS = {}
-CONFIG = {"roles": {}, "aliases": {}, "frames": 2300}
+CONFIG = {"roles": {}, "aliases": {}, "frames": 2300, "cast": {}, "bodies": []}
 POOL = None                                              # max distinct agents per role in a shot (None = all)
 PREFIX = "AG_"                                           # library collections
 INST = "ag_"                                             # instance empties
@@ -436,10 +446,21 @@ def _frame(origin, z, y_hint):
     return M
 
 
-def hand_frame(rig, side):
-    """Rest-pose grip frame of a cmu_mb hand: palm centre, finger direction, thumb direction, palm normal, bone."""
+def _hand_bones(rig, side):
+    """(hand, finger base, thumb) bones of a cmu_mb or MPFB mixamo rig."""
     B = rig.data.bones
-    hand, fb, th = B[f"{side}Hand"], B[f"{side}FingerBase"], B[("L" if side == "Left" else "R") + "Thumb"]
+    if f"{side}Hand" in B:
+        return B[f"{side}Hand"], B[f"{side}FingerBase"], B[("L" if side == "Left" else "R") + "Thumb"]
+    pre = f"mixamorig:{side}Hand"
+    fb = next((B[n] for n in (pre + "Middle1", pre + "Index1") if n in B), B[pre])
+    th = next((B[n] for n in (pre + "Thumb2", pre + "Thumb1") if n in B), fb)
+    return B[pre], fb, th
+
+
+def hand_frame(rig, side):
+    """Rest-pose grip frame of a hand (cmu_mb or mixamo rig): palm centre, finger direction, thumb direction,
+    palm normal, hand bone name."""
+    hand, fb, th = _hand_bones(rig, side)
     fdir = (fb.tail_local - hand.head_local).normalized()
     tv = th.tail_local - hand.head_local
     g = (tv - fdir * tv.dot(fdir)).normalized()
@@ -660,6 +681,164 @@ def add_props(role, rig, col, act, frames, geo, costume):
     return [PROP_MODES[p["mode"]](p, rig, col, act, frames, geo, costume) for p in role.get("props", ())]
 
 
+# ---------------------------------------------------------------- hands on ropes
+def rig_of(col):
+    """The armature of an agent collection."""
+    return next(o for o in col.all_objects if o.type == "ARMATURE")
+
+
+def grip_local(rig, side, depth=0.02):
+    """(hand bone, grip point in that bone's rest space): the middle of a closed fist, where a rope or a
+    handle runs (palm centre pushed `depth` m off the palm)."""
+    palm, fdir, g, n, hb = hand_frame(rig, side)
+    return hb, rig.data.bones[hb].matrix_local.inverted() @ (palm + n * depth)
+
+
+def _strip(rig):
+    tr = rig.animation_data.nla_tracks if rig.animation_data else []
+    return next((st for t in tr for st in t.strips if st.blend_type == "REPLACE"), None) if tr else None
+
+
+_GRIPS = {}
+
+
+def grips(col, step=2):
+    """{"Left"|"Right": mean grip position over the agent's cycle} in agent space (the instance's local space,
+    rig at the origin): where its hands hold a rope on average. Measured from the baked action, cached."""
+    if col.name in _GRIPS:
+        return _GRIPS[col.name]
+    from . import mocap
+    rig = rig_of(col)
+    st = _strip(rig)
+    out = {}
+    for side in ("Left", "Right"):
+        hb, off = grip_local(rig, side)
+        if st is None:
+            out[side] = rig.data.bones[hb].matrix_local @ off
+            continue
+        fr = list(range(int(st.action_frame_start), int(st.action_frame_end), step))
+        pts = [T[hb] @ off for T in mocap.pose_track(rig, st.action, fr, [hb])]
+        out[side] = sum(pts, Vector()) / len(pts)
+    _GRIPS[col.name] = out
+    return out
+
+
+def hand_anchor(inst, side, name=None):
+    """An empty that follows `inst`'s `side` hand (an agent instance; rig pose copied through a constraint, so
+    nothing is simulated). Returns (empty, grip offset in its space): hook ropes or tools to it."""
+    rig = rig_of(inst.instance_collection)
+    hb, off = grip_local(rig, side)
+    e = bpy.data.objects.new(name or f"{inst.name}_{side[0].lower()}hand", None)
+    for c in inst.users_collection:
+        c.objects.link(e)
+    e.parent = inst
+    e.empty_display_size = 0.03
+    c = e.constraints.new("COPY_TRANSFORMS")
+    c.target, c.subtarget = rig, hb
+    c.target_space, c.owner_space = "POSE", "LOCAL"
+    return e, off
+
+
+_PENDING = []                                            # (point in the instance parent's space, instance, side)
+
+
+def rope_points(inst, along=None, sides=("Left", "Right"), body_pass=0.27):
+    """Where `inst`'s hands hold a rope (its mean grips, in the space of the instance's parent), ordered along
+    `along` (the rope's running direction). The hand points are remembered: build the rope through them, then
+    hook_rope(rope) ties each to its hand. body_pass: also return a point `body_pass` m beside the body (on the
+    side of the hands, at their height) so a rope running on to the next hauler passes along the hip instead of
+    through the torso (None: hands only)."""
+    M = Matrix.LocRotScale(inst.location, inst.rotation_euler.to_quaternion(), inst.scale)
+    g = grips(inst.instance_collection)
+    pts = [(M @ g[s], s) for s in sides]
+    for p, s in pts:
+        _PENDING.append((p.copy(), inst, s))
+    out = [p for p, _ in pts]
+    if body_pass:
+        gx = sum(g[s].x for s in sides) / len(sides)
+        gz = sum(g[s].z for s in sides) / len(sides)
+        out.append(M @ Vector((math.copysign(body_pass, gx if abs(gx) > 1e-4 else 1.0), 0.0, gz)))
+    if along is not None:
+        a = Vector(along)
+        out.sort(key=lambda p: p.dot(a))
+    return out
+
+
+def hook_rope(rope, tol=1e-4):
+    """Hook every point of curve or mesh `rope` that lies on a pending hand point (rope_points) to that hand:
+    the rope then runs through the hands as they move. Returns the number of hooked points."""
+    if rope.type == "CURVE":
+        cos = [Vector(p.co[:3]) for sp in rope.data.splines for p in (sp.points if sp.type != "BEZIER" else sp.bezier_points)]
+    else:
+        cos = [v.co.copy() for v in rope.data.vertices]
+    Mi = rope.matrix_parent_inverse.inverted() if rope.parent is not None else Matrix.Identity(4)
+    n = 0
+    left = []
+    for p, inst, side in _PENDING:
+        q = Mi @ p                                       # the points were given in the parent's space
+        i = min(range(len(cos)), key=lambda k: (cos[k] - q).length) if cos else None
+        if i is None or (cos[i] - q).length > tol:
+            left.append((p, inst, side))
+            continue
+        e, off = hand_anchor(inst, side, f"{rope.name}_h{i}")
+        hk = rope.modifiers.new(f"hook{i}", "HOOK")
+        hk.object = e
+        hk.falloff_type = "NONE"
+        hk.vertex_indices_set([i])
+        hk.matrix_inverse = Matrix.Translation(Vector(off) - cos[i])    # the point lands on the grip, any frame
+        n += 1
+    _PENDING[:] = left
+    return n
+
+
+def slide_stats(col, travel=None, lift=0.02, scale=1.0):
+    """Foot slide of an agent (m per planted step): feet are planted while within `lift` of their lowest
+    point; the slide is how far a planted foot moves over the ground in that time. travel: the instance's
+    ground speed in m per scene frame along its facing (default: the agent's walk speed, 0 for the others).
+    Returns {"max", "mean", "steps"}."""
+    from . import mocap
+    rig = rig_of(col)
+    st = _strip(rig)
+    if st is None:
+        return {"max": 0.0, "mean": 0.0, "steps": 0}
+    # ground travel per action frame in rig units (an instance scaled by `scale` moving at walk_speed * scale
+    # covers walk_speed rig units per scene frame)
+    v = col.get("walk_speed", 0.0) * st.scale if travel is None else travel * st.scale / scale
+    a0, a1 = int(st.action_frame_start), int(st.action_frame_end)
+    fr = list(range(a0, a1))
+    slides = []
+    for side in ("Left", "Right"):
+        bones = [b for b in (bone_name(rig, side + "Foot"), bone_name(rig, side + "ToeBase")) if b in rig.data.bones]
+        track = mocap.pose_track(rig, st.action, fr, bones)
+        pts = []
+        for i, T in enumerate(track):
+            low = min((T[b].translation for b in bones), key=lambda x: x.z)
+            pts.append(Vector((low.x, low.y - v * i, low.z)))           # the rig faces -Y and moves that way
+        zmin = min(p.z for p in pts)
+        planted = [p.z <= zmin + lift for p in pts]
+        n = len(pts)
+        if all(planted):                                                 # never lifts: one long "step"
+            runs = [list(range(n))]
+        else:
+            k0 = planted.index(False)
+            runs, cur = [], []
+            for j in range(k0, k0 + n):
+                if planted[j % n]:
+                    cur.append(j)
+                elif cur:
+                    runs.append(cur)
+                    cur = []
+            if cur:
+                runs.append(cur)
+        for r in runs:
+            P = []
+            for j in r:                                                  # unwrap the cycle: keep travelling
+                p = pts[j % n]
+                P.append(Vector((p.x, p.y - v * n * (j // n), 0.0)))
+            slides.append(max((q - P[0]).length for q in P))
+    return {"max": max(slides, default=0.0), "mean": sum(slides) / max(1, len(slides)), "steps": len(slides)}
+
+
 # ---------------------------------------------------------------- motions
 def _shoulder_dirs(clip):
     """Right arm holding a load on top of the right shoulder: upper arm forward-out, forearm back up to the load."""
@@ -831,13 +1010,71 @@ def _bake(costume, body, rig, act, frames, walker):
     return fn(body, rig, act, frames, walker) if fn and body.get("skirt") else None
 
 
+def find_fbx(dirs, terms):
+    """First FBX in `dirs` whose file name holds every word of one of `terms` (tried in order, case and
+    punctuation ignored, "hammer" matches "Hammering"), or None. Lets a roles table name Mixamo clips by what
+    they show, whatever the exact downloaded names are."""
+    import re
+    files = sorted(os.path.join(d, f) for d in dirs if d and os.path.isdir(d) for f in os.listdir(d)
+                   if f.lower().endswith(".fbx"))
+    words = {f: set(re.split(r"[^a-z0-9]+", os.path.splitext(os.path.basename(f))[0].lower())) - {""} for f in files}
+    for term in terms:
+        want = [w for w in re.split(r"[^a-z0-9]+", term.lower()) if w]
+        for f in files:
+            if all(any(x.startswith(w) or w.startswith(x) and len(x) > 3 for x in words[f]) for w in want):
+                return f
+    return None
+
+
+def _look_action(rig, yaw):
+    """A two-key action turning the neck and head `yaw` degrees (positive: to the character's left), to be
+    layered over any clip (NLA combine)."""
+    names = [n for n in (bone_name(rig, "Neck"), bone_name(rig, "Neck1"), bone_name(rig, "Head")) if n in rig.data.bones]
+    share = {1: (1.0,), 2: (0.4, 0.6), 3: (0.25, 0.3, 0.45)}[len(names)]
+    key = f"ag_look_{'mx' if names[0].startswith('mixamorig') else 'cmu'}_{yaw:+d}"
+    act = bpy.data.actions.get(key)
+    if act is not None:
+        return act
+    from . import mocap
+    act = bpy.data.actions.new(key)
+    for n, w in zip(names, share):
+        q = Quaternion((0, 1, 0), math.radians(yaw * w))               # bone Y runs up the neck: a twist = a turn
+        for idx in range(4):
+            fc = mocap._fcurve(act, f'pose.bones["{n}"].rotation_quaternion', idx, n)
+            fc.keyframe_points.add(2)
+            fc.keyframe_points.foreach_set("co", [1, q[idx], 2, q[idx]])
+            fc.update()
+    return act
+
+
+def _look_track(rig, yaw, frames):
+    act = _look_action(rig, yaw)
+    trk = rig.animation_data.nla_tracks.new()
+    st = trk.strips.new(act.name, -10, act)
+    st.blend_type = "COMBINE"
+    st.extrapolation = "HOLD"
+    st.scale = (frames + 20) / max(1.0, act.frame_range[1] - act.frame_range[0])
+    if hasattr(st, "action_slot") and act.slots and st.action_slot is None:
+        st.action_slot = act.slots[0]
+
+
+def _tag(col, kind, body, spec, walker_v=None):
+    col["kind"], col["body"] = kind, body
+    if spec and spec.get("head"):
+        col["head"] = spec["head"]
+    if walker_v is not None:
+        col["walk_speed"] = walker_v
+
+
 def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=2300, seed=2560, body_seed=900,
-          rope_seed=330, clips=None, mocap_cache=None, fps=30):
-    """Build the library (see load_or_build): {role: [collection]}. The collections are not linked to the scene."""
+          rope_seed=330, clips=None, mocap_cache=None, fps=30, cast=None, mixamo=None):
+    """Build the library (see load_or_build): {role: [collection]} (look variants under "<role>#look").
+    The collections are not linked to the scene."""
     from . import mocap
     from .crowd import _copy_character
     costume = _resolve_costume(costume)
     groups = groups or {}
+    cast = cast or {}
     clips = [d for d in (clips or [config.CMU]) if d and os.path.isdir(d)]
     cache = mocap_cache or config.MOCAP_CACHE
     rnd = random.Random(seed)
@@ -847,6 +1084,27 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
     work = bpy.data.collections.new("agent_templates")
     sc.collection.children.link(work)
     lib = {}
+    # Mixamo hero roles: a role naming clips by search terms plays the first matching FBX (on Mixamo-rigged
+    # copies of the same bodies), or its CMU recipe when none was downloaded
+    roles = {k: dict(r) for k, r in roles.items()}
+    for kind, role in roles.items():
+        if role.get("mixamo") and "fbx" not in role:
+            path = find_fbx(mixamo or [], role["mixamo"])
+            if path:
+                role.update(fbx=path, same_bodies=True)
+                log(f"{kind}: Mixamo {os.path.basename(path)}")
+            elif "clip" not in role:
+                raise FileNotFoundError(f"{kind}: no FBX matches {role['mixamo']} and no CMU fallback")
+            else:
+                log(f"{kind}: no FBX for {role['mixamo']}, CMU {role['clip']}")
+
+    def members(kind, role, n):
+        out = _group(role.get("bodies"), groups, n)
+        for c in cast.values():                          # pinned identities get every role they play
+            if kind in c.get("roles", ()) and c.get("body") is not None and c["body"] not in out:
+                out.append(c["body"])
+        return out
+
     cmu = {k: r for k, r in roles.items() if "fbx" not in r}
     built = [build_body(s, "cmu_mb", f"b{i}", body_seed + i, work, costume) for i, s in enumerate(bodies)] if cmu else []
     log(f"{len(built)} cmu bodies in {time.time() - t0:.0f} s")
@@ -856,20 +1114,27 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
         c0, c1 = mocap.find_cycle(clip)
         L = max(2, c1 - c0)
         walker = role.get("walker", False)
+        lock = walker and role.get("foot_lock", True)
         phases = role.get("phases", 3)
         lib[kind] = []
         swing, depth = [], []
-        for b in _group(role.get("bodies"), groups, len(built)):
+        for b in members(kind, role, len(built)):
             body = built[b]
             col0 = bpy.data.collections.new(f"{PREFIX}{kind}_{b}_0")
             rig0 = _copy_character(body["rig"], col0, f"{PREFIX}{kind}_{b}_0")
-            act = mocap.apply_clip(rig0, clip, frame_start=1, speed=1.0, loop_to=1 + L, root_motion=False)
+            act = mocap.apply_clip(rig0, clip, frame_start=1, speed=1.0, loop_to=1 + L,
+                                   root_motion="residual" if lock else False)
             act.name = f"ag_{kind}_{b}"
             fr = list(range(1, 1 + L))
             for side in role.get("grip", ()):
                 _curl(rig0, act, side, hand_frame(rig0, side)[3], role.get("grip_amount", 1.25))
             v = 0.0
-            if walker:
+            if lock:                                            # travel derived from the rig's own planted feet
+                pr = mocap.plant_root(rig0, act, fr)
+                v = pr["speed"]
+                if abs(pr.get("heading_fixed", pr["heading"])) > 1.0:
+                    log(f"{kind} b{b}: feet travel {pr.get('heading_fixed', pr['heading']):.1f} deg off the facing")
+            elif walker:
                 C = mocap._calibrate(rig0, clip)
                 h0 = (C["F"] @ clip["frames"][c0]["Hips"]).translation
                 h1 = (C["F"] @ clip["frames"][c1]["Hips"]).translation
@@ -885,23 +1150,33 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
                 col = bpy.data.collections.new(f"{PREFIX}{kind}_{b}_{ph}")
                 rigs.append((_copy_character(rig0, col, f"{PREFIX}{kind}_{b}_{ph}"), col))
             geo = {}
+            timing = []
             for ph, (rig, col) in enumerate(rigs):
                 scale = rnd.uniform(*role.get("speed", (0.93, 1.07)))
                 off = role.get("offsets")
                 phase = (off[0] + ph * off[1] + b * off[2]) if off else int((ph + rnd.random() * 0.8) * L / phases)
+                timing.append((phase, scale))
                 _nla(rig, act, L, phase, scale, 1, frames)
                 add_props(role, rig, col, act, fr, geo, costume)
-                col["kind"], col["body"] = kind, f"b{b}"
-                if walker:
-                    col["walk_speed"] = v / scale
+                _tag(col, kind, f"b{b}", bodies[b], v / scale if walker else None)
                 lib[kind].append(col)
+            for yaw in role.get("look", ()):                    # head-turn variants of phase 0
+                col = bpy.data.collections.new(f"{PREFIX}{kind}_{b}_L{yaw:+d}")
+                rig = _copy_character(rig0, col, f"{PREFIX}{kind}_{b}_L{yaw:+d}")
+                phase, scale = timing[0]
+                _nla(rig, act, L, phase, scale, 1, frames)
+                _look_track(rig, yaw, frames)
+                add_props(role, rig, col, act, fr, geo, costume)
+                _tag(col, kind, f"b{b}", bodies[b], v / scale if walker else None)
+                col["look"] = yaw
+                lib.setdefault(f"{kind}#look", []).append(col)
         STATS[kind] = dict(clip=clip["name"], cycle=L, agents=len(lib[kind]), swing=max(swing, default=0.0),
                            depth=max(depth, default=0.0), secs=time.time() - tk)
         log(f"{kind}: {len(lib[kind])} agents ({clip['name']}, cycle {L} frames, cloth swing max "
             f"{STATS[kind]['swing'] * 100:.1f} cm, leg penetration max {STATS[kind]['depth'] * 100:.1f} cm, "
             f"{time.time() - tk:.0f} s)")
-    # --- Mixamo roles (rope crews): bodies with the mixamo rig, built once and shared by these roles
-    rope = {}
+    # --- Mixamo roles: rope crews (rope_bodies, "h" bodies) and hero roles (Mixamo-rigged copies of `bodies`)
+    rope, same = {}, {}
     for kind, role in roles.items():
         if "fbx" not in role:
             continue
@@ -909,11 +1184,17 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
         swing, depth = [], []
         src = list(role.get("frames") or range(*fbx_source(role["fbx"])[2]))
         L = len(src)
-        phases = role.get("phases", 4)
-        for b in _group(role.get("bodies"), groups, len(rope_bodies or ())):
-            if b not in rope:
-                rope[b] = build_body(rope_bodies[b], "mixamo", f"h{b}", rope_seed + b, work, costume)
-            body = rope[b]
+        mine = role.get("same_bodies", False)
+        phases = role.get("phases", 3 if mine else 4)
+        for b in (members(kind, role, len(bodies)) if mine else _group(role.get("bodies"), groups, len(rope_bodies or ()))):
+            if mine:
+                if b not in same:
+                    same[b] = build_body(bodies[b], "mixamo", f"m{b}", body_seed + b, work, costume)
+                body, tag, spec = same[b], f"b{b}", bodies[b]
+            else:
+                if b not in rope:
+                    rope[b] = build_body(rope_bodies[b], "mixamo", f"h{b}", rope_seed + b, work, costume)
+                body, tag, spec = rope[b], f"h{b}", rope_bodies[b]
             rig0 = body["rig"]
             act = retarget_fbx(rig0, role["fbx"], src)
             act.name = f"ag_{kind}_{b}"
@@ -923,6 +1204,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
                 swing.append(st["max_swing"])
                 depth.append(st["max_depth"])
             mocap.prune_constant(rig0, act)
+            geo = {}
             for ph in range(phases):
                 col = bpy.data.collections.new(f"{PREFIX}{kind}_{b}_{ph}")
                 rig = _copy_character(rig0, col, f"{PREFIX}{kind}_{b}_{ph}")
@@ -930,27 +1212,31 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
                 off = role.get("offsets")
                 phase = (off[0] + ph * off[1] + b * off[2]) if off else int((ph + rnd.random() * 0.8) * L / phases)
                 _nla(rig, act, L, phase, rnd.uniform(*role.get("speed", (0.95, 1.05))), 0, frames)
-                col["kind"], col["body"] = kind, f"h{b}"
+                add_props(role, rig, col, act, fr, geo, costume)
+                _tag(col, kind, tag, spec)
+                col["rig"] = "mixamo"
                 lib[kind].append(col)
         STATS[kind] = dict(clip=os.path.basename(role["fbx"]), cycle=L, agents=len(lib[kind]),
                            swing=max(swing, default=0.0), depth=max(depth, default=0.0))
         log(f"{kind}: {len(lib[kind])} agents (Mixamo {os.path.basename(role['fbx'])}, cloth swing max "
-            f"{STATS[kind]['swing'] * 100:.1f} cm)")
+            f"{STATS[kind]['swing'] * 100:.1f} cm, leg penetration max {STATS[kind]['depth'] * 100:.1f} cm)")
     sc.collection.children.unlink(work)
     log(f"library built in {time.time() - t0:.0f} s")
     return lib
 
 
 def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", frames=2300, aliases=None, name="agents",
-                  **build_kw):
+                  cast=None, **build_kw):
     """Append the cached library <cache>/<name>_<version>.blend, or build it (first shot) and cache it.
 
     roles: {role: dict} (module doc). bodies: body specs for the CMU roles; build_kw: groups={name: [indices]},
-    rope_bodies=[specs] (Mixamo roles), clips=[CMU dirs], mocap_cache, seed, body_seed, rope_seed, fps.
+    rope_bodies=[specs] (Mixamo rope roles), clips=[CMU dirs], mixamo=[FBX dirs] (hero roles by search terms),
+    mocap_cache, seed, body_seed, rope_seed, fps. cast: {name: dict(body=index, head=..., roles=(...))}: pinned
+    identities (person(cast=name)); the library holds every role a cast member plays.
     costume: plugin, used (and imported, when given as a module name) only when building. frames: every
-    agent loops over [0, frames]. Bump `version` whenever roles, bodies or the costume change.
-    Returns LIB ({role: [collection]}, the same dict object every call)."""
-    CONFIG.update(roles=roles, aliases=dict(aliases or {}), frames=frames)
+    agent loops over [0, frames]. Bump `version` whenever roles, bodies, cast or the costume change.
+    Returns LIB ({role: [collection]}, the same dict object every call); look variants go to LOOKS."""
+    CONFIG.update(roles=roles, aliases=dict(aliases or {}), frames=frames, cast=dict(cast or {}), bodies=list(bodies))
     if LIB:
         return LIB
     cache = cache or os.path.join(config.DATA, "agents")
@@ -960,12 +1246,19 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
         with bpy.data.libraries.load(path, link=False) as (src, dst):
             dst.collections = [c for c in src.collections if c.startswith(PREFIX)]
         for col in dst.collections:
-            LIB.setdefault(col.get("kind", col.name.split("_")[1]), []).append(col)
-        log(f"loaded {sum(len(v) for v in LIB.values())} agents from {path} in {time.time() - t0:.1f} s")
+            kind = col.get("kind", col.name.split("_")[1])
+            (LOOKS if col.get("look") is not None else LIB).setdefault(kind, []).append(col)
+        log(f"loaded {sum(len(v) for v in LIB.values())} agents (+{sum(len(v) for v in LOOKS.values())} look "
+            f"variants) from {path} in {time.time() - t0:.1f} s")
         return LIB
-    LIB.update(build(roles, bodies, costume=costume, frames=frames, **build_kw))
+    built = build(roles, bodies, costume=costume, frames=frames, cast=cast, **build_kw)
     os.makedirs(cache, exist_ok=True)
-    cols = {c for v in LIB.values() for c in v}
+    cols = {c for v in built.values() for c in v}
+    for k, v in built.items():
+        if k.endswith("#look"):
+            LOOKS[k[:-5]] = v
+        else:
+            LIB[k] = v
     for img in bpy.data.images:                       # skin, eye and brow textures travel inside the cache
         if img.source == "FILE" and not img.packed_file and img.filepath:
             img.pack()
@@ -983,7 +1276,10 @@ _near = {}                                               # (parent, 2 m cell) ->
 def reset():
     """Forget the library and the placement history (a new scene)."""
     LIB.clear()
+    LOOKS.clear()
     STATS.clear()
+    _GRIPS.clear()
+    _PENDING.clear()
     _n_inst[0] = 0
     _recent.clear()
     _near.clear()
@@ -1004,11 +1300,51 @@ def _instance(col, loc, rot, scale=1.0, parent=None):
     return e
 
 
-def pick(role, seed, loc=None, parent=None, pool=None):
+def _head_of(col):
+    if col.get("head"):
+        return col["head"]
+    b = col.get("body", "")
+    if b.startswith("b") and b[1:].isdigit() and int(b[1:]) < len(CONFIG.get("bodies", ())):
+        return CONFIG["bodies"][int(b[1:])].get("head")
+    return None
+
+
+def _remember(col, loc, parent):
+    _recent.append(col.get("body"))
+    del _recent[:-16]
+    if loc is not None:
+        key = parent.name if parent is not None else ""
+        _near.setdefault((key, math.floor(loc[0] / 2.0), math.floor(loc[1] / 2.0)), []).append((loc[0], loc[1], col.get("body")))
+
+
+def pick(role, seed, loc=None, parent=None, pool=None, body=None, head=None, look=None):
     """An agent of `role` whose body is not used by anyone placed within 2 m (same parent) nor by the last
-    few people placed: neighbours are never twins."""
-    pool_n = POOL if pool is None else pool
+    few people placed: neighbours are never twins. body: pin an identity ("b3" or 3); head: only bodies with
+    that head (e.g. "cloth"); look: head turn wanted (degrees, + = to the left): the nearest look variant
+    when it turns closer than looking straight."""
+    if body is None and head is None and look is None:
+        return _pick_any(role, seed, loc, parent, pool)
     agents = LIB[role]
+    if look is not None and LOOKS.get(role):
+        yaws = sorted({c["look"] for c in LOOKS[role]}, key=lambda y: abs(y - look))
+        if abs(yaws[0] - look) < abs(look):
+            agents = [c for c in LOOKS[role] if c["look"] == yaws[0]]
+    if body is not None:
+        tag = body if isinstance(body, str) else f"b{body}"
+        pinned = [c for c in agents if c.get("body") == tag] or [c for c in LIB[role] if c.get("body") == tag]
+        if not pinned:
+            raise KeyError(f"{role}: body {tag} is not in the agent library (add it to the cast and rebuild)")
+        col = random.Random(seed).choice(pinned)
+        _remember(col, loc, parent)
+        return col
+    if head is not None:
+        agents = [c for c in agents if _head_of(c) == head] or agents
+    return _pick_any(role, seed, loc, parent, pool, agents)
+
+
+def _pick_any(role, seed, loc=None, parent=None, pool=None, agents=None):
+    pool_n = POOL if pool is None else pool
+    agents = LIB[role] if agents is None else agents
     if pool_n:
         by = {}
         for c in agents:
@@ -1032,20 +1368,98 @@ def pick(role, seed, loc=None, parent=None, pool=None):
     col = (next((c for c in order if c.get("body") not in near | recent), None)
            or next((c for c in order if c.get("body") not in near), None)
            or next((c for c in order if c.get("body") not in recent), order[0]))
-    _recent.append(col.get("body"))
-    del _recent[:-16]
-    if loc is not None:
-        _near.setdefault((key, math.floor(loc[0] / 2.0), math.floor(loc[1] / 2.0)), []).append((loc[0], loc[1], col.get("body")))
+    _remember(col, loc, parent)
     return col
 
 
-def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=None):
+def _copy_agent(col, suffix):
+    """A copy of agent collection `col` (objects copied, mesh data shared; parents, constraint targets and
+    modifier objects remapped inside the copy). Not linked to the scene, like the library."""
+    new = bpy.data.collections.new(f"{col.name}{suffix}")
+    m = {}
+    for o in col.all_objects:
+        c = o.copy()
+        m[o] = c
+        new.objects.link(c)
+    for o, c in m.items():
+        if o.parent in m:
+            c.parent = m[o.parent]
+        for con in c.constraints:
+            if getattr(con, "target", None) in m:
+                con.target = m[con.target]
+        for md in c.modifiers:
+            if getattr(md, "object", None) in m:
+                md.object = m[md.object]
+    for k in col.keys():
+        new[k] = col[k]
+    return new
+
+
+_RETIMED = {}
+
+
+def retimed(col, rate):
+    """Agent `col` played `rate` times faster (cadence and stride speed), as its own agent (cached)."""
+    key = (col.name, round(rate, 2))
+    if key in _RETIMED:
+        return _RETIMED[key]
+    new = _copy_agent(col, f"_x{rate:.2f}")
+    rig = rig_of(new)
+    for trk in rig.animation_data.nla_tracks:
+        for st in trk.strips:
+            if st.blend_type == "REPLACE":
+                st.scale = st.scale / rate
+                st.repeat = st.repeat * rate + 1.0
+    if col.get("walk_speed"):
+        new["walk_speed"] = col["walk_speed"] * rate
+    _RETIMED[key] = new
+    return new
+
+
+def speed_match(col, speed, scale=1.0, stride=0.08, warp=(0.6, 1.6)):
+    """How an instance of walker `col` moves at `speed` m/frame with its feet planted: a stride change (instance
+    scale) within +-`stride`, else a time-warp (retimed agent) within `warp`, else the nearest time-warp.
+    Returns (agent collection, instance scale)."""
+    v = col.get("walk_speed", 0.0) * scale
+    if not v or not speed:
+        return col, scale
+    ratio = speed / v
+    if abs(ratio - 1.0) <= stride:
+        return col, scale * ratio
+    rate = min(max(ratio, warp[0]), warp[1])
+    if rate != ratio:
+        log(f"speed_match: {col.name} asked x{ratio:.2f}, time-warped x{rate:.2f} (feet slide the rest)")
+    return retimed(col, rate), scale
+
+
+def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=None, body=None, head=None,
+           cast=None, look_at=None, speed=None, travel=True):
     """An animated person of `role`, facing like people poses (0 = +Y). Walkers move forward over `frames`
-    (default: the whole library span); rope roles turn by their table "yaw"."""
+    (default: the whole library span); rope roles turn by their table "yaw".
+    cast: a name in the cast table (pinned body and head); body/head: pin a body or a head style.
+    look_at: (x, y, z) the head turns toward (a look variant, when the library has them for this role).
+    speed: ground speed (m/s) a walker must move at: its feet stay planted (speed_match). travel=False: the
+    parent carries the instance (a sledge crew): no own motion, the clip is only matched to `speed`."""
     role = CONFIG["aliases"].get(role, role)
-    col = pick(role, seed, loc, parent, pool)
+    if cast is not None:
+        c = CONFIG["cast"][cast]
+        body = c.get("body", body)
+        head = c.get("head", head)
+    look = None
+    if look_at is not None:
+        P = parent.matrix_world @ Vector(loc) if parent is not None else Vector(loc)
+        t = Vector(look_at) - P
+        fx, fy = -math.sin(facing), math.cos(facing)
+        if parent is not None:
+            r = parent.matrix_world.to_euler().z
+            fx, fy = -math.sin(facing + r), math.cos(facing + r)
+        look = math.degrees(math.atan2(fx * t.y - fy * t.x, fx * t.x + fy * t.y))
+    col = pick(role, seed, loc, parent, pool, body, head, look)
+    fps = bpy.context.scene.render.fps or 30
+    if speed is not None and col.get("walk_speed"):
+        col, scale = speed_match(col, speed / fps, scale)
     e = _instance(col, loc, facing + CONFIG["roles"].get(role, {}).get("yaw", math.pi), scale, parent)
-    v = col.get("walk_speed")
+    v = col.get("walk_speed") if travel else None
     if v:
         fwd = Vector((-math.sin(facing), math.cos(facing), 0.0)) * v * scale
         f0, f1 = frames or (0, CONFIG["frames"])
@@ -1062,11 +1476,12 @@ def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=
 _STATIC = {}
 
 
-def install(target, pose_roles, frames=None, joints=None, pool=None):
+def install(target, pose_roles, frames=None, joints=None, pool=None, hands=True):
     """Route target.person(body, pose, loc, facing, seed=, scale=, parent=) through the agents for every pose in
     `pose_roles` ({pose: (role, ...)}, one picked per person by seed; other poses keep the original), and give
-    agents approximate joints for target.joint(p, name) (`joints`: {name: (x, y, z)} in agent space, +Y forward)
-    so ropes or tools can hang from them. `target` is a module or object with person() and joint()."""
+    agents joints for target.joint(p, name): with hands=True "wristL"/"wristR" are the agent's own measured
+    grips (mean over its cycle: ropes, handles); `joints` ({name: (x, y, z)} agent space, +Y forward) covers
+    the other names. `target` is a module or object with person() and joint()."""
     key = id(target)
     if key not in _STATIC:
         _STATIC[key] = dict(person=target.person, joint=target.joint)
@@ -1083,6 +1498,9 @@ def install(target, pose_roles, frames=None, joints=None, pool=None):
     def joint(p, name):
         if p.name.startswith(INST):
             m = Matrix.LocRotScale(p.location, p.rotation_euler.to_quaternion(), p.scale)
+            side = {"wristL": "Left", "wristR": "Right"}.get(name)
+            if hands and side and p.instance_collection is not None:
+                return m @ grips(p.instance_collection)[side]
             return m @ Vector(joints.get(name, (0.0, 0.0, 1.0)))
         return orig["joint"](p, name)
 

@@ -24,6 +24,7 @@ generator, so a given spec always renders the same audio.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import wave
@@ -51,6 +52,13 @@ LAYER = {
     "shimmer": {"from": None, "to": None, "fade_in": 1.5, "fade_out": 2.0, "notes": [86, 89, 93, 98], "level": 0.028,
                 "trem_rate": [0.15, 0.3], "trem_depth": 0.5, "pan": [0.2, 0.8]},
     "riser": {"from": None, "to": None, "level": 0.10, "power": 2.2, "cutoff": [0.004, 0.12], "right": 0.9},
+    # recorded CC0 samples from the sound library (sfx.py sources), on the tempo grid and in the key:
+    #   mode "hits":  per bar, [beat, level] (percussion)      mode "notes": a pattern on the chord's notes (plucked)
+    #   mode "loop":  the sample looped per chord, re-pitched to the chord's bass (+ 12 * octave) (drones)
+    "sample": {"sound": None, "mode": "hits", "curve": None, "level": 0.5, "hits": [[0, 1.0]], "pattern": [0, 1, 2, 1],
+               "step": 1.0, "notes": "arp", "octave": 0, "from": None, "to": None, "pan": 0.5, "spread": 0.0,
+               "pitch_jitter": 0.0, "gain_jitter": 0.0, "min_gain": 0.01, "root": None,
+               "root_regex": r"_([A-G]#?)(-?\d)_", "xfade": 0.5},
 }
 MASTER = {"peak": 0.8, "lowpass": 4200, "highpass": 40, "reverb": None, "fade_out": 2.5,
           "loudness": {"I": -24, "TP": -5, "LRA": 9}}
@@ -81,6 +89,7 @@ class Score:
         self.END = self.chord(end["chord"]) if end else None
         self.SIL = [(self.at(a), self.at(b)) for a, b in M.get("silences", [])]
         self.curves = {k: self.curve(v) for k, v in M.get("curves", {}).items()}
+        self.lib = None
 
     @staticmethod
     def chord(c):
@@ -248,13 +257,119 @@ class Score:
         self.L[i:j] += out
         self.R[i:j] += out[::-1] * p["right"]
 
+    def sample(self, p, idx=0):
+        """Recorded samples (CC0 library) placed on the beat grid, pitched to the chord, under a gain curve."""
+        import sfx
+        if self.lib is None:
+            self.lib = sfx.Library(self.S, self.S.ffmpeg())
+        name, SR = p["sound"], self.SR
+        var = self.lib.get(name)
+        files = self.lib.files(name)
+        rng = np.random.default_rng([self.M.get("seed", 29), 1000 + idx])
+        g = self.gain(p["curve"])
+        a = self.at(p["from"]) if p.get("from") is not None else 0.0
+        b = self.at(p["to"]) if p.get("to") is not None else self.TOTAL
+        names = "CDEFGAB"
+
+        def root_of(k):
+            if p.get("root") is not None:
+                return p["root"]
+            m = re.search(p["root_regex"], os.path.basename(files[k])) if k < len(files) else None
+            if not m:
+                return None
+            n = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[m.group(1)[0]] + (1 if "#" in m.group(1) else 0)
+            return 12 * (int(m.group(2)) + 1) + n
+
+        roots = [root_of(k) for k in range(len(var))]
+        mono = [v.mean(1) if v.ndim == 2 else v for v in var]
+        mono = [v / (np.abs(v).max() + 1e-9) for v in mono]
+
+        def put(sig, x, pan):
+            if b <= x or x < a or self.silent(x):
+                return
+            i = int(x * SR)
+            j = min(self.N, i + len(sig), int(b * SR) + int(0.3 * SR))
+            if j <= i:
+                return
+            self.L[i:j] += sig[:j - i] * np.sqrt(1 - pan)
+            self.R[i:j] += sig[:j - i] * np.sqrt(pan)
+
+        def pitched(k, semis):
+            v = mono[k]
+            r = 2 ** (semis / 12)
+            if abs(r - 1) < 1e-6:
+                return v
+            n = int(len(v) / r)
+            return np.interp(np.arange(n) * r, np.arange(len(v)), v)
+
+        def jit(v):
+            return float(rng.uniform(-v, v)) if v else 0.0
+
+        mode = p["mode"]
+        if mode == "hits":
+            for bar in range(int(self.TOTAL / self.BAR) + 1):
+                for off, lvl in p["hits"]:
+                    x = self.T0 + bar * self.BAR + off * self.BEAT
+                    gx = g[min(int(x * SR), self.N - 1)] if x < self.TOTAL else 0
+                    if gx < p["min_gain"]:
+                        continue
+                    k = int(rng.integers(len(mono)))
+                    sig = pitched(k, jit(p["pitch_jitter"])) * p["level"] * gx * lvl * (1 + jit(p["gain_jitter"]))
+                    put(sig, x, p["pan"] + jit(p["spread"]))
+        elif mode == "notes":
+            if not any(r is not None for r in roots):
+                print(f"music: sample layer {name!r} has no root notes (filenames or 'root'): skipped")
+                return
+            field = {"bass": 0, "pad": 1, "arp": 2}[p["notes"]]
+            k, x, pat = 0, self.T0, p["pattern"]
+            until = min(b, self.E if p.get("to") is None else b)
+            while x < until:
+                gx = g[min(int(x * SR), self.N - 1)]
+                if gx >= p["min_gain"]:
+                    ch = self.chord_at(x)
+                    notes = [ch[0]] if field == 0 else ch[field]
+                    note = notes[pat[k % len(pat)] % len(notes)] + 12 * p["octave"]
+                    best = min((abs(note - r), q) for q, r in enumerate(roots) if r is not None)[1]
+                    sig = pitched(best, note - roots[best] + jit(p["pitch_jitter"])) * p["level"] * gx * (1 + jit(p["gain_jitter"]))
+                    put(sig, x, p["pan"] + (jit(p["spread"]) if p["spread"] else (0.15 if k % 2 else -0.15) * (p["pan"] != 0.5)))
+                k += 1
+                x = self.T0 + k * self.BEAT * p["step"]
+        elif mode == "loop":
+            edges = [self.T0 + q * self.CH for q in range(int(self.TOTAL // self.CH) + 2) if self.T0 + q * self.CH < self.E] + [self.E]
+            segs = list(zip(edges[:-1], edges[1:])) + ([(self.E, self.TOTAL)] if self.END is not None else [])
+            hx = int(p["xfade"] * SR)
+            for s0, s1 in segs:
+                s0, s1 = max(s0, a), min(s1, b)
+                if s1 <= s0:
+                    continue
+                note = self.chord_at((s0 + s1) / 2)[0] + 12 * p["octave"]
+                q = int(rng.integers(len(mono)))
+                semis = note - roots[q] if roots[q] is not None else 0
+                src = pitched(q, semis)
+                n = int((s1 - s0) * SR) + hx
+                reps = int(np.ceil(n / max(1, len(src) - hx))) + 1
+                loop = np.concatenate([src] * reps)[:n]
+                e = np.ones(n)
+                e[:hx] = np.linspace(0, 1, hx)
+                e[-hx:] = np.linspace(1, 0, hx)
+                i = int(s0 * SR)
+                j = min(self.N, i + n)
+                sig = loop[:j - i] * e[:j - i] * p["level"] * g[i:j]
+                self.L[i:j] += sig * np.sqrt(1 - p["pan"])
+                self.R[i:j] += sig * np.sqrt(p["pan"])
+        else:
+            sys.exit(f"music: sample mode {mode!r} (hits | notes | loop)")
+
     # ------------------------------------------------------------------ render
     def render(self, out, keep_dry=False):
         for spec in self.M.get("layers", []):
             kind = spec["type"]
             if kind not in LAYER:
                 sys.exit(f"music: unknown layer type {kind!r} (known: {', '.join(LAYER)})")
-            getattr(self, kind)({**LAYER[kind], **spec})
+            if kind == "sample":                          # own random stream: synth layers stay bit-identical
+                self.sample({**LAYER[kind], **spec}, idx=self.M["layers"].index(spec))
+            else:
+                getattr(self, kind)({**LAYER[kind], **spec})
         SR, N = self.SR, self.N
         win = np.ones(N)
         fade = int(self.M.get("silence_fade", 0.05) * SR)
@@ -288,6 +403,11 @@ class Score:
                         "-ar", str(SR), out], check=True)
         if not keep_dry:
             os.remove(raw)
+        if self.lib is not None:                          # recorded samples used -> sound credits
+            import sfx
+            json.dump([{"sound": k, **f} for k, v in self.lib.used.items() for f in v],
+                      open(self.S.o("credits_music.json"), "w"), indent=1)
+            sfx.write_credits(self.S)
         print(f"music: {out} ({TOTAL}s, {len(self.M.get('layers', []))} layers)")
 
 

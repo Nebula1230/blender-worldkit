@@ -2,7 +2,10 @@
 """One fixed command for every video: the job finds out what to render from a manifest.
 
     python3 scripts/job.py                      # detect the manifest, render it (final quality)
-    python3 scripts/job.py --preview            # same video, preview quality, a few stills per shot
+    python3 scripts/job.py --preview            # same video, preview quality, a few stills per shot (+ still checks)
+    python3 scripts/job.py --look --only E,F    # art-direction pass: ~360p, 8 spp + denoiser, no motion blur,
+                                                # every 15th frame -> out/<name>/look/<shot>/ (+ STILLCHECK.md)
+    python3 scripts/job.py --look --rebuild     # rebuild the scenes first (after a code change)
     python3 scripts/job.py jobs/yard_test.json  # a specific manifest
     python3 scripts/job.py --list               # the manifests available
     python3 scripts/job.py --plan               # print what would run, render nothing
@@ -29,6 +32,7 @@ Manifest (JSON):
   "out": "out/yard-test",                       # relative to $WORLDKIT_OUT_ROOT or the current dir
   "quality": {"preview": "gpu_preview", "final": "gpu_final"},
   "preview_every": 12,                          # preview renders every Nth frame of each shot
+  "look_every": 15,                             # optional: the look pass's step (default 15); "look_jobs": 1
   "final_every": 1,                             # optional: final renders every Nth frame (2 = half the time)
   "jobs": "auto",                               # optional: parallel renders per shot (a number skips tuning)
   "env": {"WORLDKIT_POLYHAVEN": "/data/polyhaven"},   # optional extra environment
@@ -112,7 +116,7 @@ def main():
     if "--list" in args:
         print("\n".join(list_manifests()) or "no manifests in jobs/")
         return
-    mode = "preview" if "--preview" in args else "final"
+    mode = "look" if "--look" in args else "preview" if "--preview" in args else "final"
     plan_only = "--plan" in args
     valued = ("--only", "--every", "--quality", "--jobs")
 
@@ -137,18 +141,28 @@ def main():
     cmds = []
     for s in shots:
         q = quality_cli or (s.get("quality") or {}).get(mode) or m.get("quality", {}).get(mode) or \
-            ("gpu_preview" if mode == "preview" else "gpu_final")
-        jobs = jobs_cli or str(s.get("jobs", m.get("jobs", "auto")))
+            (m.get("quality", {}).get("preview") if mode == "look" else None) or \
+            ("gpu_preview" if mode in ("preview", "look") else "gpu_final")
+        if mode == "look":                                   # tiny frames: one job, no tuning probe
+            jobs = jobs_cli or str(s.get("look_jobs", m.get("look_jobs", 1)))
+        else:
+            jobs = jobs_cli or str(s.get("jobs", m.get("jobs", "auto")))
         cmd = [os.path.join(REPO, "scripts", "render_scene.sh"), resolve(s["scene"], base),
                "--quality", q, "--out", os.path.join(out, mode, s["id"]), "--jobs", jobs]
         if s.get("frames"):
             cmd += ["--frames", s["frames"]]
-        if mode == "preview":
+        if mode == "look":
+            every = every_cli or s.get("look_every", m.get("look_every", 15))
+            cmd += ["--look"]
+        elif mode == "preview":
             every = every_cli or s.get("preview_every", m.get("preview_every", 12))
+            cmd += ["--stillcheck"]
         else:
             every = every_cli or s.get("final_every", m.get("final_every", 1))
-        if int(every) > 1:
+        if int(every) > 1 or mode == "look":
             cmd += ["--every", str(every)]
+        if "--rebuild" in args:
+            cmd += ["--rebuild"]
         if s.get("args"):
             cmd += ["--"] + [str(a) for a in s["args"]]
         cmds.append((s["id"], q, cmd))
@@ -187,6 +201,8 @@ def main():
                 print(f"\n   waiting for shot {sid}'s background build...", flush=True)
             if p.wait() != 0:
                 print(f"   background build of {sid} failed (see its logs/prebuild.log); building it now", flush=True)
+            else:
+                cmd = [c for c in cmd if c != "--rebuild"]   # just built: --rebuild must not build it twice
         print(f"\n######## shot {sid} ({q})", flush=True)
         t = time.time()
         start_build(i + 1)
@@ -203,8 +219,10 @@ def main():
              f"- Output: `{os.path.join(out, mode)}`", "", "| Shot | Quality | Result | Time |", "|---|---|---|---|"]
     for sid, q, rc, dt in results:
         rep = os.path.join(out, mode, sid, "REPORT.md")
+        still = os.path.join(out, mode, sid, "STILLCHECK.md")
         lines.append(f"| {sid} | {q} | {'ok' if rc == 0 else f'FAILED ({rc})'} | {dt / 60:.1f} min"
-                     + (f" ([report]({rep}))" if os.path.exists(rep) else "") + " |")
+                     + (f" ([report]({rep}))" if os.path.exists(rep) else "")
+                     + (f" ([stills]({still}))" if os.path.exists(still) else "") + " |")
     lines += ["", f"Total: {(time.time() - t0) / 60:.1f} min"]
     os.makedirs(os.path.join(out, mode), exist_ok=True)
     with open(os.path.join(out, mode, "JOB_REPORT.md"), "w") as fh:

@@ -97,6 +97,30 @@ finish.export_depth(scene, out_dir, near=0.5, far=60.0)   # 16-bit depth PNGs fo
 - `handheld` adds a Camera Shakify shake (real recorded camera motion): `INVESTIGATION`, `THE_CLOSEUP`, `THE_WEDDING`, `WALK_TO_THE_STORE`, `HANDYCAM_RUN`, `OUT_CAR_WINDOW`. Influence 0.3–0.6 reads like a real operator.
 - `look` builds the compositor in the art-direction order: **depth haze** from the mist pass that never touches the sky (transparent film, the sky comes back from the Environment pass), then bloom (Glare), then lens dispersion/distortion. Vignette, grade and grain happen in `post/reelpost.py`.
 
+## camera: operated moves, lens character, framing checks
+
+```python
+from worldkit import camera
+keys = [camera.key(t, eye, target, lens), ...]                       # hand keys (PCHIP: never overshoots)
+keys = camera.path(keys, ease=["end", 64.6], settle=[(64.0, 0.012, 0.3)], breathing=0.015, streak=None)
+keys = camera.path(keys, ease={4.0: sledge_velocity7})                # land on a moving subject at its speed
+keys = camera.follow(hero_obj, span, eye=keys, screen=(0.5, 0.47), deadzone=(0.3, 0.25), stiffness=3)
+keys = camera.follow(hero_obj, span, offset=(0, -8, 3), lens=35, stiffness=2.5, lead=0.3)    # chase camera
+keys = camera.smooth(keys, span, stiffness=5, damping=0.75)            # hand keys through a rig with mass
+camera.subject_at(obj, t)                                             # an object's position from its F-curves
+camera.frame_check(scene, "block", window=(38.2, 41.0))               # framing numbers of a screen track
+```
+
+- **Keys stay keys.** `path`, `follow` and `smooth` return a `camera.Path` (a key list with options), so `animate`, `check` and `worldkit.shot` take them unchanged. A plain key list animates exactly as before.
+- **Eased stops** (`ease`): the curve passes that key with zero velocity (or the given 7-channel velocity: camera xyz, target xyz, lens), eased in and out. **Settle** (`settle=(t, overshoot, duration)`): the camera passes the key by `overshoot` x the last leg and eases back onto it `duration` s later (on the last key, the overshoot comes first); with an ease velocity the settle happens in the subject's moving frame.
+- **Operator follow** (`follow`): a second-order spring (`stiffness` 1/s, `damping` 1 = critically damped, < 1 overshoots and settles). With designed keys and `screen`/`deadzone`, the designed aim is kept and only the *correction* that keeps the subject inside the box goes through the spring, `anticipate` s early (default 2 x damping / stiffness): frames that need none keep the designed camera exactly. `aim_for(eye, p, screen, lens)` is the closed-form aim that puts a point at a screen position (roll-free Track To camera).
+- **Lens breathing** (`breathing=0.015`): the focal length grows by up to 1.5 % as focus comes from `breathing_range[1]` (100 m) down to `[0]` (1 m), log scale. Applied by `finalize` once the focus target is known; screen tracks recorded before are rescaled exactly (a focal change is a zoom about the frame centre).
+- **Anamorphic streak** (`streak=True` or a dict for `camera.streak`): Glare Streaks x2 at 0 deg on the highlights, tinted blue and added at `strength`; GPU compositor; off by default. Inserted just before the Composite output, so it always comes after `worldkit.atmosphere`'s haze (which inserts right after the render layer), whichever runs first. `remove_streak` takes it out.
+- **Framing numbers**: `frame_check(scene, track, rule="thirds", safe=(220, 420, 60, 120), window=(t0, t1))`: share of frames with the subject's centre inside the safe zone (Reels UI bands, px at 1080x1920), median distance to the nearest thirds point (or the safe zone's centre with `rule="center"`), headroom and edge margin (px), and the frame ranges outside. `worldkit.shot` calls `camera.finalize` right after `after_camera`: lens options, then one `[frame]` log line per recorded track (over `CONFIG[seg]["frame_window"]` when set, e.g. an overlay ring's window). `check` now also reports the top acceleration (a jolt reads as a cut).
+- **Screen tracks and Blender 4.4+ actions**: `track.fcurves(id)` reads the channelbag of the ID's own action slot. Keying the camera's lens after its location puts both in one slotted action, and the legacy `action.fcurves` only saw the object's slot, so tracks and fingerprints used a constant lens on zooming shots (fixed 2026-12-01: their tracks and fingerprint lens values change).
+- **Look pass**: `scripts/job.py --look` (or `render_scene.sh --look`): ~360x640, 8 samples + denoiser, no motion blur, every 15th frame, one job, into `out/<name>/look/<shot>/`, then `post/stillcheck.py`. See [gpu.md](gpu.md#look-passes-and-still-checks).
+- **Still checks**: `python3 post/stillcheck.py out/<name>/look[/<shot>]` (numpy; PIL, ffmpeg or a built-in PNG reader): exposure and clipping, sky fraction, horizon tilt (only on a clean straight skyline), empty frames, detail under the UI bands, and the hero from `tracks.json` (inside the safe zone, thirds distance, size, local contrast). Writes `STILLCHECK.md` + `stillcheck.json` per shot.
+
 ## post/reelpost.py: frames → mp4
 
 ```bash
@@ -118,10 +142,14 @@ Everything after the frames (text layer, voice, music, edit, mix) is driven by o
 | File | Does |
 |---|---|
 | `post/reelspec.py` | loads the spec (`--spec` or `$REEL_SPEC`, `$REEL_OUT` overrides `out_dir`), time expressions (`"nile"`, `"nile.end"`, `"land-0.35"`, `"end-2.5"`), tool lookup (env → spec `tools` → `<engine>/tools` → PATH) |
-| `post/reelcut.py` | `timeline` · `voice` (Kokoro, slot fitting, reverb, LUFS) · `tracks` · `edit` (cut/whip/flash/wipe/dissolve/… at exact times, BT.709) · `final` (text layer + voice + ducked music) |
+| `post/reelcut.py` | `timeline` · `voice` (Kokoro or Chatterbox, prosody, slot fitting, breaths, reverb, LUFS) · `tracks` · `edit` (cut/whip/flash/wipe/dissolve/… at exact times, BT.709) · `mix` · `final` (text layer + voice + effects + music) |
 | `post/overlay/overlay.mjs` + `overlay.html` | the transparent text layer: hook, shot titles, big text, captions synced to the voice, honesty label, counter, gauge, inset (image or stylised papyrus), ring tracker, route map, end card |
-| `post/music.py` | synthesised score (pad, drone, arp, bass, ticks, hit, shimmer, riser) whose curves, silences and hits are timed on shots |
-| `post/pipeline.py` | GPU frames → `measure` → `render` (RIFE with `--step 2`) → `tracks` → `overlay` → `edit` → `final` (+ `timeline`, `voice`, `music`), resumable, each step skippable |
+| `post/music.py` | score from synthesis (pad, drone, arp, bass, ticks, hit, shimmer, riser) plus recorded CC0 `sample` layers (percussion on the beat grid, plucked notes re-pitched to the chords, drone loops), under story curves, silences and hits timed on shots |
+| `post/sfx.py` | sound effects from the spec's `sound` section: one-shots, randomised repeats, looped beds, silences; sources from a CC0 library (`data/sfx`) filled by providers (Wikimedia Commons, CC0 GitHub repos such as VCSL, Freesound with a key) with a procedural fallback; `SOUND_CREDITS.md`; optional AI foley beds (MMAudio, labelled); `check` = EBU R128 loudness, true peak, clipping, cue timing |
+| `post/sfxgen.py` | procedural sounds: thud, creak, splash, wind, water, chisel, crowd, cheer, birds, pigeons, drum, sail, oars, riser, swell, hit, resolve, breath, bustle |
+| `post/pipeline.py` | GPU frames → `measure` → `render` (RIFE with `--step 2`) → `tracks` → `overlay` → `edit` → `foley` (opt-in) → `sfx` → `final` (+ `timeline`, `voice`, `music`), resumable, each step skippable |
+
+`reelcut.py voice` has prosody controls (ellipsis pauses, emphasised words, per-line speed, breaths) and an engine switch (`kokoro` by default, Apache-2.0; `chatterbox`, MIT). `reelcut.py final` puts the voice on top, ducks the effects under it and the music under both, then limits (levels in `mix`).
 
 ```bash
 cd post/overlay && npm install          # once: puppeteer-core + @fontsource/inter (uses the system Chrome)
@@ -148,6 +176,26 @@ crowd.instance([(x, y, yaw_deg, "walk"), ...], lib, seed=2, ground=terrain)
 - `instance()` places collection-instance empties, each showing a random agent of its clip. Cycles keeps one BVH per agent and instances are nearly free, so thousands of people cost about as much as the library. Neighbours pick different bodies and phases, so nobody moves in sync.
 - The library collections are not linked to the scene: they only render through instances. Root-motion clips walk away from each instance's origin along its yaw.
 - Use full `populate()` people (with `subdiv=True`) near the camera, instanced agents beyond ~20 m.
+
+## agents: an animated people library with a costume plug-in
+
+```python
+from worldkit import agents as AG
+AG.load_or_build(ROLES, BODIES, costume="worldkit.kits.egypt_ok.costume", cache=DIR, version="v1",
+                 groups={"workers": [0, 1, 2]}, rope_bodies=BODIES[:3], cast={"leader": dict(body=2, roles=("walk",))},
+                 mixamo=[FBX_DIR])
+AG.person("walk", (x, y, 0), facing, speed=0.35)              # feet planted at any speed
+AG.person("talk", loc, facing, look_at=(tx, ty, tz))          # head turned toward a target
+AG.person("walk", loc, facing, cast="leader")                 # the same man in every shot
+pts += AG.rope_points(hauler, along=d); ...; AG.hook_rope(rope)  # a rope held in both hands
+```
+
+- **Library:** bodies × roles × phases, baked once into `<cache>/<name>_<version>.blend` and shown as collection instances (one deformed mesh per agent, whatever the crowd size). The roles are data: a CMU recipe (`"07_01"`, `("trim", ...)`, `("layer", ...)`, `("aim", ...)`), or a Mixamo FBX (`fbx=` path, or `mixamo=` search terms matched against the downloaded file names, with the CMU `clip` as the fallback). Hand props (`props=[dict(mesh, mode, hand)]`) and the look of the era come from a **costume** plug-in: `skin`, `prepare`, `head`, `dress`, `bake`, `prop_mesh` (see `kits/egypt_ok/costume.py`).
+- **Feet:** walker roles get `mocap.apply_clip(root_motion="residual")`, then `mocap.plant_root`: the hips' travel is re-derived from the rig's own planted foot, so the instance moves at the returned speed with its feet still. `person(speed=)` matches any other speed: a stride change (instance scale within ±8 %) or a time-warp (a retimed copy of the agent, ×0.6–1.6). `travel=False`: the parent carries the instance (sledge crews). `slide_stats(col)` measures the slide per step.
+- **Heads:** `look=(-50, -25, 25, 50)` on a role bakes head-turn variants (a two-key neck/head action layered with NLA *combine* over the shared clip: no extra clip data). `person(look_at=)` picks the nearest one (`LOOKS`).
+- **Cast:** `cast={name: dict(body, head, roles)}` makes sure the library has every role that body plays; `person(cast=name)` (or `body=`, `head=`) pins it, outside the no-twins rule.
+- **Ropes and hands:** `grips(col)` gives the mean grip of each hand over the cycle (measured on that body). `rope_points` + `hook_rope` hook each rope point to an empty that copies the hand bone's pose (a constraint, no simulation), so the rope stays in the hands at every frame.
+- **Cloth:** `mocap.bake_skirt(margin=, project=True)` keeps skirts `margin` off the leg capsules and re-projects every keyed frame; it reports `max_depth`/`p95_depth` (hem, lower panels and hem chords).
 
 ## volumes: path-traced atmosphere
 
@@ -281,3 +329,87 @@ EK.courses_object("Pyramid", [(z, h), ...], backing_mat, half=115.0, full_h=146.
 - **Shared state.** `VSETS` (instance collections; `"props"`, `"props_kinds"`), `FOOTPRINTS`, `TOWN_PROPS` and `boats.ROW_STATS` are module-level objects: a project aliases them (`VSETS = EK.VSETS`) and must never rebind them.
 - **Hooks** (`EK.configure(**kw)`, unknown keys raise): `pbr(name, tex, tile, tint=, tint_mix=, bright=, rough_add=)` returns a texture material (the default `pbr_default` box-projects Poly Haven maps and carries the "shade" attribute node the stone materials re-route per instance); `polyhaven_dir` and `tex_res` say where `pbr_default` looks first (`<dir>/<tex>/<tex>_<map>_<res>.jpg`), else the `worldkit.polyhaven` cache; `sketchfab_props` / `gen3d_props` replace the real-model lists; `agents()` returns an animated-agents module (`LIB`, `person(kind, loc, facing, seed=, parent=)`) for rowing and idle deck crew; `person(kind, loc, facing, seed)` makes posed stand-ins otherwise (without either, rowers are empties and the oars follow a synthetic stroke); `boat_base(...)` replaces `boats.hull`.
 - **GPU.** Blocks, props and camps are geometry-nodes instances (tens of thousands for little memory); boats move through F-curve noise and shape keys only, so nothing is simulated or re-tessellated per frame.
+
+## registry and spec: one YAML file per video, every capability a plug-in
+
+A video is one `video.yaml`; everything it can name is a **plug-in** in `worldkit.registry`, discovered (engine `worldkit/plugins/*.py`, each kit's `worldkit/kits/<kit>/plugins.py`, the project's `plugins.py`), never imported by hand. The full list, with parameters, defaults, cost, licence and a YAML example per plug-in, is [catalogue.md](catalogue.md) (generated: `python3 scripts/video.py catalogue`).
+
+```bash
+python3 scripts/video.py check video.yaml            # schema + plug-ins + licences; errors name file:line and the YAML path
+python3 scripts/video.py compile video.yaml          # video.resolved.json, job.json, reel.json, video_scene.py, CREDITS.spec.md
+python3 scripts/video.py plan video.yaml             # per shot: frames, steps by stage, camera chain, licences
+python3 scripts/video.py build video.yaml A          # headless CPU build in a Blender slot (scripts/blender_slot.sh), no render
+python3 scripts/video.py bundle video.yaml --list    # make_bundle.py on the compiled job.json
+```
+
+- **Registry** (`worldkit/registry.py`, pure Python): `@register("water.river", params={"style": P("str", "silty", choices=...)}, kind=, stage=, cost=, licence=, doc=, example=)`. Kinds: `step` (a build step in a shot stage), `camera` (a link of a shot's camera chain), `builder` (hero builders, `fn(ctx, size, **p)`), `strokes` (painted marks), `setup` (kit options, downloads), `post` (reel.json fragments: sound cues, overlay components, music layers; checked, never run in Blender). `validate(name, params)` fills defaults and reports types, ranges, choices, missing and unknown parameters (with "did you mean"). `licence_class()` sorts licences into commercial / noncommercial / unknown; `licence_for(params)` gives a per-use licence (gen3d: vertex colours vs textured bake).
+- **Spec** (`worldkit/spec/`): `load.py` (PyYAML outside Blender, file and line of every value, top-level `include:` deep-merged, `$hero.block` / `$world.street.wall` / `$vars.x` references copied in), `schema.py` (sections and defaults), `validate.py` (normalised shots: steps with ids and stages, generated hero and light-card steps, the camera chain, frames; `@step.attr` references must exist and run earlier), `compile.py` (the outputs), `project.py` (in Blender: a `worldkit.shot` project with FPS, SPANS, SHOTS, CONFIG, PIPELINE and the stage hooks), `catalogue.py`.
+- **Sections**: `meta` (name, fps, length, formats), `assets` (`use: commercial | personal`, licences, ai, items), `kits`, `plugins`, `vars`, `worlds` (named recipes: steps, config, sky, extends), `cast` (carried for the characters plug-ins), `heroes` (builder or `from: "@wall.hero"`, mark, focus), `shots` (id, span or dur, world, steps, camera, hero, cards, config, sky, quality, text, label, voice, sound, transition, beats), `pipeline` (stage order and skips, carried), `post` (reel.json sections), `render` (job.json), `bundle`.
+- **Steps** run stage by stage (setup, shot, after_shot, after_camera, ground, water, detail, scatter, preset, atmosphere) in spec order; a step's result is `@<id>` for later steps (`@wall.hero`: a dict key, list index or attribute). Camera keys and their ease/settle times are shot-relative by default (`relative: false` for paths shared across shots).
+- **Licences**: `assets.use` defaults to `commercial`, and then `check` fails on any plug-in, asset or model whose licence is non-commercial or unknown. `use: personal` allows them, `compile` sets `WORLDKIT_ALLOW_NONCOMMERCIAL=1` in job.json (and `WORLDKIT_ALLOW_AI=1` with `assets.ai`), and the build labels them in `OUT/CREDITS.md`; `CREDITS.spec.md` lists every item with its class. Switching a video to commercial is one line.
+- **Example**: `examples/specs/demo_cairo.yaml` (3 shots, a medieval Cairo wall, its reused casing block as the hero with a revealed mark, light cards, camera keys and a path, post overlay and sound cues). Tests: `python3 -m pytest tests` (pure Python).
+
+## characters: any person or creature, one casting API
+
+`worldkit.characters` casts people of every age and build, rigged CC0 animals and people, and AI-made characters or creatures, and gives all of them the same motion sources: CMU clips, pack clips, procedural gaits, generated or captured motion. Faces can be driven from a phone video. Plug-ins: `characters.cast`, `characters.animate`, `characters.face`, `characters.crowd_role`, `characters.place` (`worldkit/plugins/characters.py`).
+
+```python
+from worldkit import characters as CH
+from worldkit.kits.egypt_ok import costume_family as FAM
+w = CH.cast("human", FAM.spec("woman", 7, age_years=30), costume=FAM, face=True)      # MPFB, cmu_mb rig
+k = CH.cast("human", CH.human_spec("girl", 4, age_years=8, build="slim", ancestry="north_african"))
+d = CH.cast("pack", dict(name="donkey", height=1.25))                                  # Quaternius CC0, its own clips
+a = CH.cast("ai", dict(name="ibis_01", body="quadruped", height=0.6))                  # TRELLIS mesh, auto-rigged
+CH.animate(w, "07_01"); CH.animate(d, "walk"); CH.animate(a, "trot")                   # CMU / pack clip / gait
+CH.face_keys(w, "captures/face.json", head_bone="Head")                                # MediaPipe -> ARKit units
+CH.register("donkey_walk", [d], "walk"); agents.person("donkey_walk", (x, y, 0), facing)   # after load_or_build
+print(CH.check(d, (1, 30, 60)))                                                        # NaN, bounds, stretch
+```
+
+- **Kinds** (`cast(kind, spec)`):
+  - `human`: `agents.build_body` with any costume plug-in. `human_spec(kind, seed, age_years=, build=, ancestry=, **costume_keys)` makes the MakeHuman macros. Kinds come from `PRESETS` (man, woman, teen_boy/girl, boy, girl, child, toddler, elder_man, elder_woman); `age_value(years)` maps 1 / 11 / 25 / 90 years to 0 / 0.1875 / 0.5 / 1. `BUILDS` are slim, average, heavy, muscular, frail, tall and short. `ANCESTRY` gives coarse blends of MakeHuman's three sliders. The same specs go straight into `agents.load_or_build` BODIES for crowds.
+  - `pack`: a rigged glTF from `$WORLDKIT_CHARACTERS/<pack>/<name>.glb` with a `<name>.json` licence sidecar. Its clips become `ch.clips` (walk, idle, eating, gallop...). FK humanoids with Mixamo or Quaternius names are renamed to the CMU vocabulary (bones, vertex groups and clip paths, swaps safe), so CMU and generated motion retarget onto them. IK-rigged packs (Foot not a child of the leg) keep their own clips only.
+  - `ai`: a model from `$WORLDKIT_GEN3D/<name>/` (`scripts/gen3d.sh`, image or `--text`). It needs `WORLDKIT_ALLOW_AI=1`, and the export licence is checked (see gen3d). With `rigged.glb` (UniRig, `scripts/autorig.sh`) the generic `bone_N` names are relabelled; otherwise `model.glb` is auto-rigged on the CPU. Credited as AI in `OUT/CREDITS.md`.
+  - `mesh`: any mesh (`path=` or `object=`), auto-rigged the same way.
+- **Rigging**:
+  - `autorig(mesh, body="humanoid"|"quadruped", front="-Y")` fits a canonical skeleton from mesh slices and proportions. Humanoids get CMU names (Hips, LowerBack, Spine, Spine1, Neck, Head, Shoulder, Arm, ForeArm, Hand, UpLeg, Leg, Foot, ToeBase); input should be an A or T pose with arms away from the body. Quadrupeds get `QUAD` names (Hips, Spine, Chest, Neck, Head, Tail1-2, Front/Back UpperLeg/LowerLeg/Foot .L/.R).
+  - Skinning uses Blender heat weights, and `capsule_weights` (distance to bone segments, left/right aware) fills what heat leaves empty.
+  - `label_skeleton(rig, body)` names an unnamed skeleton from topology and geometry.
+  - Characters face -Y like MPFB, so agents' instance yaw (pi) fits them all.
+- **Motion** (`animate(ch, motion, frames)` loops one cycle on an NLA strip and returns `(action, cycle, m/frame)`; `motion_action` caches per motion). `motion` can be:
+  - a CMU id or agents recipe (humanoids, through `mocap.apply_clip`; a costume's cloth bake runs like in agents);
+  - a pack clip name;
+  - a gait (`walk`, lateral sequence; `trot`, diagonal; `idle`) for creatures without clips;
+  - a clip dict;
+  - a motion folder `$WORLDKIT_MOTIONS/<name>/` (`motion.bvh` with CMU or SOMA names, `motion.npy` joints22, or `motion.json` mediapipe33, plus `info.json`).
+  - Helpers: `load_motion`, `rename_clip(clip, SOMA_TO_CMU)`, `clip_from_joints(frames, layout="mediapipe33"|"joints22", fps, up)` (per-bone frames, twist from the hips, shoulders or body forward, feet grounded, resampled to the scene fps).
+  - Non-commercial motions (`info.json` `"commercial": false`) load only with `WORLDKIT_ALLOW_NONCOMMERCIAL=1`, and every folder motion is credited.
+- **Faces**: `face_units(ch)` loads the 52 ARKit units (MakeHuman faceunits01, CC0) onto an MPFB body. This works on agents' cleaned bodies because MPFB skips the removed helper vertices. `face_keys(ch, capture_json, frame_start, gain, smooth, head_bone)` keys them from `scripts/face_capture.py`; the head turn goes on an additive NLA track. Brows and lashes are joined into the head object by agents and do not follow the units yet. Use faces on hero characters, not on crowd library bodies (one mesh is shared by all their instances).
+- **Crowds**: `register(role, chars, motion, phases)` copies cast characters (any kind) into `agents.LIB[role]` with phase and speed jitter and walk speed, so `agents.person(role, ...)` places donkeys or AI creatures like people. Call it after `agents.load_or_build`.
+- **Checks**: `check(ch, frames)` returns bones (and deform bones), verts, NaN count, world bounds and height per frame, max displacement from rest, and edge stretch p99/max.
+
+| Script | Where | What |
+|---|---|---|
+| `scripts/characters_setup.sh` | any machine, CPU | CC0 Quaternius set from `scripts/characters_assets.json` (poly.pizza, licence sidecars), faceunits01, MediaPipe models, `tools/mediapipe-venv` |
+| `scripts/face_capture.py VIDEO OUT.json` | CPU (mediapipe venv) | ARKit blendshape weights and head yaw/pitch/roll per frame; `--mirror` for selfie videos |
+| `scripts/pose_capture.py VIDEO MOTIONDIR` | CPU (mediapipe venv) | MediaPipe Pose world landmarks, a commercial-safe motion folder (in place) |
+| `scripts/gen3d.sh [--text] SRC OUT [--export ...]` | GPU | TRELLIS image or text to 3D; licence-safe vertex-colour export unless the project is non-commercial |
+| `scripts/autorig_setup.sh`, `scripts/autorig.sh [NAMES]` | GPU (8 GB+) | UniRig skeleton, skin and merge into `rigged.glb` |
+| `scripts/motiongen_setup.sh B`, `scripts/motiongen.sh PROMPT NAME --backend B` | GPU | `kimodo` (default, commercial-safe; SOMA BVH), `mdm` / `momask` (non-commercial, joints22) |
+| `scripts/videomocap_setup.sh`, `scripts/videomocap.sh VIDEO NAME [--static]` | GPU | GVHMR world-grounded capture (non-commercial), joints22 with travel |
+
+GPU scripts print "skipped" and exit 0 without an NVIDIA GPU. Non-commercial backends refuse to install or run without `WORLDKIT_ALLOW_NONCOMMERCIAL=1`.
+
+| Source | Licence (checked 2026-12-01) | Use |
+|---|---|---|
+| MakeHuman system assets, skins01, faceunits01 | CC0 (MPFB code GPL-3; outputs unclaimed) | always |
+| Quaternius via poly.pizza | CC0 per model page (a few Quaternius uploads are CC-BY 3.0: check each) | always |
+| CMU motion capture | free incl. commercial products, no resale of the data | always |
+| TRELLIS code and weights (image-large, text-base/large/xlarge) | MIT | `WORLDKIT_ALLOW_AI=1` |
+| TRELLIS `to_glb` texture bake (nvdiffrast), diffoctreerast | NVIDIA non-commercial / no commercial use | only with `WORLDKIT_ALLOW_NONCOMMERCIAL=1` |
+| UniRig code and weights | MIT | AI characters |
+| MediaPipe Face and Pose Landmarker | Apache-2.0 (code and model cards) | faces, video capture |
+| NVIDIA Kimodo SOMA checkpoints | NVIDIA Open Model License (commercial OK, keep the notice if redistributing); code Apache-2.0; text encoder Meta Llama 3 (Community License, gated) | text to motion |
+| MDM, MoMask | code MIT; weights trained on HumanML3D / AMASS (no commercial use or training); MDM loads SMPL | non-commercial only |
+| GVHMR (+ SMPL / SMPL-X) | education, research, non-profit only; SMPL non-commercial | non-commercial only |
+| HY-Motion (Tencent) | licence excludes the EU, UK and South Korea | not used |

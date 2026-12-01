@@ -25,8 +25,10 @@ and optional hooks, each called as hook(ctx) when present (ctx.seg, ctx.quality,
     preset           after finish.render_preset: per-project render settings (tessellation bounds...)
     atmosphere       aerial perspective, shafts, mist (worldkit.atmosphere)
 The stages run in this order; sky (cfg["sky"] -> worldkit.sky.apply) runs after after_shot, handheld
-(cfg["handheld"] -> finish.handheld) after dust, then the render preset. Decorative stages (sky, handheld)
-degrade to a "skipped" log line instead of failing the build.
+(cfg["handheld"] -> finish.handheld) after dust, then the render preset; right after after_camera,
+camera.finalize applies a camera.Path's lens options and logs the framing of every screen track (over
+cfg["frame_window"] = (t0, t1) s when given). Decorative stages (sky, handheld, framing) degrade to a "skipped"
+log line instead of failing the build.
 """
 import time
 
@@ -101,6 +103,10 @@ def run(project, quality, args):
     else:
         default_camera(ctx)
     _hook(ctx, "after_camera")
+    try:                                                    # lens options of a camera.Path; framing of the tracks
+        camera.finalize(ctx.scene, log=ctx.log, window=ctx.cfg.get("frame_window"))
+    except Exception as e:
+        ctx.log(f"framing check skipped ({type(e).__name__}: {e})")
     ctx.log("shot built")
     _hook(ctx, "ground")
     _hook(ctx, "water")

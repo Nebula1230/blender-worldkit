@@ -31,6 +31,8 @@ from mathutils import Vector
 from worldkit import agents as AG
 
 N_SKIRT = 16                                             # skirt bones around the kilt
+LEG_Q = 0.7                                              # leg capsule radius: this quantile of the thigh/shin flesh
+MARGIN = 0.02                                            # kilt collision offset (m) on top of the capsules
 # Egyptian skin tones (linear RGB): light olive-brown to deep red-brown
 TONES = [(0.36, 0.21, 0.12), (0.30, 0.17, 0.095), (0.42, 0.26, 0.15), (0.25, 0.14, 0.08), (0.33, 0.19, 0.11),
          (0.28, 0.155, 0.085), (0.39, 0.23, 0.13), (0.22, 0.12, 0.07), (0.35, 0.20, 0.10), (0.31, 0.18, 0.12)]
@@ -592,7 +594,7 @@ def kilt(rig, body, i, kd, gname, dom, pleated=True):
                 if g == ba and 0.45 < t < 0.95:                  # the leg itself, not the buttock / hip flesh
                     ds.append((co - (A + ab * t)).length)
             ds.sort()
-            r = ds[int(len(ds) * 0.7)] if ds else 0.06
+            r = ds[int(len(ds) * LEG_Q)] if ds else 0.06
             colliders.append((ba, bb, r + pad))
     return ob, skirt, colliders
 
@@ -605,11 +607,13 @@ def dress(body):
 
 
 def bake(body, rig, act, frames, walker):
-    """Kilt sway and leg collisions, simulated once over the cycle and keyed into the action."""
+    """Kilt sway and leg collisions, simulated once over the cycle and keyed into the action (solved MARGIN
+    outside the leg capsules, then every keyed frame pushed out again: no hem sinks into a thigh on deep
+    strides)."""
     from worldkit import mocap
     wind = (0.0, 1.3, 0.0) if walker else (0.0, 0.0, 0.0)               # walking forward (-Y): air drag to +Y
     return mocap.bake_skirt(rig, act, body["skirt"], AG.bone_name(rig, "Hips"), body["colliders"], frames, wind=wind,
-                            stiffness=80.0, damping=5.5)
+                            stiffness=80.0, damping=5.5, margin=MARGIN, project=True)
 
 
 # ---------------------------------------------------------------- costume hooks: hand props

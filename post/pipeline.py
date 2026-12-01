@@ -14,7 +14,9 @@ Steps, in order (OUT is the spec's out_dir, or $REEL_OUT):
   tracks    reelcut.py tracks                         -> OUT/tracks/<seg>.json
   overlay   node overlay/overlay.mjs                  -> OUT/overlay/o_####.png
   edit      reelcut.py edit --clips OUT/graded        -> OUT/film.mp4
-  final     reelcut.py final                          -> OUT/<name>.mp4
+  foley     sfx.py foley   (AI, off by default)       -> OUT/foley/*.wav   (needs MMAudio on a GPU: skips cleanly)
+  sfx       sfx.py render  (spec "sound")             -> OUT/sfx_stem.wav, OUT/SOUND_CREDITS.md
+  final     reelcut.py final                          -> OUT/<name>.mp4   (audio-only changes reuse the video stream)
 
 Resumable: every step records a fingerprint of its inputs in OUT/pipeline.json and is skipped when the fingerprint
 and its outputs are unchanged. --force re-runs steps anyway; --from STEP forces that step and every later one;
@@ -34,7 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from reelspec import Spec  # noqa: E402
 
-STEPS = ["timeline", "voice", "music", "measure", "render", "tracks", "overlay", "edit", "final"]
+STEPS = ["timeline", "voice", "music", "measure", "render", "tracks", "overlay", "edit", "foley", "sfx", "final"]
 
 
 def fp(*parts):
@@ -129,13 +131,17 @@ class Pipeline:
     def plan_measure(self):
         g = self.S.o("grade.json")
         # once grade.json exists it is kept (it holds hand edits): re-measure with --force measure
-        return ("measured" if os.path.exists(g) else "missing", [g],
+        # re-measured when the segment list changes (measure keeps hand edits); otherwise kept
+        return (("measured:" + ",".join(self.segs())) if os.path.exists(g) else "missing", [g],
                 lambda: (self.check_frames(), self.reelpost("measure", self.frames, "--json", g, "--shots", ",".join(self.segs()),
                                                             *self.G.get("measure", []))))
 
     def render_fps(self):
-        g = self.S.o("grade.json")
-        return {s: fp(self.seg_fp(s), file_fp(g), self.step, self.S.size, self.G.get("render", [])) for s in self.segs()}
+        """Per segment: its frames, its own grade entry + the shared look/finish, step, size, extra args."""
+        g = jload(self.S.o("grade.json"), {}) or {}
+        shared = {k: g.get(k) for k in ("look", "finish", "target", "match", "limits")}
+        return {s: fp(self.seg_fp(s), (g.get("shots") or {}).get(s), shared, self.step, self.S.size, self.G.get("render", []))
+                for s in self.segs()}
 
     def plan_render(self):
         want = self.render_fps()
@@ -182,11 +188,47 @@ class Pipeline:
         return (fp(file_fp(*clips), self.S.d["segments"], self.sec("edit"), self.S.fps), [self.S.o("film.mp4")],
                 lambda: self.reelcut("edit", "--clips", self.S.o("graded"), "--out", self.S.o("film.mp4")))
 
+    def plan_foley(self):
+        F = self.sec("sound").get("foley", {})
+        on = F.get("enabled") or self.a.with_foley
+        args = ["foley", "--spec", self.S.path, "--film", self.S.o("film.mp4")] + (["--force"] if self.a.with_foley else [])
+        return (fp(on, F, file_fp(self.S.o("film.mp4")) if on else None), [],
+                lambda: self.run([self.py, os.path.join(HERE, "sfx.py"), *args]))
+
+    def plan_sfx(self):
+        S = self.S
+        if "sound" not in S.d:
+            return ("none", [], lambda: print("sfx: no \"sound\" section in the spec"))
+        t = self.tl()
+        lib = os.environ.get("WORLDKIT_SFX") or S.rel(self.sec("sound").get("library")) or os.path.join(os.path.dirname(HERE), "data", "sfx")
+        libf = sorted(glob.glob(os.path.join(lib, "*", "*")))
+        return (fp(t.get("starts"), t.get("total"), self.sec("sound"), file_fp(*libf), file_fp(*glob.glob(S.o("foley", "*.wav"))),
+                   file_fp(os.path.join(HERE, "sfx.py"), os.path.join(HERE, "sfxgen.py"))),
+                [S.o("sfx_stem.wav")], lambda: self.run([self.py, os.path.join(HERE, "sfx.py"), "render", "--spec", S.path]))
+
     def plan_final(self):
         S = self.S
         out = S.o(S.name + ".mp4")
-        return (fp(file_fp(S.o("film.mp4"), S.o("voice_track.wav"), S.o("music_pad.wav")), self.state.get("overlay"),
-                   self.sec("mix")), [out], lambda: self.reelcut("final", "--film", S.o("film.mp4"), "--out", out))
+        video = fp(file_fp(S.o("film.mp4")), self.state.get("overlay"), {k: v for k, v in self.sec("mix").items()
+                                                                         if k in ("crf", "preset", "profile")})
+        audio = fp(file_fp(S.o("voice_track.wav"), S.o("music_pad.wav"), S.o("sfx_stem.wav")), self.sec("mix"))
+
+        def act():
+            prev = S.o(".final_prev.mp4")
+            if self.state.get("final_video") == video and os.path.exists(out) and not self.a.dry_run:
+                os.replace(out, prev)                  # only the audio changed: keep the encoded picture
+                try:
+                    self.reelcut("final", "--video-from", prev, "--out", out)
+                finally:
+                    if os.path.exists(out) and os.path.exists(prev):
+                        os.remove(prev)
+                    elif os.path.exists(prev):
+                        os.replace(prev, out)
+            else:
+                self.reelcut("final", "--film", S.o("film.mp4"), "--out", out)
+            if not self.a.dry_run:
+                self.state["final_video"] = video
+        return (fp(video, audio), [out], act)
 
     # ------------------------------------------------------------------ driver
     def forced(self, step):
@@ -238,6 +280,7 @@ def main():
     ap.add_argument("--skip", type=lambda s: s.split(","), help="comma list of steps to leave out")
     ap.add_argument("--force", type=lambda s: s.split(","), help="comma list of steps to re-run, or 'all'")
     ap.add_argument("--jobs", type=int, default=4, help="parallel browser pages for the overlay")
+    ap.add_argument("--with-foley", action="store_true", help="run the AI foley step (GPU machine with MMAudio)")
     ap.add_argument("--list", action="store_true", help="show which steps would run, run nothing")
     ap.add_argument("--dry-run", action="store_true", help="print the commands without running them")
     a = ap.parse_args()
