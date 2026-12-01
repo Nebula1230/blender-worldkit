@@ -1273,6 +1273,42 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
     return LIB
 
 
+def footprints(prefixes=("house", "bakery", "gallery"), scene=None):
+    """(name, x0, x1, y0, y1) world boxes of the scene's meshes whose names start with `prefixes`: obstacles
+    people must not stand or walk in (houses with their yards, ovens...)."""
+    out = []
+    for o in (scene or bpy.context.scene).objects:
+        if o.type == "MESH" and o.name.startswith(tuple(prefixes)):
+            cs = [o.matrix_world @ Vector(c) for c in o.bound_box]
+            out.append((o.name, min(c.x for c in cs), max(c.x for c in cs), min(c.y for c in cs), max(c.y for c in cs)))
+    return out
+
+
+def free_spot(loc, boxes, radius=0.35, path=None, step=0.4, reach=6.0):
+    """The point nearest `loc` (x, y) where a person of `radius` stands clear of every box (footprints), and,
+    with `path` (dx, dy: where a walker goes over the shot), walks clear of them too. Searched on rings of
+    `step` m out to `reach`; returns `loc` unchanged when nothing is free."""
+    def clear(x, y):
+        pts = [(x, y)]
+        if path:
+            n = max(1, int(math.hypot(*path[:2]) / 0.5))
+            pts += [(x + path[0] * k / n, y + path[1] * k / n) for k in range(1, n + 1)]
+        return not any(x0 - radius < px < x1 + radius and y0 - radius < py < y1 + radius
+                       for px, py in pts for _, x0, x1, y0, y1 in boxes)
+    x, y = loc[0], loc[1]
+    if clear(x, y):
+        return (x, y)
+    r = step
+    while r <= reach:
+        n = max(8, int(2 * math.pi * r / step))
+        for k in range(n):
+            a = 2 * math.pi * k / n
+            if clear(x + r * math.cos(a), y + r * math.sin(a)):
+                return (x + r * math.cos(a), y + r * math.sin(a))
+        r += step
+    return (x, y)
+
+
 def register(role, cols, yaw=math.pi):
     """Add agent collections made elsewhere (worldkit.characters: animals, AI creatures, hero casts) as `role`,
     placed by person() like library agents (yaw: their turn added to `facing`; pi for characters facing -Y)."""

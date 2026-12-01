@@ -196,6 +196,7 @@ pts += AG.rope_points(hauler, along=d); ...; AG.hook_rope(rope)  # a rope held i
 - **Cast:** `cast={name: dict(body, head, roles)}` makes sure the library has every role that body plays; `person(cast=name)` (or `body=`, `head=`) pins it, outside the no-twins rule, and cast bodies are kept out of every other pick.
 - **Others:** `register(role, cols, yaw)` adds collections built elsewhere (`worldkit.characters`) as a role; each role draws its jitter from its own random stream (adding roles shifts nothing); `build_body(join_head=False)` keeps the face parts separate (face units). The Egypt costume takes new head styles through `HEAD_STYLES`, `kilt(length=)` / spec `kilt_length`, and `skin_material(textures=)`.
 - **Ropes and hands:** `grips(col)` gives the mean grip of each hand over the cycle (measured on that body). `rope_points` + `hook_rope` hook each rope point to an empty that copies the hand bone's pose (a constraint, no simulation), so the rope stays in the hands at every frame.
+- **Placement helpers:** `footprints(prefixes)` lists obstacle boxes (houses, yards, ovens) and `free_spot(loc, boxes, path=)` moves a person (and a walker's whole path) to the nearest clear point; `free(role)` is `LIB[role]` without cast bodies, for code that picks agents itself.
 - **Cloth:** `mocap.bake_skirt(margin=, project=True)` keeps skirts `margin` off the leg capsules and re-projects every keyed frame; it reports `max_depth`/`p95_depth` (hem, lower panels and hem chords).
 
 ## volumes: path-traced atmosphere
