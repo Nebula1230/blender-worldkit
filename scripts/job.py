@@ -3,7 +3,7 @@
 
     python3 scripts/job.py                      # detect the manifest, render it (final quality)
     python3 scripts/job.py --preview            # same video, preview quality, a few stills per shot (+ still checks)
-    python3 scripts/job.py --look --only E,F    # art-direction pass: ~360p, 8 spp + denoiser, no motion blur,
+    python3 scripts/job.py --look --only E,F    # art-direction pass: ~360p, 16 spp + denoiser, no motion blur,
                                                 # every 15th frame -> out/<name>/look/<shot>/ (+ STILLCHECK.md)
     python3 scripts/job.py --look --rebuild     # rebuild the scenes first (after a code change)
     python3 scripts/job.py jobs/yard_test.json  # a specific manifest
@@ -16,8 +16,20 @@
                                                 # number of parallel renders (skips the tuning probe)
     python3 scripts/job.py --no-prebuild        # don't build the next shot on the CPU while one renders
     python3 scripts/job.py --look --pack        # also pack everything into one archive (scripts/results.py)
-    python3 scripts/job.py --parallel-shots 2   # 2 shots at once on the GPU(s), 1 render each
-                                                # (WORLDKIT_JOBS_PER_SHOT=2 for 2 each)
+    python3 scripts/job.py --parallel-shots 2   # at most 2 shots at once on the GPU(s), 1 render each
+                                                # (WORLDKIT_JOBS_PER_SHOT=2 for 2 each); a shot starts only
+                                                # when its memory fits next to the running ones
+    python3 scripts/job.py --parallel-shots 1   # one shot at a time (the automatic plan may run several)
+
+Automatic plan (scripts/gpuplan.py, printed at the start and in JOB_REPORT.md): without --jobs/--parallel-shots
+the job reads the machine (GPU model, count, VRAM; CPU cores; RAM; disk) and each shot's memory per render
+(measured on an earlier run > the build's estimate > the manifest's "vram_gb"/"weight" label), then decides the
+renders per shot and how many shots run at once. Several shots start only while their renders fit by estimate
+and by live free VRAM (nvidia-smi), a lighter shot may go before a heavy one that does not fit yet, a card that
+stays above 97 % VRAM with several renders stops receiving work, and a shot that runs out of GPU memory next to
+others is re-queued with one fewer parallel shot (render_scene.sh already drops renders inside a shot).
+Explicit --jobs N, --parallel-shots N, manifest "jobs"/"parallel_shots" and WORLDKIT_MAX_JOBS etc. always win.
+Builds are shared between modes when nothing changed (scripts/buildkey.py: look -> preview reuses the build).
 
 Detection order (the first that exists wins):
   1. the manifest path given on the command line
@@ -38,10 +50,14 @@ Manifest (JSON):
   "look_every": 15,                             # optional: the look pass's step (default 15); "look_jobs": 1
   "final_every": 1,                             # optional: final renders every Nth frame (2 = half the time)
   "jobs": "auto",                               # optional: parallel renders per shot (a number skips tuning)
+  "parallel_shots": "auto",                     # optional: shots at once (a number = at most that many)
+  "vram_hints": {"textures": "set MYPROJECT_TEX_RES=2k"},   # optional: advice printed with out-of-memory warnings
   "env": {"WORLDKIT_POLYHAVEN": "/data/polyhaven"},   # optional extra environment
   "shots": [
     {"id": "yard", "scene": "worldkit/examples/yard.py", "frames": "1-48",
-     "args": ["--crowd", "300", "--haze", "--end", "48"], "quality": {"final": "gpu_max"}}
+     "args": ["--crowd", "300", "--haze", "--end", "48"], "quality": {"final": "gpu_max"},
+     "vram_gb": 6}                              # optional: peak per render before any build ("weight": heavy|
+                                                # medium|light = 10/7/4 GB); a build estimate or a measure wins
   ],
   "after": "python3 post/reelpost.py {out}/yard/frames {out}/yard.mp4 --step 1"   # optional, final only
 }
@@ -57,6 +73,8 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOBS = os.path.join(REPO, "jobs")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gpuplan  # noqa: E402
 
 
 def find_manifest(arg):
@@ -104,6 +122,155 @@ def frames_count(rng):
     return b - a + 1
 
 
+class GpuTasks:
+    """Non-render GPU work (TRELLIS models, foley, autorig, voices...) that fills idle GPU time.
+
+    Sources: the manifest's "gpu_tasks" [{"id", "cmd", "vram_gb", "priority", "env", "after"}], `--queue "<cmd>"`
+    (repeatable) and task files in <manifest dir>/queue.d/ (*.json with the same keys, or *.sh with optional
+    "# vram_gb: N" / "# priority: N" lines), re-read while the job runs. A task starts when its card has been under
+    WORLDKIT_TASK_IDLE_PCT (30 %) for WORLDKIT_TASK_IDLE_S (20 s) and fits by estimate and live free VRAM without
+    stopping the next shot's planned renders from fitting (gpuplan.task_card). Tasks run to completion, log to
+    OUT/<mode>/tasks/<id>.log, are retried once after an out-of-memory error, and are listed in JOB_REPORT.md."""
+
+    def __init__(self, m, base, env, log_dir, cli_cmds, hw):
+        self.base, self.env, self.log_dir, self.hw = base, env, log_dir, hw
+        self.todo, self.running, self.done, self.files = [], [], [], set()
+        self.meter = gpuplan.IdleMeter()
+        for i, t in enumerate(m.get("gpu_tasks") or []):
+            self.add(dict(t, id=t.get("id") or f"task{i + 1}"), "manifest")
+        for i, c in enumerate(cli_cmds):
+            self.add({"id": f"queue{i + 1}", "cmd": c}, "--queue")
+        self.scan()
+
+    def add(self, t, src):
+        t = dict(t)
+        t.setdefault("vram_gb", float(os.environ.get("WORLDKIT_TASK_VRAM_GB", "8")))
+        t.setdefault("priority", 0)
+        t["after"] = [t["after"]] if isinstance(t.get("after"), str) else list(t.get("after") or [])
+        t["src"], t["tries"], t["n"] = src, 0, len(self.todo) + len(self.done) + len(self.running)
+        self.todo.append(t)
+
+    def scan(self):
+        qd = os.path.join(self.base, "queue.d")
+        if not os.path.isdir(qd):
+            return
+        for f in sorted(os.listdir(qd)):
+            p = os.path.join(qd, f)
+            if p in self.files or not os.path.isfile(p):
+                continue
+            try:
+                if f.endswith(".json"):
+                    t = json.load(open(p))
+                elif f.endswith(".sh"):
+                    t = {"cmd": "bash " + shlex.quote(p)}
+                    for line in open(p):
+                        for k in ("vram_gb", "priority"):
+                            if line.startswith(f"# {k}:"):
+                                t[k] = float(line.split(":", 1)[1])
+                else:
+                    continue
+            except (OSError, ValueError) as e:
+                print(f"   queue.d/{f} skipped ({e})", flush=True)
+                self.files.add(p)
+                continue
+            self.files.add(p)
+            self.add(dict(t, id=t.get("id") or os.path.splitext(f)[0]), "queue.d")
+            print(f"   GPU task {self.todo[-1]['id']} queued from queue.d/{f}", flush=True)
+
+    def pending(self):
+        return bool(self.todo or self.running)
+
+    def reserved(self):
+        out = {}
+        for t in self.running:
+            out[t["card"]] = out.get(t["card"], 0) + t["vram_gb"] * 1024
+        return out
+
+    def _ready(self):
+        ok = {t["id"] for t in self.done if t["rc"] == 0}
+        bad = {t["id"] for t in self.done if t["rc"] != 0}
+        for t in list(self.todo):
+            if any(a in bad for a in t["after"]):
+                self.todo.remove(t)
+                self.done.append(dict(t, rc=None, why=f"not run: {', '.join(a for a in t['after'] if a in bad)} failed"))
+        return sorted((t for t in self.todo if all(a in ok for a in t["after"])), key=lambda t: (-t["priority"], t["n"]))
+
+    def reap(self):
+        for t in list(self.running):
+            if t["p"].poll() is None:
+                continue
+            self.running.remove(t)
+            t["fh"].close()
+            rc, dt = t["p"].returncode, time.time() - t["t"]
+            oom = rc != 0 and bool(gpuplan.OOM_RE.search(open(t["log"], errors="replace").read()))
+            if oom and t["tries"] < 2:
+                print(f"   GPU task {t['id']} ran out of GPU memory: queued again (one retry)", flush=True)
+                t["retried"] = True
+                self.todo.append({k: v for k, v in t.items() if k not in ("p", "fh")})
+                continue
+            why = ("ok" if rc == 0 else f"FAILED ({rc}{', out of GPU memory' if oom else ''})") + \
+                (" after a retry" if t.get("retried") else "")
+            self.done.append(dict({k: v for k, v in t.items() if k not in ("p", "fh")}, rc=rc, dt=dt, why=why))
+            print(f"   GPU task {t['id']} {why} in {dt / 60:.1f} min", flush=True)
+
+    def tick(self, now, live, baseline, reserved, next_need=None, next_want=1, hot=(), force_idle=False):
+        """Reap finished tasks, pick up queue.d, start at most one task. reserved: renders' MiB per card."""
+        self.reap()
+        self.scan()
+        if not self.hw["gpus"]:
+            return
+        util = gpuplan.live_util(self.hw)
+        if util:                                             # no readings (a what-if profile): never idle
+            self.meter.feed(now, util)
+        for t in self._ready():
+            mb = t["vram_gb"] * 1024
+            c = gpuplan.task_card(mb, self.hw, live, baseline, reserved, self.reserved(), next_need, next_want, hot)
+            if c is None or not (force_idle or self.meter.idle(c, now)):
+                continue
+            os.makedirs(self.log_dir, exist_ok=True)
+            t["log"] = os.path.join(self.log_dir, f"{t['id']}.log")
+            t["fh"] = open(t["log"], "a")
+            t["tries"] += 1
+            t["card"], t["t"] = c, time.time()
+            tenv = dict(self.env, **{k: str(v) for k, v in (t.get("env") or {}).items()})
+            tenv["CUDA_VISIBLE_DEVICES"] = str(c)
+            t["p"] = subprocess.Popen(t["cmd"], shell=True, cwd=self.base, env=tenv, stdout=t["fh"],
+                                      stderr=subprocess.STDOUT)
+            self.todo.remove(t)
+            self.running.append(t)
+            print(f"   GPU task {t['id']} started on card {c} (~{t['vram_gb']:g} GB, GPU idle; log {t['log']})",
+                  flush=True)
+            return
+
+    def finish(self, poll):
+        """End of the run: the GPU is free; run what fits, report what never can."""
+        if not self.pending():
+            return
+        print(f"\n   GPU tasks after the renders: {len(self.todo)} waiting, {len(self.running)} running", flush=True)
+        while True:
+            live = gpuplan.live_used(self.hw) if self.hw["gpus"] else {}
+            self.tick(time.time(), live, {}, {}, force_idle=True)
+            if self.running:
+                time.sleep(poll)
+                continue
+            for t in self.todo:                              # nothing could start with the GPU free
+                why = "not run: no GPU" if not self.hw["gpus"] else \
+                    (f"not run: waits for {', '.join(t['after'])}" if t["after"] else
+                     f"not run: needs {t['vram_gb']:g} GB, more than a card's free budget")
+                self.done.append(dict(t, rc=None, why=why))
+            self.todo = []
+            return
+
+    def report(self):
+        if not self.done:
+            return []
+        lines = ["", "## GPU tasks", "", "| Task | Source | VRAM | Card | Result | Time |", "|---|---|---|---|---|---|"]
+        for t in self.done:
+            lines.append(f"| {t['id']} | {t['src']} | {t['vram_gb']:g} GB | {t.get('card', '-')} | {t['why']} | "
+                         + (f"{t['dt'] / 60:.1f} min" if t.get("dt") is not None else "-") + " |")
+        return lines
+
+
 def _mem_available_gb():
     try:
         for line in open("/proc/meminfo"):
@@ -121,7 +288,7 @@ def main():
         return
     mode = "look" if "--look" in args else "preview" if "--preview" in args else "final"
     plan_only = "--plan" in args
-    valued = ("--only", "--every", "--quality", "--jobs", "--parallel-shots")
+    valued = ("--only", "--every", "--quality", "--jobs", "--parallel-shots", "--queue")
 
     def opt(name):
         return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
@@ -135,6 +302,9 @@ def main():
     out = m.get("out", os.path.join("out", m.get("name", "job")))
     out = out if os.path.isabs(out) else os.path.join(out_root, out)
     env = dict(os.environ, **{k: str(v) for k, v in m.get("env", {}).items()})
+    # the manifest's env shapes the builds: part of the build key (scripts/buildkey.py)
+    env["WORLDKIT_BUILD_ENV"] = ",".join(sorted(set(filter(None, os.environ.get("WORLDKIT_BUILD_ENV", "").split(",")))
+                                                | set(m.get("env", {}))))
     shots = [s for s in m["shots"] if only is None or s["id"] in only]
 
     print(f"== job: {m.get('name')} ({m.get('type', 'video')}), manifest {path} [found via {how}]")
@@ -142,14 +312,17 @@ def main():
           + (f", every {every_cli} frames" if every_cli else "") + (f", quality {quality_cli}" if quality_cli else "")
           + (f", {jobs_cli} parallel render(s)" if jobs_cli else ""))
     cmds = []
+    explicit_jobs = {}
     for s in shots:
         q = quality_cli or (s.get("quality") or {}).get(mode) or m.get("quality", {}).get(mode) or \
             (m.get("quality", {}).get("preview") if mode == "look" else None) or \
             ("gpu_preview" if mode in ("preview", "look") else "gpu_final")
-        if mode == "look":                                   # tiny frames: one job, no tuning probe
-            jobs = jobs_cli or str(s.get("look_jobs", m.get("look_jobs", 2)))
+        if mode == "look":                                   # tiny frames: the plan's count, no tuning probe
+            jobs = jobs_cli or str(s.get("look_jobs", m.get("look_jobs", "auto")))
         else:
             jobs = jobs_cli or str(s.get("jobs", m.get("jobs", "auto")))
+        if jobs.isdigit():
+            explicit_jobs[s["id"]] = int(jobs)
         cmd = [os.path.join(REPO, "scripts", "render_scene.sh"), resolve(s["scene"], base),
                "--quality", q, "--out", os.path.join(out, mode, s["id"]), "--jobs", jobs]
         if s.get("frames"):
@@ -170,59 +343,204 @@ def main():
             cmd += ["--"] + [str(a) for a in s["args"]]
         cmds.append((s["id"], q, cmd))
         print(f"   shot {s['id']:>6}: {q:<12} frames {s.get('frames', 'scene range'):<10} {os.path.relpath(cmd[1], REPO) if cmd[1].startswith(REPO) else cmd[1]}")
+    par_opt = opt("--parallel-shots") or str(m.get("parallel_shots", "auto"))
+    explicit_lanes = int(par_opt) if par_opt.isdigit() else None
+    dirs = {sid: cmd[cmd.index("--out") + 1] for sid, _, cmd in cmds}
+    hw = gpuplan.detect(out_root)
+    gplan = gpuplan.plan(m, dirs, mode, hw, explicit_jobs, explicit_lanes, {s["id"] for s in shots})
+    plan_text = gpuplan.text(gplan)
+    print(plan_text, flush=True)
+    tasks = GpuTasks(m, base, env, os.path.join(out, mode, "tasks"),
+                     [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--queue"], hw)
+    if tasks.todo:
+        print(f"   GPU side tasks: {', '.join(t['id'] for t in tasks.todo)} (start when the GPU idles and they fit)",
+              flush=True)
     if plan_only:
         return
+    poll = float(os.environ.get("WORLDKIT_POLL_S", "5"))
 
     t0 = time.time()
     results = []
+    events = []                                              # out-of-memory backoffs, watchdog, admissions
     # pipeline: while shot i renders on the GPU, shot i+1's scene builds on the CPU (render_scene.sh --build-only),
     # so the GPU never waits for a build except the first. --no-prebuild turns it off.
     prebuild = "--no-prebuild" not in args
     pending = {}                                             # shot id -> Popen of its background build
 
+    def out_of(cmd):
+        return cmd[cmd.index("--out") + 1]
+
     def start_build(i):
         if not prebuild or i >= len(cmds):
-            return
+            return False
         sid, _, cmd = cmds[i]
-        sh_out = cmd[cmd.index("--out") + 1]
+        sh_out = out_of(cmd)
         if os.path.exists(os.path.join(sh_out, "scene.blend")) or sid in pending:
-            return
+            return False
         need = float(os.environ.get("WORLDKIT_PREBUILD_MIN_GB", "16"))
-        if _mem_available_gb() < need:
+        if _mem_available_gb() < need and not hw_profile:
             print(f"   prebuild of {sid} skipped: less than {need:.0f} GB of RAM free", flush=True)
-            return
+            return False
         os.makedirs(os.path.join(sh_out, "logs"), exist_ok=True)
         bcmd = cmd[:cmd.index("--") if "--" in cmd else len(cmd)] + ["--build-only"] + (cmd[cmd.index("--"):] if "--" in cmd else [])
         log = open(os.path.join(sh_out, "logs", "prebuild.log"), "w")
         pending[sid] = subprocess.Popen(bcmd, env=env, stdout=log, stderr=subprocess.STDOUT)
         print(f"   building shot {sid} in the background (CPU) while the GPU renders", flush=True)
+        return True
 
-    # --parallel-shots N: N shots at once on the same GPU(s) (each with WORLDKIT_JOBS_PER_SHOT renders, default 1,
-    # instead of the auto probe): while one shot's renders wait on the CPU (posing crowds), another's keep the GPU busy
-    par = int(opt("--parallel-shots") or m.get("parallel_shots", 1))
-    if par > 1:
-        per = os.environ.get("WORLDKIT_JOBS_PER_SHOT", "1")
-        queue, running = list(cmds), []
-        print(f"\n   {par} shots in parallel, {per} render(s) each", flush=True)
+    hw_profile = bool(os.environ.get("WORLDKIT_HW_PROFILE"))
+    lanes = gplan["lanes"]
+    if lanes > 1:
+        # several shots at once: a shot starts when its renders fit next to the running ones (estimate + live VRAM);
+        # a lighter shot further down the queue may go first; unknown shots are built first to learn their need
+        rows = {r["id"]: r for r in gplan["shots"]}
+        shot_def = {s["id"]: s for s in shots}
+        baseline = gpuplan.live_used(hw) if hw["gpus"] else {}
+        wd = gpuplan.Watchdog()
+        cpr = max(1.0, float(os.environ.get("WORLDKIT_CORES_PER_RENDER", "2")))
+        cpu_total = max(1, int(hw.get("cpu_cores", 1) // cpr))
+        ram0 = hw.get("ram_free_mb", 0) - float(os.environ.get("WORLDKIT_RAM_RESERVE_GB", "4")) * 1024
+        per_cli = os.environ.get("WORLDKIT_JOBS_PER_SHOT")
+        queue, running, built_skip, hot_seen, done_builds = list(range(len(cmds))), [], set(), set(), set()
+        print(f"\n   up to {lanes} shots at once ({gplan['lanes_why']})", flush=True)
         while queue or running:
-            while queue and len(running) < par:
-                sid, q, cmd = queue.pop(0)
-                cmd = list(cmd)
-                if "--jobs" in cmd and cmd[cmd.index("--jobs") + 1] == "auto":
-                    cmd[cmd.index("--jobs") + 1] = per
-                sh_out = cmd[cmd.index("--out") + 1]
-                os.makedirs(os.path.join(sh_out, "logs"), exist_ok=True)
-                fh = open(os.path.join(sh_out, "logs", "run.log"), "w")
-                print(f"\n######## shot {sid} ({q}) started (log: {fh.name})", flush=True)
-                running.append((sid, q, subprocess.Popen(cmd, env=env, stdout=fh, stderr=subprocess.STDOUT), time.time(), fh))
-            time.sleep(5)
+            now = time.time()
+            live = gpuplan.live_used(hw) if hw["gpus"] else {}
+            reserved, on_card = {}, {}
+            for r in running:
+                for c in r["slots"]:
+                    reserved[c] = reserved.get(c, 0) + r["need"]
+                    on_card[c] = on_card.get(c, 0) + 1
+            for g in hw["gpus"]:
+                wd.feed(now, g["index"], live.get(g["index"], 0), g["vram_mb"], on_card.get(g["index"], 0))
+            hot = wd.hot(now)
+            for c in hot - hot_seen:
+                events.append(f"watchdog: card {c} above {100 * wd.high:.0f} % VRAM for {wd.hold:.0f} s with "
+                              f"{on_card.get(c, 0)} renders: no new work there until it cools down")
+                print("   " + events[-1], flush=True)
+            hot_seen = set(hot)
+            for c, mb in tasks.reserved().items():           # GPU side tasks hold memory too
+                reserved[c] = reserved.get(c, 0) + mb
+            if queue:                                        # renders first: tasks never block the next shot
+                nsid, _, ncmd = cmds[queue[0]]
+                ninfo = gpuplan.shot_info(nsid, shot_def[nsid], out_of(ncmd), mode == "look")
+                nneed = ninfo["need_mb"]
+                nwant = max(1, -(-gpuplan.renders_alone(nneed, hw, ninfo["ram_mb"])["renders"] // lanes)) \
+                    if nneed else 1
+            else:
+                nneed, nwant = None, 1
+            tasks.tick(now, live, baseline, {c: v - tasks.reserved().get(c, 0) for c, v in reserved.items()},
+                       nneed, nwant, hot)
+            if not explicit_lanes and tasks.meter.mean_low(now) and running and len(running) >= lanes and \
+                    lanes < gpuplan.lanes_max(hw, len(cmds), None, cpu_bound=True) and len(queue) > 0:
+                lanes += 1                                   # GPU mostly idle: the CPU is the limit, add a shot
+                events.append(f"GPU under {tasks.meter.pct:.0f} % for {tasks.meter.hold:.0f} s with "
+                              f"{len(running)} shot(s): up to {lanes} shots at once (CPU-bound)")
+                print("   " + events[-1], flush=True)
+            for sid in list(pending):                       # finished background builds
+                if pending[sid].poll() is not None:
+                    if pending[sid].returncode != 0:
+                        print(f"   background build of {sid} failed (see its logs/prebuild.log); it builds when it "
+                              f"starts", flush=True)
+                        built_skip.add(sid)
+                    else:
+                        done_builds.add(sid)
+                    pending.pop(sid)
+            if prebuild and not pending:                     # one build at a time: the first unbuilt shot
+                for i in queue:
+                    sid = cmds[i][0]
+                    if sid in built_skip or os.path.exists(os.path.join(out_of(cmds[i][2]), "scene.blend")):
+                        continue
+                    if start_build(i):
+                        break
+                    built_skip.add(sid)                      # cannot prebuild (RAM): it builds when it starts
+            blocked = any(r.get("block") for r in running)
+            if queue and len(running) < lanes and not blocked:
+                n_run = sum(len(r["slots"]) for r in running)
+                ram_left = ram0 - sum(len(r["slots"]) * r["ram"] for r in running)
+                if hw["gpus"] and not hw_profile:
+                    ram_left = min(ram_left, gpuplan.ram_free_now(hw) -
+                                   float(os.environ.get("WORLDKIT_RAM_RESERVE_GB", "4")) * 1024)
+                for qi, i in enumerate(queue):
+                    sid, q, cmd = cmds[i]
+                    if sid in pending:
+                        continue                             # its build is running: never build twice
+                    sh_out = out_of(cmd)
+                    built = os.path.exists(os.path.join(sh_out, "scene.json")) and \
+                        os.path.exists(os.path.join(sh_out, "scene.blend"))
+                    if not built and prebuild and (pending or running) and sid not in built_skip:
+                        continue                             # build it first (prebuild) to learn its memory
+                    info = gpuplan.shot_info(sid, shot_def[sid], sh_out, mode == "look")
+                    need, rr = info["need_mb"], info["ram_mb"]
+                    ej = explicit_jobs.get(sid) or (int(per_cli) if per_cli and per_cli.isdigit() else None) or \
+                        (1 if explicit_lanes else None)
+                    if not hw["gpus"]:
+                        slots, block = [], False             # no GPU memory to protect (CPU test runs)
+                    elif need is None:
+                        if running:
+                            continue
+                        slots, block = [], True              # unknown and alone: it plans itself after its build
+                    else:
+                        fit = gpuplan.renders_alone(need, hw, rr)["renders"]
+                        want = ej or max(1, -(-fit // lanes))
+                        slots = gpuplan.admit(need, want, hw, reserved, live, baseline, hot,
+                                              cpu_total - n_run, ram_left, rr, min_renders=ej or 1) if hw["gpus"] \
+                            else []
+                        block = False
+                        if not slots:
+                            if running:
+                                continue                     # does not fit next to the running shots yet
+                            avail = {g["index"]: gpuplan.budget_mb(g) for g in hw["gpus"] if g["index"] not in hot} \
+                                or {g["index"]: gpuplan.budget_mb(g) for g in hw["gpus"]}
+                            slots = gpuplan.assign(ej or 1, avail, need) if hw["gpus"] else []
+                            block = not hw["gpus"]
+                    cmd = list(cmd)
+                    if slots and cmd[cmd.index("--jobs") + 1] == "auto":
+                        cmd[cmd.index("--jobs") + 1] = str(len(slots))
+                    if built and "--rebuild" in cmd and sid in done_builds:
+                        cmd.remove("--rebuild")
+                    senv = dict(env) if block else dict(env, WORLDKIT_SHARED_GPU="1")
+                    if slots:
+                        senv["WORLDKIT_GPU_SLOTS"] = ",".join(map(str, slots))
+                    os.makedirs(os.path.join(sh_out, "logs"), exist_ok=True)
+                    fh = open(os.path.join(sh_out, "logs", "run.log"), "a")
+                    why = (f"{len(slots)} render(s) on card(s) {','.join(map(str, slots))}, ~{need / 1024:.1f} GB "
+                           f"each ({info['source']})") if need and slots else \
+                        ("memory unknown: alone, plans after its build" if block else "no GPU")
+                    if qi:
+                        why += f"; ahead of {', '.join(cmds[j][0] for j in queue[:qi])} (they do not fit yet)"
+                    print(f"\n######## shot {sid} ({q}) started: {why} (log: {fh.name})", flush=True)
+                    running.append({"sid": sid, "q": q, "i": i, "slots": slots, "need": need or 0, "ram": rr,
+                                    "block": block, "overlap": bool(running), "t": time.time(), "fh": fh,
+                                    "p": subprocess.Popen(cmd, env=senv, stdout=fh, stderr=subprocess.STDOUT)})
+                    for r in running:
+                        r["overlap"] = r["overlap"] or len(running) > 1
+                    queue.pop(qi)
+                    break                                    # one start per tick: live numbers catch up
+            time.sleep(poll)
             for r in list(running):
-                if r[2].poll() is not None:
-                    running.remove(r)
-                    r[4].close()
-                    results.append((r[0], r[1], r[2].returncode, time.time() - r[3]))
-                    print(f"   shot {r[0]} {'done' if r[2].returncode == 0 else f'FAILED ({r[2].returncode})'} "
-                          f"in {(time.time() - r[3]) / 60:.1f} min", flush=True)
+                if len(running) > 1:
+                    r["overlap"] = True
+                if r["p"].poll() is None:
+                    continue
+                running.remove(r)
+                r["fh"].close()
+                rc, dt = r["p"].returncode, time.time() - r["t"]
+                if rc == gpuplan.OOM_EXIT and r["overlap"] and lanes > 1:
+                    lanes -= 1
+                    queue.insert(0, r["i"])
+                    events.append(f"shot {r['sid']}: out of GPU memory next to other shots → at most {lanes} "
+                                  f"shot(s) at once from now on; re-queued (only its missing frames render again)")
+                    print("   " + events[-1], flush=True)
+                    continue
+                if rc == gpuplan.OOM_EXIT:
+                    events.append(f"shot {r['sid']}: out of GPU memory even alone with 1 render: stopped (see its "
+                                  f"oom.txt; lower the texture resolution, e.g. 2k, or the samples)")
+                    print("   " + events[-1], flush=True)
+                results.append((r["sid"], r["q"], rc, dt))
+                print(f"   shot {r['sid']} {'done' if rc == 0 else f'FAILED ({rc})'} in {dt / 60:.1f} min", flush=True)
+        for p in pending.values():
+            p.wait()
     else:
         for i, (sid, q, cmd) in enumerate(cmds):
             if sid in pending:
@@ -236,10 +554,31 @@ def main():
             print(f"\n######## shot {sid} ({q})", flush=True)
             t = time.time()
             start_build(i + 1)
-            rc = subprocess.call(cmd, env=env)
+            proc = subprocess.Popen(cmd, env=env)
+            nxt = None
+            if i + 1 < len(cmds):
+                ni = gpuplan.shot_info(cmds[i + 1][0], shots[i + 1], out_of(cmds[i + 1][2]), mode == "look")
+                nxt = (ni["need_mb"], gpuplan.renders_alone(ni["need_mb"], hw, ni["ram_mb"])["renders"]
+                       if ni["need_mb"] else 1)
+            while proc.poll() is None:                       # GPU side tasks fill the idle windows
+                if tasks.pending() and hw["gpus"]:
+                    ci = gpuplan.shot_info(sid, shots[i], out_of(cmd), mode == "look")
+                    cur = (ci["need_mb"], gpuplan.renders_alone(ci["need_mb"], hw, ci["ram_mb"])["renders"]) \
+                        if ci["need_mb"] else None
+                    # renders first: room is kept for this shot's renders (still building, or backing off after
+                    # an OOM) and for the next shot's, whichever needs more
+                    keep = max([x for x in (cur, nxt) if x and x[0]], key=lambda x: x[0] * x[1], default=(None, 1))
+                    tasks.tick(time.time(), gpuplan.live_used(hw), {}, {}, keep[0], keep[1])
+                time.sleep(poll if tasks.pending() else 0.2)
+            rc = proc.returncode
             results.append((sid, q, rc, time.time() - t))
-            if rc != 0:
+            if rc == gpuplan.OOM_EXIT:
+                events.append(f"shot {sid}: out of GPU memory even with 1 render: stopped (see its oom.txt; lower the "
+                              f"texture resolution, e.g. 2k, or the samples)")
+                print("   " + events[-1], flush=True)
+            elif rc != 0:
                 print(f"shot {sid} failed (exit {rc}); continuing with the next shot", flush=True)
+    tasks.finish(poll)
     if mode == "final" and m.get("after") and all(r[2] == 0 for r in results):
         cmd = m["after"].format(out=os.path.join(out, mode), repo=REPO)
         print(f"\n######## after: {cmd}", flush=True)
@@ -253,7 +592,13 @@ def main():
         lines.append(f"| {sid} | {q} | {'ok' if rc == 0 else f'FAILED ({rc})'} | {dt / 60:.1f} min"
                      + (f" ([report]({rep}))" if os.path.exists(rep) else "")
                      + (f" ([stills]({still}))" if os.path.exists(still) else "") + " |")
-    lines += ["", f"Total: {(time.time() - t0) / 60:.1f} min"]
+    lines += ["", f"Total: {(time.time() - t0) / 60:.1f} min", "", "## GPU plan", "", "```", plan_text, "```"]
+    lines += tasks.report()
+    oom = [(sid, os.path.join(out, mode, sid, "oom.txt")) for sid, _, _, _ in results]
+    oom = [(sid, [l.strip() for l in open(f) if l.strip()]) for sid, f in oom if os.path.exists(f)]
+    if events or oom:
+        lines += ["", "## Events", ""] + [f"- {e}" for e in events]
+        lines += [f"- shot {sid}: {l}" for sid, ls in oom for l in ls]
     os.makedirs(os.path.join(out, mode), exist_ok=True)
     with open(os.path.join(out, mode, "JOB_REPORT.md"), "w") as fh:
         fh.write("\n".join(lines) + "\n")

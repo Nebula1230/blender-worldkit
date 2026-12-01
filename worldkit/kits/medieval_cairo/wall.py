@@ -7,9 +7,10 @@ import bpy
 from mathutils import Matrix, Vector
 
 CONFIG = {"pbr": None, "res": "2k",
-          "rough": ("large_sandstone_blocks", 0.9, dict(tint=(0.92, 0.80, 0.62), tint_mix=0.55, bright=1.05, sat=0.7)),
-          "white": ("white_sandstone_blocks_02", 1.6, dict(tint=(1.0, 0.97, 0.90), tint_mix=0.45, bright=1.3, sat=0.5)),
-          "mortar": ("clay_plaster", 1.2, dict(tint=(0.86, 0.80, 0.70), tint_mix=0.5, bright=1.0, sat=0.6))}
+          # textures without their own block pattern (each mesh stone is already a block)
+          "rough": ("worn_rock_natural_01", 1.2, dict(tint=(0.93, 0.84, 0.68), tint_mix=0.5, bright=1.15, sat=0.7)),
+          "white": ("sandstone_cracks", 1.4, dict(tint=(1.0, 0.97, 0.90), tint_mix=0.6, bright=1.35, sat=0.5)),
+          "mortar": ("white_rough_plaster", 1.0, dict(tint=(0.90, 0.85, 0.75), tint_mix=0.4, bright=1.0, sat=0.6))}
 
 
 def configure(**kw):

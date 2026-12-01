@@ -20,6 +20,7 @@ and a crashed run resumes where it stopped (render_scene.sh removes empty placeh
 import importlib.util
 import json
 import os
+import re
 import sys
 import time
 
@@ -39,10 +40,400 @@ def _load(path):
     return mod
 
 
+# ---------------------------------------------------------------- VRAM estimate (bookkeeping, no render)
+# Byte counts follow Cycles' device storage: images as uchar/ushort/half/float with 1 or 4 channels (no 3-channel
+# type, no mipmaps on the GPU), meshes as packed float4 vertices + normals, per-triangle index/shader/primitive
+# data, per-corner UVs and an OptiX/BVH2 acceleration structure (~96 B per primitive incl. the build's
+# transient buffers), ~512 B per instance. The fixed kernel cost (CUDA context, kernels, integrator path
+# states) is WORLDKIT_VRAM_KERNEL_MB (1100). A measured peak from an earlier run (scripts/gpuplan.py) beats this.
+TRI_B, BVH_B, VERT_B, UV_TRI_B, INST_B = 48, 96, 32, 24, 512
+PASS_FLOATS = {"combined": 4, "z": 1, "mist": 1, "normal": 3, "vector": 4, "position": 3, "uv": 3,
+               "object_index": 1, "material_index": 1, "ambient_occlusion": 4, "shadow": 3, "emit": 3,
+               "environment": 3, "shadow_catcher": 4, "sample_count": 1, "denoising_data": 7}
+
+
+def _img_header(data):
+    """(w, h, channels, bytes per channel) from the first bytes of an image file, or None."""
+    import struct
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 26:
+        w, h, depth, ctype = struct.unpack(">IIBB", data[16:26])
+        return w, h, {0: 1, 2: 3, 3: 3, 4: 2, 6: 4}.get(ctype, 4), 2 if depth == 16 else 1
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            mk = data[i + 1]
+            if mk in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                return w, h, data[i + 9], 1
+            if mk in (0xD8, 0x01) or 0xD0 <= mk <= 0xD7:
+                i += 2
+                continue
+            i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+        return None
+    if data[:4] == b"\x76\x2f\x31\x01":                       # OpenEXR: walk the header attributes
+        i, w, h = 8, None, None
+        chans, half = 0, True
+        try:
+            while i < len(data) and data[i] != 0:
+                n_end = data.index(b"\0", i)
+                name = data[i:n_end].decode(errors="replace")
+                t_end = data.index(b"\0", n_end + 1)
+                size = struct.unpack("<i", data[t_end + 1:t_end + 5])[0]
+                val = data[t_end + 5:t_end + 5 + size]
+                if name == "dataWindow":
+                    x0, y0, x1, y1 = struct.unpack("<iiii", val[:16])
+                    w, h = x1 - x0 + 1, y1 - y0 + 1
+                elif name == "channels":
+                    j = 0
+                    while j < len(val) and val[j] != 0:
+                        e = val.index(b"\0", j)
+                        chans += 1
+                        half = half and struct.unpack("<i", val[e + 1:e + 5])[0] == 1
+                        j = e + 1 + 16
+                i = t_end + 5 + size
+        except (ValueError, struct.error):
+            pass
+        return (w, h, chans or 4, 2 if half else 4) if w else None
+    if data[:2] == b"#?":                                     # Radiance HDR (always float in Cycles)
+        m = re.search(rb"\n\n?[-+]Y (\d+) [-+]X (\d+)", data)
+        return (int(m.group(2)), int(m.group(1)), 3, 4) if m else None
+    if data[:4] in (b"II*\0", b"MM\0*"):                      # TIFF: first IFD
+        e = "<" if data[:2] == b"II" else ">"
+        off = struct.unpack(e + "I", data[4:8])[0]
+        if off + 2 > len(data):
+            return None
+        n = struct.unpack(e + "H", data[off:off + 2])[0]
+        tags = {}
+        for k in range(n):
+            p = off + 2 + 12 * k
+            if p + 12 > len(data):
+                break
+            tag, typ = struct.unpack(e + "HH", data[p:p + 4])
+            tags[tag] = struct.unpack(e + ("H" if typ == 3 else "I"), data[p + 8:p + (10 if typ == 3 else 12)])[0]
+        if 256 in tags and 257 in tags:
+            bits = tags.get(258, 8)
+            return tags[256], tags[257], tags.get(277, 3), 4 if tags.get(339) == 3 else (2 if bits == 16 else 1)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        if data[12:16] == b"VP8X":
+            return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little"), 4, 1
+        if data[12:16] == b"VP8 ":
+            w, h = struct.unpack("<HH", data[26:30])
+            return w & 0x3FFF, h & 0x3FFF, 3, 1
+    return None
+
+
+def _image_bytes(img, limit):
+    """Device bytes of one image as Cycles stores it, without loading its pixels when avoidable."""
+    info, how = None, "header"
+    if img.source == "GENERATED":
+        info, how = (img.generated_width, img.generated_height, 4, 4 if img.use_generated_float else 1), "generated"
+    elif img.has_data:                                         # already in memory: free to ask
+        w, h = img.size
+        info, how = (w, h, img.channels, 4 if img.is_float else 1), "loaded"
+    else:
+        try:
+            if img.packed_file:
+                head, how = bytes(img.packed_file.data[:262144]), "packed"
+            else:
+                path = bpy.path.abspath(img.filepath_raw or img.filepath, library=img.library)
+                if img.source == "TILED":
+                    path = path.replace("<UDIM>", str(img.tiles[0].number if len(img.tiles) else 1001))
+                with open(path, "rb") as fh:
+                    head = fh.read(262144)
+            info = _img_header(head)
+        except Exception:
+            info = None
+        if info is None:                                       # unknown format: let Blender read it
+            try:
+                w, h = img.size
+                info, how = (w, h, img.channels, 4 if img.is_float else 1), "loaded for size"
+            except Exception:
+                return 0, "unreadable"
+    w, h, ch, bpc = info
+    if not w or not h:
+        return 0, how
+    if limit and max(w, h) > limit:
+        s = limit / max(w, h)
+        w, h = max(1, int(w * s)), max(1, int(h * s))
+    ch = 1 if ch == 1 else 4                                    # Cycles has 1- and 4-channel image types only
+    tiles = len(img.tiles) if img.source == "TILED" else 1
+    return w * h * ch * bpc * max(1, tiles), how
+
+
+def _tree_images(nt, out, seen):
+    """Images reachable from a node tree's active output (Cycles drops unconnected nodes); groups: all inside."""
+    if nt is None or nt.as_pointer() in seen:
+        return
+    seen.add(nt.as_pointer())
+    outs = [n for n in nt.nodes if n.bl_idname in ("ShaderNodeOutputMaterial", "ShaderNodeOutputWorld",
+                                                   "ShaderNodeOutputLight", "NodeGroupOutput")
+            and getattr(n, "is_active_output", True) and getattr(n, "target", "ALL") in ("ALL", "CYCLES")]
+    links = {}
+    for lk in nt.links:
+        if not lk.is_muted:
+            links.setdefault(lk.to_node.as_pointer(), []).append(lk.from_node)
+    stack, done = list(outs) or list(nt.nodes), set()
+    while stack:
+        n = stack.pop()
+        if n.as_pointer() in done:
+            continue
+        done.add(n.as_pointer())
+        if n.bl_idname in ("ShaderNodeTexImage", "ShaderNodeTexEnvironment") and n.image is not None:
+            out[n.image.as_pointer()] = n.image
+        if n.bl_idname == "ShaderNodeGroup" and n.node_tree:
+            _tree_images(n.node_tree, out, seen)
+        stack.extend(links.get(n.as_pointer(), []))
+
+
+def estimate_vram(sc, assume_gpu=None):
+    """Peak device memory of one Cycles render of this scene (MiB), its breakdown, and host RAM per render (MiB).
+    Bookkeeping over the evaluated depsgraph: no render, image sizes read from file headers."""
+    t0 = time.time()
+    MB = 2 ** 20
+    dg = bpy.context.evaluated_depsgraph_get()
+    r, cy = sc.render, sc.cycles
+    # a gpu_* build made on a CPU (WORLDKIT_ALLOW_CPU=1) leaves the GPU denoiser/compositor off: count them anyway
+    gpu = (cy.device == "GPU") if assume_gpu is None else assume_gpu
+    mats, geo, n_inst, adaptive, deform_v = {}, {}, 0, 0, 0
+    vol_files, vol_objs, psys = {}, 0, {}
+    skip_types = {"LIGHT", "CAMERA", "EMPTY", "SPEAKER", "LIGHT_PROBE", "LIGHTPROBE", "ARMATURE", "LATTICE",
+                  "GPENCIL", "GREASEPENCIL"}
+    in_dg = set()
+    for inst in dg.object_instances:
+        ob = inst.object
+        if not inst.is_instance:
+            in_dg.add(ob.original.name)
+        if ob.type in skip_types or getattr(ob, "data", None) is None:
+            continue
+        orig = ob.original
+        if inst.is_instance:
+            if inst.parent and inst.parent.original.hide_render:
+                continue
+        else:
+            if orig.hide_render:
+                continue
+            if not orig.show_instancer_for_render and (orig.instance_type in ("VERTS", "FACES")
+                                                       or len(orig.particle_systems)):
+                continue
+        n_inst += 1
+        if inst.is_instance and inst.particle_system:
+            st = inst.particle_system.settings
+            psys[st.as_pointer()] = (psys.get(st.as_pointer(), (0, st))[0] + 1, st)
+        for slot in ob.material_slots:
+            if slot.material:
+                mats[slot.material.original.as_pointer()] = slot.material.original
+        data = ob.data
+        key = data.as_pointer()
+        if key in geo:
+            continue
+        if ob.type == "MESH":
+            tris = len(data.loops) - 2 * len(data.polygons)
+            verts = len(data.vertices)
+            uvs = len(data.uv_layers)
+            cols = len(getattr(data, "color_attributes", []))
+            f = 1.0
+            for md in orig.modifiers:                   # the depsgraph is the viewport one: add render levels
+                if md.type in ("SUBSURF", "MULTIRES") and md.show_render:
+                    lv_v = md.levels if md.show_viewport else 0
+                    if md.render_levels > lv_v:
+                        f *= 4 ** (md.render_levels - lv_v)
+            if getattr(getattr(orig, "cycles", None), "use_adaptive_subdivision", False) and \
+                    cy.feature_set == "EXPERIMENTAL":
+                adaptive += 1
+                f *= float(os.environ.get("WORLDKIT_VRAM_ADAPTIVE_FACTOR", "4"))
+            b = f * (tris * (TRI_B + BVH_B + UV_TRI_B * max(1, uvs) + 48 * cols) + verts * VERT_B)
+            if r.use_motion_blur and (any(m.type == "ARMATURE" for m in orig.modifiers) or
+                                      getattr(orig.data, "shape_keys", None)):
+                b += f * verts * 32                           # deformation motion blur: extra positions + normals
+                deform_v += verts
+            geo[key] = ("mesh", int(f * tris), b)
+        elif ob.type == "CURVES":
+            npts, ncrv = len(data.points), len(data.curves)
+            geo[key] = ("curves", npts - ncrv, npts * 16 + ncrv * 16 + (npts - ncrv) * BVH_B)
+        elif ob.type == "POINTCLOUD":
+            npts = len(data.points)
+            geo[key] = ("points", npts, npts * (16 + BVH_B))
+        elif ob.type == "VOLUME":
+            vol_objs += 1
+            try:
+                p = bpy.path.abspath(orig.data.filepath, library=orig.data.library)
+                vol_files[p] = os.path.getsize(p) * 1.5 if os.path.isfile(p) else 0   # VDB -> NanoVDB
+            except Exception:
+                pass
+            geo[key] = ("volume", 0, 0)
+        else:                                                   # curve/text/surface/metaball: as a mesh
+            try:
+                me = ob.to_mesh()
+                tris = len(me.loops) - 2 * len(me.polygons)
+                geo[key] = ("mesh", tris, tris * (TRI_B + BVH_B + UV_TRI_B) + len(me.vertices) * VERT_B)
+                ob.to_mesh_clear()
+            except Exception:
+                geo[key] = ("mesh", 0, 0)
+    # objects hidden in the viewport (so absent from this depsgraph) that still render: their unevaluated meshes
+    vis, hidden_render = set(), 0
+
+    def walk(lc, hidden):
+        hidden = hidden or lc.exclude or lc.collection.hide_render
+        if not hidden:
+            vis.add(lc.collection.name)
+        for ch in lc.children:
+            walk(ch, hidden)
+    walk(bpy.context.view_layer.layer_collection, False)
+    for ob in sc.objects:
+        if ob.name in in_dg or ob.hide_render or ob.type != "MESH" or ob.data is None:
+            continue
+        if not any(c.name in vis for c in ob.users_collection) and \
+                sc.collection.name not in [c.name for c in ob.users_collection]:
+            continue
+        me = ob.data
+        if me.as_pointer() in geo:
+            n_inst += 1
+            continue
+        tris = len(me.loops) - 2 * len(me.polygons)
+        f = 1.0
+        for md in ob.modifiers:
+            if md.type in ("SUBSURF", "MULTIRES") and md.show_render:
+                f *= 4 ** md.render_levels
+        geo[me.as_pointer()] = ("mesh", int(f * tris), f * (tris * (TRI_B + BVH_B + UV_TRI_B * max(1, len(
+            me.uv_layers))) + len(me.vertices) * VERT_B))
+        n_inst += 1
+        hidden_render += 1
+        for slot in ob.material_slots:
+            if slot.material:
+                mats[slot.material.as_pointer()] = slot.material
+    for n, st in psys.values():                                 # the viewport shows display_percentage only
+        pct = getattr(st, "display_percentage", 100) or 100
+        if pct < 100:
+            n_inst += int(n * (100 / pct - 1))
+    # textures actually used: materials of rendered objects, the world, lights
+    imgs, seen = {}, set()
+    for m in mats.values():
+        if m.use_nodes:
+            _tree_images(m.node_tree, imgs, seen)
+    if sc.world and sc.world.use_nodes:
+        _tree_images(sc.world.node_tree, imgs, seen)
+    for lamp in bpy.data.lights:
+        if lamp.users and lamp.use_nodes:
+            _tree_images(lamp.node_tree, imgs, seen)
+    limit = 0
+    if r.use_simplify and getattr(cy, "texture_limit_render", "OFF") != "OFF":
+        limit = int(cy.texture_limit_render)
+    tex_b, how, n_float = 0, {}, 0
+    for img in imgs.values():
+        b, h = _image_bytes(img, limit)
+        tex_b += b
+        how[h] = how.get(h, 0) + 1
+        if os.path.splitext(img.filepath)[1].lower() in (".exr", ".hdr") or (img.has_data and img.is_float):
+            n_float += 1
+    vol_mat = any(n.bl_idname == "ShaderNodeOutputMaterial" and n.inputs["Volume"].is_linked
+                  for m in mats.values() if m.use_nodes and m.node_tree for n in m.node_tree.nodes)
+    # film, denoiser, compositor at the render size
+    w = r.resolution_x * r.resolution_percentage // 100
+    h = r.resolution_y * r.resolution_percentage // 100
+    if getattr(cy, "use_auto_tile", False):
+        ts = getattr(cy, "tile_size", 2048)
+        w, h = min(w, ts), min(h, ts)
+    px = w * h
+    floats = PASS_FLOATS["combined"]
+    if getattr(cy, "use_adaptive_sampling", False):
+        floats += 5                                             # adaptive aux + sample count
+    for vl in sc.view_layers:
+        if not vl.use:
+            continue
+        for src in (vl, getattr(vl, "cycles", None)):
+            if src is None:
+                continue
+            for attr in dir(src):
+                if attr.startswith("use_pass_") and attr != "use_pass_combined" and getattr(src, attr, None) is True:
+                    name = attr[9:]
+                    floats += 4 * max(1, vl.pass_cryptomatte_depth // 2) if name.startswith("cryptomatte") \
+                        else PASS_FLOATS.get(name, 3)
+        floats += 3 * len(getattr(vl, "lightgroups", []))
+    denoise_b = 0
+    if getattr(cy, "use_denoising", False):
+        floats += 6                                             # albedo + normal guiding passes
+        if getattr(cy, "denoising_use_gpu", False) or gpu:
+            denoise_b = min(px * 120, 3000 * MB) + 100 * MB     # OIDN scratch (capped like maxMemoryMB) + weights
+    film_b = px * floats * 4 + px * 8                           # passes + half4 display buffer
+    comp_b = 0
+    if sc.use_nodes and sc.node_tree and (getattr(r, "compositor_device", "CPU") == "GPU" or gpu):
+        n = sum(1 for nd in sc.node_tree.nodes if not nd.mute)
+        full = r.resolution_x * r.resolution_y * (r.resolution_percentage / 100) ** 2
+        comp_b = full * 16 * min(max(n, 2), 16) + 200 * MB      # one RGBA float buffer per node, GPU context
+    geo_b = sum(v[2] for v in geo.values() if v[0] == "mesh")
+    cp_b = sum(v[2] for v in geo.values() if v[0] in ("curves", "points"))
+    vol_b = sum(vol_files.values())
+    kernel = float(os.environ.get("WORLDKIT_VRAM_KERNEL_MB", "1100")) + (200 if (vol_objs or vol_mat) else 0)
+    scene_mb = (tex_b + geo_b + cp_b + n_inst * INST_B + vol_b) / MB
+    render_mb = scene_mb + (film_b + denoise_b) / MB
+    # persistent data (the gpu_* presets) keeps Cycles' memory while the GPU compositor runs: both count
+    total = kernel + (render_mb + comp_b / MB if r.use_persistent_data else max(render_mb, comp_b / MB))
+    bd = {"kernel_mb": round(kernel), "textures_mb": round(tex_b / MB), "geometry_mb": round(geo_b / MB),
+          "curves_points_mb": round(cp_b / MB), "instances_mb": round(n_inst * INST_B / MB),
+          "volumes_mb": round(vol_b / MB), "film_mb": round(film_b / MB), "denoise_mb": round(denoise_b / MB),
+          "compositor_mb": round(comp_b / MB),
+          "counts": {"images": len(imgs), "images_float": n_float, "image_sizes_from": how,
+                     "texture_limit": limit or None, "unique_geometries": len(geo),
+                     "triangles": int(sum(v[1] for v in geo.values() if v[0] == "mesh")),
+                     "instances": n_inst, "viewport_hidden_rendered": hidden_render,
+                     "adaptive_subdiv_objects": adaptive, "deforming_verts": deform_v,
+                     "volume_objects": vol_objs, "volume_materials": bool(vol_mat), "render_px": [w, h],
+                     "film_floats_per_px": floats, "persistent_data": bool(r.use_persistent_data)},
+          "seconds": round(time.time() - t0, 2)}
+    blend_mb = os.path.getsize(bpy.data.filepath) / MB if bpy.data.filepath and os.path.exists(bpy.data.filepath) else 0
+    ram = 1200 + scene_mb + 1.5 * blend_mb                      # Blender + Cycles' host copy + the loaded .blend
+    return round(total), bd, round(ram)
+
+
+def _build_key(mod, scene_path, args, quality):
+    """scene.json "build_inputs" + "build_key" (scripts/buildkey.py): imported engine/project modules (not Blender's
+    or site-packages), data files next to the scene, args, quality, build-relevant environment."""
+    sys.path.insert(0, os.path.join(REPO, "scripts"))
+    import buildkey
+    skip = [os.path.realpath(p) for p in (os.path.dirname(bpy.app.binary_path), sys.prefix, sys.base_prefix)]
+    files = []
+    for m in list(sys.modules.values()):
+        f = getattr(m, "__file__", None)
+        if not f or not f.endswith(".py"):
+            continue
+        f = os.path.realpath(f)
+        if any(f.startswith(p + os.sep) for p in skip) or "site-packages" in f or "dist-packages" in f:
+            continue
+        files.append(f)
+    files += [os.path.join(os.path.dirname(os.path.abspath(scene_path)), p) for p in getattr(mod, "BUILD_INPUTS", [])]
+    inp = buildkey.inputs(scene_path, args, quality, files, getattr(mod, "BUILD_ENV", ()),
+                          getattr(mod, "BUILD_QUALITY_INDEPENDENT", False))
+    return {"build_inputs": inp, "build_key": buildkey.key(inp)}
+
+
+def render_quality(sc, quality):
+    """Render-time part of a quality preset (a build reused from another mode, WORLDKIT_RENDER_QUALITY):
+    resolution in the build's orientation, samples, noise threshold, bounces. Build-time parts stay as built."""
+    from worldkit import finish
+    if quality not in finish.PRESETS:
+        return
+    (w, h), _, _, cy_samples = finish.PRESETS[quality]
+    r = sc.render
+    r.resolution_x, r.resolution_y = (w, h) if r.resolution_x <= r.resolution_y else (h, w)
+    r.resolution_percentage = 100
+    if r.engine == "CYCLES":
+        c = sc.cycles
+        c.samples = cy_samples
+        if quality in finish.GPU_TUNING:
+            noise, vol, mx, dif, glo, tra = finish.GPU_TUNING[quality]
+            c.adaptive_threshold, c.volume_bounces, c.max_bounces = noise, vol, mx
+            c.diffuse_bounces, c.glossy_bounces, c.transmission_bounces = dif, glo, tra
+    print("RENDER QUALITY", quality, f"{r.resolution_x}x{r.resolution_y}", flush=True)
+
+
 def build(scene_path, out, quality, args):
     t0 = time.time()
     os.makedirs(out, exist_ok=True)
-    sc = _load(scene_path).build(quality, args)
+    mod = _load(scene_path)
+    sc = mod.build(quality, args)
     if sc is None:
         sc = bpy.context.scene
     if quality.startswith("gpu") and os.environ.get("WORLDKIT_FREEZE", "1") != "0":
@@ -76,11 +467,36 @@ def build(scene_path, out, quality, args):
     bpy.ops.file.make_paths_absolute()
     blend = os.path.join(out, "scene.blend")
     bpy.ops.wm.save_as_mainfile(filepath=blend, compress=False)
+    vram = {}
+    if r.engine == "CYCLES" and os.environ.get("WORLDKIT_VRAM_ESTIMATE", "1") != "0":
+        try:                                     # bookkeeping for scripts/gpuplan.py: renders per card, parallel shots
+            mb, bd, ram = estimate_vram(sc, assume_gpu=True if quality.startswith("gpu") else None)
+            vram = {"vram_estimate_mb": mb, "vram_breakdown": bd, "ram_estimate_mb": ram}
+            print("VRAM", json.dumps({"estimate_mb": mb, **{k: v for k, v in bd.items() if k.endswith("_mb")}}),
+                  flush=True)
+        except Exception as e:
+            print(f"[render] VRAM estimate skipped ({type(e).__name__}: {e})", flush=True)
     meta = {"scene": os.path.abspath(scene_path), "quality": quality, "args": args,
             "frame_start": sc.frame_start, "frame_end": sc.frame_end, "frame_step": sc.frame_step,
             "fps": sc.render.fps, "engine": r.engine, "res": [r.resolution_x, r.resolution_y],
             "samples": getattr(sc.cycles, "samples", None) if r.engine == "CYCLES" else None,
-            "pattern": pattern, "build_s": round(time.time() - t0, 1)}
+            "pattern": pattern, "build_s": round(time.time() - t0, 1), **vram}
+    try:                                         # what the build depended on: lets look/preview/final share it
+        meta.update(_build_key(mod, scene_path, args, quality))
+    except Exception as e:
+        print(f"[render] build key not written ({type(e).__name__}: {e})", flush=True)
+    try:
+        import resource
+        meta["build_rss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+    except Exception:
+        pass
+    if vram:
+        try:                                     # a measured peak from an earlier run of this shot beats the estimate
+            sys.path.insert(0, os.path.join(REPO, "scripts"))
+            import gpuplan
+            gpuplan.calibrate(meta, out)
+        except Exception as e:
+            print(f"[render] VRAM history not read ({type(e).__name__}: {e})", flush=True)
     with open(os.path.join(out, "scene.json"), "w") as fh:
         json.dump(meta, fh, indent=1)
     print("BUILD", json.dumps(meta), flush=True)
@@ -92,6 +508,9 @@ def device(scale=None):
     if sc.render.engine == "CYCLES" and sc.cycles.device == "GPU":
         if gpu.require_gpu() is None:      # CPU on purpose (WORLDKIT_ALLOW_CPU=1)
             sc.cycles.device = "CPU"
+    rq = os.environ.get("WORLDKIT_RENDER_QUALITY")
+    if rq:
+        render_quality(sc, rq)
     if scale:
         sc.render.resolution_percentage = int(scale)
 

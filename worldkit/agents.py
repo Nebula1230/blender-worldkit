@@ -1241,7 +1241,8 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
     agent loops over [0, frames]. Bump `version` whenever roles, bodies, cast or the costume change.
     Returns LIB ({role: [collection]}, the same dict object every call); look variants go to LOOKS."""
     CONFIG["roles"].update({k: dict(v) for k, v in roles.items()})
-    CONFIG.update(aliases=dict(aliases or {}), frames=frames, cast=dict(cast or {}), bodies=list(bodies))
+    CONFIG.update(aliases=dict(aliases or {}), frames=frames, cast=dict(cast or {}), bodies=list(bodies),
+                  fps=build_kw.get("fps", 30))
     if LIB and all(k in LIB for k in roles):                 # this library is already here
         return LIB
     cache = cache or os.path.join(config.DATA, "agents")
@@ -1355,11 +1356,23 @@ def pick(role, seed, loc=None, parent=None, pool=None, body=None, head=None, loo
     return _pick_any(role, seed, loc, parent, pool, agents)
 
 
+def _reserved():
+    return {c["body"] if isinstance(c["body"], str) else f"b{c['body']}"
+            for c in CONFIG.get("cast", {}).values() if c.get("body") is not None}
+
+
+def free(role):
+    """LIB[role] without the cast members' bodies: for code that picks agents itself (boat crews...), so a cast
+    member's face shows up only where he is placed."""
+    r = _reserved()
+    cols = LIB.get(role, [])
+    return [c for c in cols if c.get("body") not in r] or list(cols)
+
+
 def _pick_any(role, seed, loc=None, parent=None, pool=None, agents=None):
     pool_n = POOL if pool is None else pool
     agents = LIB[role] if agents is None else agents
-    reserved = {c["body"] if isinstance(c["body"], str) else f"b{c['body']}"
-                for c in CONFIG.get("cast", {}).values() if c.get("body") is not None}
+    reserved = _reserved()
     if reserved:                                         # a cast member's face never shows up on someone else
         agents = [c for c in agents if c.get("body") not in reserved] or agents
     if pool_n:
@@ -1473,7 +1486,7 @@ def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=
             fx, fy = -math.sin(facing + r), math.cos(facing + r)
         look = math.degrees(math.atan2(fx * t.y - fy * t.x, fx * t.x + fy * t.y))
     col = pick(role, seed, loc, parent, pool, body, head, look)
-    fps = bpy.context.scene.render.fps or 30
+    fps = CONFIG.get("fps", 30)                          # walk speeds are per frame of the library's fps
     if speed is not None and col.get("walk_speed"):
         col, scale = speed_match(col, speed / fps, scale)
     e = _instance(col, loc, facing + CONFIG["roles"].get(role, {}).get("yaw", math.pi), scale, parent)
