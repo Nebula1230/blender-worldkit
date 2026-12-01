@@ -89,10 +89,11 @@ def image(name, strokes, size=(1024, 512), seed=4, dry=0.45):
 
 
 def material(name, img, colour=((0.30, 0.065, 0.03), (0.52, 0.12, 0.05)), roughness=0.88, opacity=0.93,
-             reveal=None, fps=FPS):
+             reveal=None, fps=FPS, wear=0.0, wear_scale=9.0):
     """Paint material from a decal image. colour = (dark, light) pigment, varied by noise. reveal = (t0, t1):
-    strokes appear in painting order between those times (seconds)."""
-    key = name + ("_anim" if reveal else "")
+    strokes appear in painting order between those times (seconds). wear 0..1: centuries of weathering, the
+    paint survives only in patches (0.6 = a faint trace); lower `opacity` too for a faded mark."""
+    key = name + ("_anim" if reveal else "") + (f"_worn{int(wear * 100)}" if wear > 0 else "")
     m = bpy.data.materials.get(key)
     if m is not None:
         return m
@@ -121,7 +122,23 @@ def material(name, img, colour=((0.30, 0.065, 0.03), (0.52, 0.12, 0.05)), roughn
     a.operation = "MULTIPLY"
     a.inputs[1].default_value = opacity
     nt.links.new(mul.outputs[0], a.inputs[0])
-    nt.links.new(a.outputs[0], b.inputs["Alpha"])
+    if wear > 0:                                         # weathering: keep the paint only where a noise is high
+        wn = nt.nodes.new("ShaderNodeTexNoise")
+        wn.inputs["Scale"].default_value = wear_scale
+        wn.inputs["Detail"].default_value = 8.0
+        wn.inputs["Roughness"].default_value = 0.65
+        nt.links.new(uv.outputs["UV"], wn.inputs["Vector"])
+        mr = nt.nodes.new("ShaderNodeMapRange")
+        mr.inputs["From Min"].default_value = 0.35 + 0.3 * wear
+        mr.inputs["From Max"].default_value = 0.45 + 0.3 * wear
+        nt.links.new(wn.outputs["Fac"], mr.inputs["Value"])
+        wm = nt.nodes.new("ShaderNodeMath")
+        wm.operation = "MULTIPLY"
+        nt.links.new(a.outputs[0], wm.inputs[0])
+        nt.links.new(mr.outputs["Result"], wm.inputs[1])
+        nt.links.new(wm.outputs[0], b.inputs["Alpha"])
+    else:
+        nt.links.new(a.outputs[0], b.inputs["Alpha"])
     nz = nt.nodes.new("ShaderNodeTexNoise")
     nz.inputs["Scale"].default_value = 60.0
     nz.inputs["Detail"].default_value = 4.0

@@ -21,10 +21,29 @@ import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 
 
+def fcurves(idb):
+    """The F-curves animating `idb` (an object, its data, a node tree), or None. Blender 4.4+ actions have slots:
+    keying an object's data after the object puts both in one action, and the legacy `action.fcurves` only sees
+    the first slot, so the camera's lens (data slot) was missed; read the channelbag of idb's own slot."""
+    ad = getattr(idb, "animation_data", None)
+    if not ad or not ad.action:
+        return None
+    slot = getattr(ad, "action_slot", None)
+    if slot is not None:
+        try:
+            from bpy_extras import anim_utils
+            cb = anim_utils.action_get_channelbag_for_slot(ad.action, slot)
+            if cb is not None:
+                return cb.fcurves
+        except (ImportError, AttributeError):
+            pass
+    return ad.action.fcurves
+
+
 def _fc(ob, path, i, frame, default):
-    ad = ob.animation_data
-    if ad and ad.action:
-        fc = ad.action.fcurves.find(path, index=i)
+    fcs = fcurves(ob)
+    if fcs is not None:
+        fc = fcs.find(path, index=i)
         if fc is not None:
             return fc.evaluate(frame)
     return default
@@ -59,9 +78,9 @@ def camera_at(cam, frame):
             m = Matrix.LocRotScale(eye, q, Vector((1, 1, 1)))
             break
     lens = cam.data.lens
-    ad = cam.data.animation_data
-    if ad and ad.action:
-        fc = ad.action.fcurves.find("lens")
+    fcs = fcurves(cam.data)
+    if fcs is not None:
+        fc = fcs.find("lens")
         if fc is not None:
             lens = fc.evaluate(frame)
     return m, lens

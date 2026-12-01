@@ -7,7 +7,7 @@
 Every generator is deterministic for a given seed. They are sketches of the real sound (good enough under a voice
 and music), not replacements for recordings: sfx.py prefers library/CC0 files and uses these only when none exist.
 Kinds: thud, creak, rope_creak, splash, wind, water, river, chisel, crowd, cheer, birds, drum, sail_flap, oars,
-riser, swell, hit, resolve, breath, bustle.
+riser, swell, hit, resolve, breath, bustle, pigeons.
 """
 import numpy as np
 
@@ -239,6 +239,33 @@ def birds(sr, rng, dur=8.0, **_):
     return norm(stereo(x, 1.0, rng))
 
 
+def pigeons(sr, rng, dur=8.0, **_):
+    """Rock doves: soft low coos ('coo-COO-coo') from a few birds, plus the odd wing flutter."""
+    n = int(dur * sr)
+    x = np.zeros(n)
+    for _ in range(int(dur * rng.uniform(0.5, 0.9))):
+        i = int(rng.uniform(0, max(0.1, dur - 1.6)) * sr)
+        f0 = rng.uniform(380, 520)
+        for k, (ln, rel, amp) in enumerate(((0.18, 1.0, 0.6), (0.42, 1.12, 1.0), (0.22, 0.95, 0.5))):
+            m = int(ln * sr)
+            tt = np.arange(m) / sr
+            f = f0 * rel * (1 + 0.06 * np.sin(np.pi * tt / ln)) * (1 + 0.01 * np.sin(2 * np.pi * 28 * tt))
+            ph = np.cumsum(f) / sr
+            s = (np.sin(2 * np.pi * ph) + 0.35 * np.sin(4 * np.pi * ph)) * np.sin(np.pi * tt / ln) ** 1.5
+            j = i + int(sum((0.18, 0.42, 0.22)[:k]) * sr) + k * int(0.04 * sr)
+            if j + m < n:
+                x[j:j + m] += s * amp * rng.uniform(0.3, 0.6)
+    for _ in range(int(dur * 0.15) + 1):
+        i = int(rng.uniform(0, max(0.1, dur - 1.0)) * sr)
+        m = int(0.7 * sr)
+        tt = np.arange(m) / sr
+        flap = (0.5 + 0.5 * np.sin(2 * np.pi * 11 * tt)) ** 4 * np.exp(-tt / 0.3)
+        if i + m < n:
+            x[i:i + m] += spectral(rng.standard_normal(m), sr, band(300, 3000)) * flap * 0.25
+    x = spectral(x, sr, lowpass(2500))
+    return norm(stereo(x, 0.8, rng, sr))
+
+
 def drum(sr, rng, dur=0.9, f0=None, **_):
     """Frame drum: a pitched membrane thump plus a skin slap."""
     n = int(dur * sr)
@@ -314,7 +341,7 @@ def breath(sr, rng, dur=0.45, **_):
 
 GENERATORS = {k: v for k, v in globals().items() if callable(v) and k in (
     "thud", "creak", "rope_creak", "splash", "wind", "water", "river", "chisel", "crowd", "cheer", "birds", "drum",
-    "sail_flap", "oars", "riser", "swell", "hit", "resolve", "breath", "bustle")}
+    "sail_flap", "oars", "riser", "swell", "hit", "resolve", "breath", "bustle", "pigeons")}
 
 
 def generate(kind, sr=48000, seed=0, **kw):

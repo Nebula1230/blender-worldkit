@@ -3,7 +3,7 @@
 #
 #   scripts/render_scene.sh SCENE.py [--out DIR] [--quality gpu_final|gpu_fast|gpu_max|gpu_hero|gpu_preview|final|preview]
 #                           [--frames A-B] [--every N] [--jobs N|auto] [--scale PCT] [--rebuild] [--build-only] [--cpu]
-#                           [-- scene args...]
+#                           [--look] [--stillcheck] [-- scene args...]
 #
 # 1. build     SCENE.py's build(quality, args) runs ONCE → OUT/scene.blend (+ scene.json, build.log).
 #              Reused on the next run unless --rebuild (resume after a crash costs nothing).
@@ -14,33 +14,64 @@
 #              Empty placeholders left by a crash are removed first, so a re-run resumes.
 # 4. report    OUT/REPORT.md: GPU, jobs, seconds per frame (per job and throughput), GPU utilisation,
 #              VRAM peak, missing frames. OUT/gpu_log.csv: nvidia-smi every 2 s.
+# 5. stills    (--look / --stillcheck) post/stillcheck.py on the frames: OUT/STILLCHECK.md + stillcheck.json.
 #
 # --every N    render every Nth frame only (preview stills across a shot).
 # --build-only stop after step 1 (job.py builds the next shot on the CPU while this one renders on the GPU).
 # --cpu        allow a gpu_* scene on the CPU (WORLDKIT_ALLOW_CPU=1): laptop tests, with --scale 25.
+# --look       a fast art-direction pass: ~360x640 (33 % of 1080x1920), 8 samples + denoiser, no motion blur,
+#              every 15th frame, 1 job (no tuning probe), then the still checks. Overrides: --every, --jobs,
+#              WORLDKIT_LOOK_SCALE (% of 1080x1920), WORLDKIT_LOOK_SPP. Applied at render time: the build is
+#              the normal one (same scene.blend as a preview of the same quality).
+# --stillcheck run the still checks after rendering (job.py --preview does).
 # BLENDER=/path overrides the Blender binary; WORLDKIT_FRAME_PATTERN overrides OUT/frames/f_####.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-[[ $# -ge 1 && "$1" != -* ]] || { sed -n 2,22p "$0"; exit 2; }
+[[ $# -ge 1 && "$1" != -* ]] || { sed -n 2,29p "$0"; exit 2; }
 SCENE="$(realpath "$1")"; shift
 OUT="$PWD/out/$(basename "$SCENE" .py)"; QUALITY=gpu_final; FRAMES=""; JOBS=auto; SCALE=""; REBUILD=0; EVERY=1; BUILD_ONLY=0
+LOOK=0; STILLCHECK=0; EVERY_SET=0; JOBS_SET=0
 SCENE_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) OUT="$(realpath -m "$2")"; shift 2;;
     --quality) QUALITY="$2"; shift 2;;
     --frames) FRAMES="$2"; shift 2;;
-    --jobs) JOBS="$2"; shift 2;;
+    --jobs) JOBS="$2"; JOBS_SET=1; shift 2;;
     --scale) SCALE="$2"; shift 2;;
-    --every) EVERY="$2"; shift 2;;
+    --every) EVERY="$2"; EVERY_SET=1; shift 2;;
     --rebuild) REBUILD=1; shift;;
     --build-only) BUILD_ONLY=1; shift;;
     --cpu) export WORLDKIT_ALLOW_CPU=1; shift;;
+    --look) LOOK=1; STILLCHECK=1; shift;;
+    --stillcheck) STILLCHECK=1; shift;;
     --) shift; SCENE_ARGS=("$@"); break;;
-    -h|--help) sed -n 2,22p "$0"; exit 0;;
+    -h|--help) sed -n 2,29p "$0"; exit 0;;
     *) echo "unknown option $1"; exit 2;;
   esac
 done
+# --look: render-time settings, run in each render job after render.py's device step (before -a renders)
+LOOK_ARGS=()
+if [[ $LOOK == 1 ]]; then
+  [[ $EVERY_SET == 1 ]] || EVERY="${WORLDKIT_LOOK_EVERY:-15}"
+  [[ $JOBS_SET == 1 ]] || JOBS=1
+  LOOK_ARGS=(--python-expr 'import bpy, os
+sc = bpy.context.scene; r = sc.render
+pct = float(os.environ.get("WORLDKIT_LOOK_SCALE", "33"))          # of a 1080x1920 frame
+r.resolution_percentage = max(5, min(100, round(pct * 1920 / max(r.resolution_x, r.resolution_y))))
+r.use_motion_blur = False
+spp = int(os.environ.get("WORLDKIT_LOOK_SPP", "8"))
+if r.engine == "CYCLES":
+    c = sc.cycles
+    c.samples = spp
+    c.use_denoising = True
+    if hasattr(c, "denoiser"):
+        c.denoiser = "OPENIMAGEDENOISE"
+elif hasattr(sc, "eevee"):
+    sc.eevee.taa_render_samples = spp
+print("LOOK", f"{r.resolution_x * r.resolution_percentage // 100}x{r.resolution_y * r.resolution_percentage // 100}",
+      f"{spp} spp, denoised, no motion blur", flush=True)')
+fi
 BL="${BLENDER:-$REPO/tools/blender/blender}"
 [[ -x "$BL" ]] || BL="$(command -v blender || true)"
 [[ -x "$BL" ]] || { echo "No Blender: run scripts/setup.sh or set BLENDER=/path"; exit 1; }
@@ -86,7 +117,7 @@ find "$FRAME_DIR" -maxdepth 1 -type f -size 0 -delete
 
 job() {   # job LOG [extra blender args...] : one render process over the current range
   local log="$1"; shift
-  "$BL" -b -y "$BLEND" --python-exit-code 1 --python "$REPO/worldkit/render.py" "$@" -- device $SCALE > "$log" 2>&1
+  "$BL" -b -y "$BLEND" --python-exit-code 1 --python "$REPO/worldkit/render.py" "${LOOK_ARGS[@]}" "$@" -- device $SCALE > "$log" 2>&1
 }
 
 # ------------------------------------------------------------------ 2. tune
@@ -129,7 +160,7 @@ if [[ "$JOBS" == auto ]]; then
 fi
 
 # ------------------------------------------------------------------ 3. render
-say "3/4 render frames $FS-$FE with $JOBS job(s) → $FRAME_DIR"
+say "3/4 render frames $FS-$FE (every $EVERY) with $JOBS job(s)$([[ $LOOK == 1 ]] && echo ', look pass') → $FRAME_DIR"
 T_RENDER0=$(now); PIDS=()
 for (( k = 0; k < JOBS; k++ )); do
   job "$OUT/logs/job_$k.log" -s "$FS" -e "$FE" -j "$EVERY" -a & PIDS+=($!)
@@ -193,4 +224,19 @@ if missing:
 open(os.path.join(out, "REPORT.md"), "w").write("\n".join(lines) + "\n")
 print("\n".join(lines))
 PY
+# ------------------------------------------------------------------ 5. still checks (CPU, a few seconds)
+if [[ $STILLCHECK == 1 ]]; then
+  say "5/5 still checks"
+  PY=python3
+  python3 -c "import numpy" 2>/dev/null || PY="$(ls "$(dirname "$(realpath "$BL")")"/*/python/bin/python3* 2>/dev/null | head -1)"
+  if [[ -n "$PY" ]]; then
+    if [[ "$FRAME_DIR" == "$OUT/frames" ]]; then
+      "$PY" "$REPO/post/stillcheck.py" "$OUT" || echo "still checks failed (not fatal)"
+    else
+      "$PY" "$REPO/post/stillcheck.py" "$FRAME_DIR" --tracks "$OUT/tracks.json" --out "$OUT/stillcheck" || echo "still checks failed (not fatal)"
+    fi
+  else
+    echo "still checks skipped: no Python with numpy"
+  fi
+fi
 [[ $FAIL == 0 ]] || { echo "a render job failed: see $OUT/logs/job_*.log"; exit 1; }

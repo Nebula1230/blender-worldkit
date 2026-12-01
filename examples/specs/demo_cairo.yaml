@@ -1,0 +1,105 @@
+# A 12 s, 3-shot demo written only as a spec: engine + kit plug-ins, no Python.
+# A Mamluk street wall in medieval Cairo reuses a white casing block taken from the Giza pyramids; we find it,
+# see the old mason's mark appear, and end close on it.
+#   python3 scripts/video.py check examples/specs/demo_cairo.yaml
+#   python3 scripts/video.py compile examples/specs/demo_cairo.yaml -o /tmp/demo_cairo
+#   python3 scripts/video.py build examples/specs/demo_cairo.yaml all --compiled /tmp/demo_cairo   # CPU, no render
+meta:
+  name: demo_cairo
+  title: "The stone that moved"
+  fps: 30
+  length: 12
+  formats:
+    - {id: reel, aspect: "9:16"}
+
+assets:
+  use: commercial            # every plug-in and asset must allow commercial use (personal: non-commercial allowed)
+  licences: [cc0]
+  ai: false
+
+kits:
+  medieval_cairo: {res: 1k}
+
+vars:
+  hero_z: 2.5                # the hero block's centre height on the wall (m)
+
+worlds:
+  street:
+    doc: A street wall with a doorway, a beaten-earth street and a low sun.
+    sky: golden_hour
+    config: {clip_start: 0.05, handheld: 0.15}
+    steps:
+      - {use: core.plane, id: ground, size: 120, color: [0.42, 0.34, 0.25]}
+      - {use: core.sun, azimuth: 120, elevation: 22, energy: 5}
+      - use: medieval_cairo.wall
+        id: wall
+        length: 12
+        height: 6
+        origin: [-6.6, 0, 0]
+        seed: 3
+        hero_at: [0.55, 0.42]
+        arch: {at: 0.22, width: 2.2, height: 3.4}
+
+heroes:
+  block:
+    from: "@wall.hero"                         # the wall's reused casing block
+    mark: {strokes: decal.sample_mark, reveal: [4.6, 7.0]}
+    fstop: 4.0
+    track: block
+
+shots:
+  - id: A
+    dur: 4
+    world: street
+    hero: block
+    camera:
+      keys:
+        - [0, [8, -22, 3.2], [0, 0, $vars.hero_z], 28]
+        - [4, [4, -14, 2.6], [0, 0, $vars.hero_z], 32]
+    text: "CAIRO, 1360"
+    voice: "This wall in medieval Cairo hides a stone that is far older than the street."
+    sound:
+      - {sound: bustle, bed: true, gain_db: -26, fade_in: 0.5}
+
+  - id: B
+    dur: 4
+    world: street
+    hero: block
+    camera:
+      - camera.keys:
+          keys:
+            - [0, [2.5, -8, 2.4], [0, 0, $vars.hero_z], 35]
+            - [4, [1.0, -3.5, 2.5], [0, 0, $vars.hero_z], 45]
+      - camera.path: {ease: [end]}
+    text: "ONE WHITE BLOCK"
+    voice: "One smooth white block, cut four thousand years ago."
+    transition: {type: flash, dur: 0.4}
+    sound:
+      - {sound: chisel, every: 0.5, from: 0.6, to: 3.0, gain_db: -20, pitch: [-1, 1]}
+
+  - id: C
+    dur: 4
+    world: street
+    hero: block
+    cards:
+      - {kind: rim, strength: 1.5}
+      - {kind: kicker, strength: 0.6, aim: mark}
+    camera:
+      keys:
+        - [0, [1.8, -3.4, 2.6], [0.6, 0, $vars.hero_z], 40]
+        - [4, [1.1, -2.6, 2.55], [0.6, 0, $vars.hero_z], 42]
+    config: {frame_window: [8.0, 11.6]}
+    text: "FROM GIZA"
+    label: "Illustrative reconstruction"
+    voice: {at: 0.3, text: "Its mark still says where it came from: the Great Pyramid.", emphasis: [Great]}
+
+post:
+  overlay:
+    components:
+      - {type: shot_title, show: {in: 0.3, out: 0.4}}
+      - {type: captions}
+      - {type: label}
+      - {type: ring, windows: {C: [8.4, 11.8]}, tracks: [block], labels: {"*": "THIS BLOCK"}}
+
+render:
+  quality: {preview: gpu_preview, final: gpu_final}

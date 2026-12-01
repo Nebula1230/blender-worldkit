@@ -213,6 +213,9 @@ def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=Tr
     frame_start: scene frame where the clip begins. speed: playback rate (0.8 = slower).
     loop_to: if set, the clip is repeated (with root motion accumulated) until this frame.
     face_forward: rotate the motion so the performer starts facing the rig's -Y (MPFB front).
+    root_motion: True keeps the hips travel, False pins the hips over the rig origin (in place), "residual"
+    removes only the mean travel of the looped span: the hips keep their within-step surge and sway, so a rig
+    moved forward at the clip's mean speed (lap_speed) plants its feet instead of sliding them.
     """
     C = _calibrate(rig, clip)
     F, s, order = C["F"], C["scale"], C["order"]
@@ -236,6 +239,11 @@ def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=Tr
     hips0 = (FF @ frames[c0]["Hips"]).translation
     hips_end = (FF @ frames[c1]["Hips"]).translation
     lap = Vector((hips_end.x - hips0.x, hips_end.y - hips0.y, 0)) * s
+    if root_motion == "residual" and lap.length > 1e-6:      # head along the span's mean travel (rig -Y)
+        FF = Matrix.Rotation(math.atan2(-lap.x, -lap.y), 4, "Z") @ FF
+        hips0 = (FF @ frames[c0]["Hips"]).translation
+        hips_end = (FF @ frames[c1]["Hips"]).translation
+        lap = Vector((hips_end.x - hips0.x, hips_end.y - hips0.y, 0)) * s
 
     # a looping clip is keyed up to loop_to and no further (keys past it only cost memory: a cached agent
     # library of looping clips was 7 M keys, most of them after the loop)
@@ -267,9 +275,14 @@ def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=Tr
                 head = (P[p] @ t_rest[p].inverted() @ t_rest[n]).translation
             else:
                 h = (FF @ fr["Hips"]).translation
-                head = Vector(((h.x - hips0.x) * s + offset.x if root_motion else t_rest[n].translation.x,
-                               (h.y - hips0.y) * s + offset.y if root_motion else t_rest[n].translation.y,
-                               h.z * s))
+                if root_motion == "residual":          # within-span travel minus the span's mean travel
+                    u = (i - c0) / span
+                    head = Vector((t_rest[n].translation.x + (h.x - hips0.x) * s - lap.x * u,
+                                   t_rest[n].translation.y + (h.y - hips0.y) * s - lap.y * u, h.z * s))
+                else:
+                    head = Vector(((h.x - hips0.x) * s + offset.x if root_motion else t_rest[n].translation.x,
+                                   (h.y - hips0.y) * s + offset.y if root_motion else t_rest[n].translation.y,
+                                   h.z * s))
             P[n] = Matrix.Translation(head) @ R.to_4x4()
             parent_frame = (P[p] @ t_rest[p].inverted() @ t_rest[n]) if p else t_rest[n]
             basis = parent_frame.inverted() @ P[n]
@@ -446,6 +459,91 @@ def pose_track(rig, action, frames, bones):
     return out
 
 
+def _turn_root(rig, action, root, angle):
+    """Turn the whole baked motion `angle` radians about the armature's Z (root bone keys only)."""
+    b = rig.data.bones[root]
+    C = b.matrix_local.inverted() @ Matrix.Rotation(angle, 4, "Z") @ b.matrix_local
+    qf = [action.fcurves.find(f'pose.bones["{root}"].rotation_quaternion', index=i) for i in range(4)]
+    lf = [action.fcurves.find(f'pose.bones["{root}"].location', index=i) for i in range(3)]
+    if not all(qf) or not all(lf):
+        return False
+    frames = sorted({kp.co[0] for fc in qf + lf for kp in fc.keyframe_points})
+    new = []
+    for f in frames:
+        q = Quaternion([fc.evaluate(f) for fc in qf]).normalized()
+        loc = Vector([fc.evaluate(f) for fc in lf])
+        M = C @ (Matrix.Translation(loc) @ q.to_matrix().to_4x4())
+        new.append((f, M.to_quaternion(), M.translation))
+    prev = None
+    for f, q, loc in new:
+        if prev is not None and q.dot(prev) < 0:
+            q.negate()
+        prev = q
+        for i, fc in enumerate(qf):
+            fc.keyframe_points.insert(f, q[i], options={"REPLACE", "FAST"})
+        for i, fc in enumerate(lf):
+            fc.keyframe_points.insert(f, loc[i], options={"REPLACE", "FAST"})
+    for fc in qf + lf:
+        fc.update()
+    return True
+
+
+def plant_root(rig, action, frames, lift=0.03, align=True):
+    """Foot planting for a looping walk baked on `rig`: re-derive the hips' horizontal travel from the rig's own
+    feet (each frame the lower foot is the planted one and must not move over the ground), so limb proportions
+    that differ from the performer's no longer make planted feet slide. The hips keep only the periodic part of
+    that travel (they surge and sway around the mean); the rig must then move at the returned mean speed along
+    its -Y. frames: the keyed frames of one loop (the key after the last one is the loop's start again).
+    align: first turn the whole motion so the feet's travel runs exactly along -Y (no sideways slide).
+    Returns {"speed": m per frame, "heading": deg between the travel and -Y (before align), "lap": m}."""
+    if align:
+        first = plant_root(rig, action, frames, lift, align=False)
+        if abs(first["heading"]) > 0.3 and _turn_root(rig, action, "Hips" if "Hips" in rig.data.bones else "mixamorig:Hips",
+                                                      -math.radians(first["heading"])):
+            out = plant_root(rig, action, frames, lift, align=False)
+            out["heading_fixed"] = out["heading"]
+            out["heading"] = first["heading"]
+            return out
+        return first
+    db = rig.data.bones
+    root = "Hips" if "Hips" in db else "mixamorig:Hips"
+    feet = {sd: [b for b in (f"{sd}Foot", f"{sd}ToeBase", f"mixamorig:{sd}Foot", f"mixamorig:{sd}ToeBase") if b in db]
+            for sd in ("Left", "Right")}
+    track = pose_track(rig, action, frames, [root] + feet["Left"] + feet["Right"])
+    n = len(frames)
+    rel, hz = [], []
+    for T in track:
+        H = T[root].translation
+        hz.append(H.z)
+        d = {}
+        for sd, bs in feet.items():
+            low = min((T[b].translation for b in bs), key=lambda v: v.z)
+            d[sd] = (Vector((low.x - H.x, low.y - H.y, 0.0)), low.z)
+        rel.append(d)
+    R = [Vector((0.0, 0.0, 0.0))]
+    for t in range(1, n + 1):
+        a, b = rel[t - 1], rel[t % n]
+        sd = min(("Left", "Right"), key=lambda k: a[k][1] + b[k][1])      # the lower foot carries the body
+        R.append(R[-1] - (b[sd][0] - a[sd][0]))
+    lap = R[n]
+    rest = db[root].head_local
+    Ri = db[root].matrix_local.to_3x3().inverted()
+    vals = {}
+    for t in range(n):
+        res = R[t] - lap * (t / n)                                        # periodic: zero at the loop's ends
+        head = Vector((rest.x + res.x, rest.y + res.y, hz[t]))
+        vals[frames[t]] = Ri @ (head - rest)
+    vals[frames[-1] + (frames[1] - frames[0] if n > 1 else 1)] = vals[frames[0]]
+    for idx in range(3):
+        fc = action.fcurves.find(f'pose.bones["{root}"].location', index=idx)
+        if fc is None:
+            fc = _fcurve(action, f'pose.bones["{root}"].location', idx, root)
+        for f, v in vals.items():
+            fc.keyframe_points.insert(f, v[idx], options={"REPLACE", "FAST"})
+        fc.update()
+    return {"speed": lap.length / n, "heading": math.degrees(math.atan2(lap.x, -lap.y)), "lap": lap.length}
+
+
 def prune_constant(rig, action, eps=1e-5):
     """Remove fcurves that never change (CMU finger channels, unused hip joints...) and store their value
     on `rig`'s pose instead. Copies of `rig` made afterwards carry the value. Returns removed count."""
@@ -505,8 +603,21 @@ def _closest_on_segment(p, a, b):
     return a + ab * t
 
 
+def _leg_gap(x, a, b, r, skip=0.15):
+    """How deep point x is inside capsule (a, b, r) (<= 0: outside). The first `skip` of the segment (a hip
+    joint, deep inside the pelvis) does not count: cloth over the hip is outside the body there."""
+    ab = b - a
+    t = (x - a).dot(ab) / max(ab.length_squared, 1e-12)
+    if t < skip:
+        return -1.0, None
+    c = a + ab * min(1.0, t)
+    d = x - c
+    return r - d.length, d
+
+
 def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90.0, damping=6.0,
-               wind=(0.0, 0.0, 0.0), gravity=0.35, inward=0.03, laps=3, substeps=4, stretch=1.15, iterations=3):
+               wind=(0.0, 0.0, 0.0), gravity=0.35, inward=0.03, laps=3, substeps=4, stretch=1.15, iterations=3,
+               margin=0.0, project=False):
     """Simulate the skirt `bones` (children of `root`, see add_skirt_bones) over `frames` of `action`
     (one loop of a cycle) and key their rotations into `action`, looping seamlessly.
 
@@ -515,8 +626,14 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
     of walking forward). gravity: share of g pulling the hem toward the ground when the hips tilt away
     from their rest orientation (bending over). inward: how far (m) a hem point may swing inside its rest
     position. The skeleton is interpolated between frames (substeps) so fast legs do not pass through.
+    margin: collision offset (m): the solver keeps the cloth this far outside the capsules, so the cloth
+    between the simulated points (panel middles, the chord between two bones) clears the legs too.
+    project: after the loop is closed, push every keyed frame's panels out of the capsules once more (the
+    seam correction can pull a hem back into a thigh on deep strides).
     Returns stats: hem displacement from the rigid pose ("max_swing", "mean_swing", m) and the deepest
-    remaining leg penetration ("max_depth", m)."""
+    remaining leg penetration of the keyed cloth: lower panels (70 % down and the hem) and the hem chords
+    between bones, against the leg capsules without their hip-joint end ("max_depth", and "p95_depth" over
+    frames, m)."""
     db = rig.data.bones
     track = pose_track(rig, action, frames, [root] + [c[0] for c in colliders] + [c[1] for c in colliders])
     r_rest_inv = db[root].matrix_local.inverted()
@@ -540,7 +657,6 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
     p = {b: M0 @ tail0[b] for b in bones}
     v = {b: Vector((0, 0, 0)) for b in bones}
     rec = []
-    depth = 0.0
     for lap in range(laps):
         for i in range(n + (1 if lap == laps - 1 else 0)):
             A, T = track[(i - 1) % n], track[i % n]
@@ -548,7 +664,7 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
                 f = (s + 1) / substeps
                 Mr = A[root].lerp(T[root], f)
                 R3 = Mr.to_3x3()
-                caps = [(A[a].translation.lerp(T[a].translation, f), A[c].translation.lerp(T[c].translation, f), r)
+                caps = [(A[a].translation.lerp(T[a].translation, f), A[c].translation.lerp(T[c].translation, f), r + margin)
                         for a, c, r in colliders]
                 g_acc = (G - R3 @ g_rest) * gravity
                 for b in bones:
@@ -593,24 +709,63 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
                                 corr = (d.normalized() if d.length > 1e-6 else Vector((0, -1, 0))) * (r - d.length)
                                 p[a], p[c] = p[a] + corr, p[c] + corr
             if lap == laps - 1:
-                Mr = T[root]
-                for ca, cb, r in ((T[a].translation, T[c].translation, r) for a, c, r in colliders):
-                    for b in bones:
-                        depth = max(depth, r - (p[b] - _closest_on_segment(p[b], ca, cb)).length)
-                    for a, c in links:
-                        m = (p[a] + p[c]) * 0.5
-                        depth = max(depth, r - (m - _closest_on_segment(m, ca, cb)).length)
-                rec.append({b: Mr.inverted() @ p[b] for b in bones})    # root space: loops cleanly
+                rec.append({b: T[root].inverted() @ p[b] for b in bones})    # root space: loops cleanly
     # close the loop: spread the small gap between the end of the lap and its start over the lap
     first, nxt = rec[0], rec[n]
-    rec = rec[:n]
+    pls = [{b: fr[b] + (first[b] - nxt[b]) * (i / n) for b in bones} for i, fr in enumerate(rec[:n])]
+
+    def _caps(T, extra):
+        return [(T[a].translation, T[c].translation, r + extra) for a, c, r in colliders]
+
+    if project:
+        for i, fr in enumerate(pls):
+            Mr = track[i][root]
+            caps = _caps(track[i], margin)
+            q = {b: Mr @ fr[b] for b in bones}
+            for _it in range(6):
+                for b in bones:
+                    head = Mr @ head0[b]
+                    for ca, cb, r in caps:
+                        for u in (0.7, 1.0):
+                            x = head + (q[b] - head) * u
+                            gap, d = _leg_gap(x, ca, cb, r)
+                            if gap > 0:
+                                nrm = d.normalized() if d.length > 1e-6 else (q[b] - head).normalized()
+                                q[b] = q[b] + nrm * gap / u
+                    q[b] = head + (q[b] - head).normalized() * length[b]
+                for a, c in links:
+                    m = (q[a] + q[c]) * 0.5
+                    for ca, cb, r in caps:
+                        gap, d = _leg_gap(m, ca, cb, r)
+                        if gap > 0:
+                            corr = (d.normalized() if d.length > 1e-6 else Vector((0, -1, 0))) * gap
+                            q[a], q[c] = q[a] + corr, q[c] + corr
+            Mi = Mr.inverted()
+            pls[i] = {b: Mi @ q[b] for b in bones}
+    per_frame = []
+    for i, fr in enumerate(pls):                                          # what is keyed: depth of the cloth
+        Mr = track[i][root]
+        caps = _caps(track[i], 0.0)
+        q = {b: Mr @ fr[b] for b in bones}
+        dmax = 0.0
+        for b in bones:
+            head = Mr @ head0[b]
+            for u in (0.7, 1.0):
+                x = head + (q[b] - head).normalized() * length[b] * u
+                for ca, cb, r in caps:
+                    dmax = max(dmax, _leg_gap(x, ca, cb, r)[0])
+        for a, c in links:
+            m = (q[a] + q[c]) * 0.5
+            for ca, cb, r in caps:
+                dmax = max(dmax, _leg_gap(m, ca, cb, r)[0])
+        per_frame.append(dmax)
+    depth = max(per_frame) if per_frame else 0.0
+    p95 = sorted(per_frame)[int(0.95 * (len(per_frame) - 1))] if per_frame else 0.0
     swings = []
     keys = {b: [] for b in bones}
-    for i, fr in enumerate(rec):
-        T = track[i]
-        Mr = T[root]
+    for i, fr in enumerate(pls):
         for b in bones:
-            pl = fr[b] + (first[b] - nxt[b]) * (i / n)
+            pl = fr[b]
             head = head0[b]
             d = (pl - head).normalized()
             swings.append((pl - tail0[b]).length)
@@ -640,4 +795,4 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
             for kp in fc.keyframe_points:
                 kp.interpolation = "LINEAR"
             fc.update()
-    return {"max_swing": max(swings), "mean_swing": sum(swings) / len(swings), "max_depth": depth}
+    return {"max_swing": max(swings), "mean_swing": sum(swings) / len(swings), "max_depth": depth, "p95_depth": p95}
