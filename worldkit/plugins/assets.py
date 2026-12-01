@@ -89,7 +89,7 @@ def _gen3d_licence(params):
           "commercial-safe; textured ones use a non-commercial bake (personal videos only; gen3d refuses them otherwise).",
           params={"name": P("str", doc="model folder name"), "height": P("float", None), "length": P("float", None),
                   "max_polys": P("int", None), "location": P("vec3", None), "rotation_z": P("float", None),
-                  "export": P("str", "textured", choices=("textured", "vertex-colors"),
+                  "export": P("str", "vertex-colors", choices=("textured-noncommercial", "vertex-colors"),
                               doc="what the model was exported as (decides its licence)")},
           cost="cpu-build", licence="MIT (TRELLIS) / non-commercial: nvdiffrast (textured)", ai=True,
           licence_for=_gen3d_licence, example={"name": "jar_cleveland_1234", "height": 0.6, "export": "vertex-colors"})

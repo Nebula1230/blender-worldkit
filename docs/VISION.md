@@ -84,6 +84,7 @@ projects (private folders)      content only: the shots, the layout, CONFIG, ree
 | Story payoffs | told in narration | shown on screen: reusable "where it is now" inserts through kits | planned |
 | Text design | functional overlay | eased motion, type scale, brand themes, platform safe zones | planned |
 | Settings | Ancient Egypt | more kits as videos need them (medieval, Roman, modern industry, space) | per video |
+| Asset library | generated and captured assets stay in each project's folders | one shared, growing library of characters, creatures, props, motions and faces, each with tags, a thumbnail, its source (prompt, image, capture) and its licence class; `video.py assets search`, then use by name in any `video.yaml`; bundles carry only what a video uses; synced to persistent storage (rclone: a Hugging Face private dataset or Cloudflare R2) so GPU jobs pull it at start and push new assets at the end. Every video leaves its guardians, boats and animals for the next | planned (user-approved 2026-12-01) |
 | Proof of generality | one production | a second, short video in a different setting, built only from engine + kit | after the pyramid |
 
 ## What it is not

@@ -183,3 +183,13 @@ while shot *i* renders, shot *i+1* is built in the background (`render_scene.sh 
 `OUT/<shot>/logs/prebuild.log`), so only the first build keeps the GPU idle. Shot *i+1* then starts with
 "reusing scene.blend". It needs ≥ 16 GB of free RAM when it starts (`WORLDKIT_PREBUILD_MIN_GB` changes the
 threshold); otherwise that shot builds the usual way. `--no-prebuild` turns it off.
+
+## Getting results back (`scripts/results.py`)
+Every run can leave one archive: `job.py ... --pack` (or `"results": {"auto_pack": true}` in job.json) writes
+`out/<name>/<name>_<mode>_results.tar` with the frames, reports, tracks, still checks, credits and fingerprints of
+the run (no scene.blend unless `--with-blend`), plus the folders listed in `"results": {"extra": [...]}` (e.g. AI
+models generated on the GPU). Download that one file; on the laptop
+`python3 scripts/results.py import <archive> --job <project>/job.json` puts every file back where it belongs
+(identical files skipped, `--dry-run` to preview, `--keep` to never replace). `results.py list <archive>` shows
+what is inside and the git commits it was made with. A Lightning **Job** may lose its disk when it ends: run
+from the Studio terminal (nohup) or copy the archive to persistent storage before the job finishes.

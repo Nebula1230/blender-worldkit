@@ -3,8 +3,8 @@
     from worldkit import agents as AG
     AG.load_or_build(ROLES, BODIES, costume="worldkit.kits.egypt_ok.costume", ...)
 
-Body spec keys read here (on top of the generic MakeHuman ones): head ("shaved", "crop", "cloth", "wig"),
-tone (index in TONES, also picks the kilt's linen in LINEN). Prop meshes: mallet, chisel, lever, staff, brush,
+Body spec keys read here (on top of the generic MakeHuman ones): head ("shaved", "crop", "cloth", "wig"; other kits
+add styles to HEAD_STYLES), tone (index in TONES, also picks the kilt's linen in LINEN), kilt_length (m, 0.44). Prop meshes: mallet, chisel, lever, staff, brush,
 pot, sack, jar (see worldkit.agents for how each is held).
 
   - Skin: MakeHuman's photographic dark-skin textures (young / middle-aged / old) recoloured into an Egyptian
@@ -52,9 +52,9 @@ _n, _mix, _math, _attr, _uv, _bump = AG.node, AG.mix, AG.fmath, AG.attr, AG.uv, 
 _TEX_V = {}
 
 
-def _skin_texture(age):
+def _skin_texture(age, textures=None):
     AS = AG.mpfb()["AS"]
-    fn = next(f for a, f in SKIN_TEX if age <= a)
+    fn = next(f for a, f in (textures or SKIN_TEX) if age <= a)
     path = AS.find_asset_absolute_path(fn, "skins")
     if not path:                                         # MakeHuman skins01 pack missing: procedural skin only
         AG.log(f"skin texture {fn} not found (MPFB skins pack missing): flat tone")
@@ -71,12 +71,13 @@ def _skin_texture(age):
     return img
 
 
-def skin_material(key, age, tone, stubble):
-    """Photographic MakeHuman skin recoloured to `tone`, with SSS, pores, sweat, dust and (shaved heads) stubble."""
+def skin_material(key, age, tone, stubble, textures=None):
+    """Photographic MakeHuman skin recoloured to `tone`, with SSS, pores, sweat, dust and (shaved heads) stubble.
+    textures: ((max age, MPFB skin file), ...) to use instead of SKIN_TEX (e.g. the female set)."""
     name = f"skin5_{key}"
     if name in bpy.data.materials:
         return bpy.data.materials[name]
-    img = _skin_texture(age)
+    img = _skin_texture(age, textures)
     m, nt, b = AG.new_mat(name)
     uv = _uv(nt)
     r_tone, r_dust, r_sweat = AG.instance_random(nt)
@@ -349,7 +350,7 @@ def head_shell(body, rig, style, c, ez, hv, kd, gname, name):
     def U(a, e):
         return Vector((math.sin(a) * math.cos(e), -math.cos(a) * math.cos(e), math.sin(e)))
 
-    off = {"crop": 0.0026, "cloth": 0.0075, "wig": 0.019}[style]
+    off = SHELL_OFFSET[style]
     prof = HAIRLINE[style]
     NAZ, K = 64, 10
     rnd = random.Random(name)
@@ -421,12 +422,19 @@ def head_shell(body, rig, style, c, ez, hv, kd, gname, name):
     return ob
 
 
+def _shell(body):
+    return head_shell(body["mesh"], body["rig"], body["spec"]["head"], body["center"], body["eye_z"], body["hv"],
+                      body["kd"], body["gname"], body["name"])
+
+
+SHELL_OFFSET = {"crop": 0.0026, "cloth": 0.0075, "wig": 0.019}          # shell distance off the scalp (m)
+# head style -> builder(body) -> object or None. Other kits add styles: HEAD_STYLES["wig_long"] = my_builder
+# (a new head_shell style also needs HAIRLINE[style] and SHELL_OFFSET[style]).
+HEAD_STYLES = {"shaved": lambda body: None, "crop": _shell, "cloth": _shell, "wig": _shell}
+
+
 def head(body):
-    style = body["spec"].get("head", "shaved")
-    if style == "shaved":
-        return None
-    return head_shell(body["mesh"], body["rig"], style, body["center"], body["eye_z"], body["hv"], body["kd"],
-                      body["gname"], body["name"])
+    return HEAD_STYLES[body["spec"].get("head", "shaved")](body)
 
 
 # ---------------------------------------------------------------- costume hooks: kilt
@@ -436,15 +444,16 @@ def _kilt_bone(name):
         not any(k in n for k in ("arm", "hand", "shoulder", "finger", "thumb", "clavicle", "foot", "toe"))
 
 
-def kilt(rig, body, i, kd, gname, dom, pleated=True):
-    """Wrapped linen kilt hanging from N_SKIRT skirt bones (added to the rig) + rolled belt, knot and ties.
+def kilt(rig, body, i, kd, gname, dom, pleated=True, length=0.44):
+    """Wrapped linen kilt hanging from N_SKIRT skirt bones (added to the rig) + rolled belt, knot and ties; the hem
+    `length` m below the hips joint (0.44: knee length on a man; shorter for a child's kilt).
     Returns (kilt object, skirt bone names, collider capsules)."""
     from worldkit import mocap
     hips_b = AG.bone(rig, "Hips", "mixamorig:Hips")
     hips = hips_b.head_local
     lower = [v.co.copy() for v, g in zip(body.data.vertices, dom) if g and _kilt_bone(g)] or [v.co.copy() for v in body.data.vertices]
     # measure on the hips and legs only: in the A-pose rest the hands hang at hip height
-    top, bottom = hips.z + 0.07, hips.z - 0.44
+    top, bottom = hips.z + 0.07, hips.z - length
     RINGS, SEGS = 14, 96
 
     def ring(z, t):
@@ -580,7 +589,8 @@ def kilt(rig, body, i, kd, gname, dom, pleated=True):
     sol = ob.modifiers.new("cloth", "SOLIDIFY")
     sol.thickness = 0.004
     sol.offset = 1.0
-    sol.use_even_offset = True
+    sol.use_even_offset = False                           # even offset spikes where baked cloth folds sharply
+    sol.thickness_clamp = 1.0
     # leg capsules for the cloth: radius from the body around each bone
     colliders = []
     for side in ("Left", "Right"):
@@ -600,9 +610,10 @@ def kilt(rig, body, i, kd, gname, dom, pleated=True):
 
 
 def dress(body):
-    """The kilt (its linen from the body's tone index; pleated front for two seeds in three)."""
+    """The kilt (its linen from the body's tone index; pleated front for two seeds in three; spec "kilt_length":
+    hem below the hips joint, m, default 0.44)."""
     ob, skirt, colliders = kilt(body["rig"], body["mesh"], body["spec"]["tone"], body["kd"], body["gname"],
-                                body["dom"], pleated=(body["seed"] % 3 != 1))
+                                body["dom"], pleated=(body["seed"] % 3 != 1), length=body["spec"].get("kilt_length", 0.44))
     return dict(skirt=skirt, colliders=colliders, clothes=[ob], kilt=ob)
 
 

@@ -83,5 +83,5 @@ def test_engine_and_kit_plugins_load_without_blender(registry):
 def test_per_use_licence(registry):
     g = registry.get("gen3d.model")
     assert registry.licence_class(g.licence_of({"export": "vertex-colors"})) == "commercial"
-    assert registry.licence_class(g.licence_of({"export": "textured"})) == "noncommercial"
+    assert registry.licence_class(g.licence_of({"export": "textured-noncommercial"})) == "noncommercial"
     assert g.ai
