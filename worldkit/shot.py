@@ -31,6 +31,7 @@ cfg["frame_window"] = (t0, t1) s when given). Decorative stages (sky, handheld, 
 log line instead of failing the build.
 """
 import time
+import types
 
 import bpy
 
@@ -54,11 +55,15 @@ class Ctx:
         print("SHOT", f"{time.time() - self.t0:6.1f}s", self.seg, *a, flush=True)
 
 
+def _hook_fn(project, name):
+    # a hook is a function: a project that imports worldkit.camera / sky / ... as modules has no such hook
+    fn = getattr(project, name, None)
+    return None if fn is None or isinstance(fn, types.ModuleType) or not callable(fn) else fn
+
+
 def _hook(ctx, name, *a):
-    fn = getattr(ctx.project, name, None)
-    if fn is None:
-        return None
-    return fn(ctx, *a)
+    fn = _hook_fn(ctx.project, name)
+    return None if fn is None else fn(ctx, *a)
 
 
 def seg_from(args, default=None):
@@ -98,7 +103,7 @@ def run(project, quality, args):
             ctx.log(f"sky {info['asset']} (sun {info['sun_az']:.0f} deg az, {info['sun_el']:.0f} deg el)")
         except Exception as e:
             ctx.log(f"sky skipped ({type(e).__name__}: {e})")
-    if getattr(project, "camera", None):
+    if _hook_fn(project, "camera"):
         _hook(ctx, "camera")
     else:
         default_camera(ctx)
