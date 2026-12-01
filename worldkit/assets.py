@@ -33,6 +33,12 @@ AI_MARKERS = ("ai generated", "ai-generated", "aigenerated", "generated with ai"
 LICENSES = {"cc0": "CC0 1.0 (public domain)", "by": "CC BY 4.0"}
 
 
+def allowed():
+    """Licences this run may use: $WORLDKIT_ALLOW_LICENSES (default "cc0,by"). Set it to "cc0" when the
+    video will carry no credit line: CC BY models are then refused (scenes fall back to their own props)."""
+    return {x.strip() for x in os.environ.get("WORLDKIT_ALLOW_LICENSES", "cc0,by").split(",") if x.strip()}
+
+
 def _token_file():
     """~/.config/worldkit/sketchfab_token (mode 600), outside every repo."""
     p = os.path.expanduser("~/.config/worldkit/sketchfab_token")
@@ -136,12 +142,24 @@ def model(uid, height=None, length=None, max_polys=None, name=None):
     """Import a model as ONE mesh object at the origin, standing on z = 0, optionally scaled to a real height
     (or length) in metres and decimated. Not linked to the scene (use it as an instancing variant or link it)."""
     path, info = fetch(uid)
+    if info["license"] not in allowed():
+        raise RuntimeError(f"assets: {info['name']!r} is {LICENSES[info['license']]}, not allowed in this run "
+                           f"(WORLDKIT_ALLOW_LICENSES={','.join(sorted(allowed()))})")
+    ob = import_joined(path, height=height, length=length, max_polys=max_polys, name=name or (info["name"] or uid))
+    title, author, lic_name, url = info["name"], info["author"], LICENSES[info["license"]], info["url"]
+    _credit_add({"text": f"\u201c{title}\u201d by {author} (Sketchfab), {lic_name}, {url}", "license": info["license"]})
+    return ob
+
+
+def import_joined(path, height=None, length=None, max_polys=None, name="asset"):
+    """Import a glTF/GLB as ONE mesh object at the origin, standing on z = 0, optionally scaled to a real height
+    (or length) in metres and decimated. Not linked to the scene."""
     before = set(bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=path)
     new = [o for o in bpy.data.objects if o not in before]
     meshes = [o for o in new if o.type == "MESH"]
     if not meshes:
-        raise RuntimeError(f"assets: {uid} has no mesh")
+        raise RuntimeError(f"assets: {path} has no mesh")
     bpy.context.view_layer.update()
     bm = bmesh.new()
     mats = []
@@ -167,12 +185,12 @@ def model(uid, height=None, length=None, max_polys=None, name=None):
         s = length / max(1e-6, max(max(xs) - min(xs), max(ys) - min(ys)))
     if s != 1.0:
         bmesh.ops.scale(bm, vec=(s, s, s), verts=list(bm.verts))
-    me = bpy.data.meshes.new(name or info["name"] or uid)
+    me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
     bm.free()
     for m in mats:
         me.materials.append(m)
-    ob = bpy.data.objects.new(name or (info["name"] or uid), me)
+    ob = bpy.data.objects.new(name, me)
     for o in new:
         bpy.data.objects.remove(o, do_unlink=True)
     if max_polys and len(me.polygons) > max_polys:
@@ -180,8 +198,6 @@ def model(uid, height=None, length=None, max_polys=None, name=None):
         from . import polyhaven as ph
         ph.decimate(ob, max_polys)
         bpy.context.scene.collection.objects.unlink(ob)
-    title, author, lic_name, url = info["name"], info["author"], LICENSES[info["license"]], info["url"]
-    _credit_add({"text": f"\u201c{title}\u201d by {author} (Sketchfab), {lic_name}, {url}", "license": info["license"]})
     return ob
 
 
@@ -192,11 +208,17 @@ def write_credits(out_dir, scene=None):
     if not lst:
         return None
     p = os.path.join(out_dir, "CREDITS.md")
-    lines = ["# Credits", "", "Assets used in this render (human-made; no AI-generated assets).", ""]
+    ai = [e for e in lst if e.get("license") == "ai"]
+    lines = ["# Credits", "", "Assets used in this render" + (" (includes AI-reconstructed models, listed below)." if ai else
+                                                           " (human-made; no AI-generated assets)."), ""]
     by = [e for e in lst if e.get("license") == "by"]
     if by:
         lines += ["CC BY: put these lines in the caption or description:", ""] + [f"- {e['text']}" for e in by] + [""]
-    lines += ["Other (CC0, no credit required, listed for the record):", ""] + [f"- {e['text']}" for e in lst if e.get("license") != "by"]
+    if ai:
+        lines += ["AI-reconstructed 3D models (open-source TRELLIS on our GPU; disclose if the platform asks):", ""] + \
+                 [f"- {e['text']}" for e in ai] + [""]
+    lines += ["Other (CC0, no credit required, listed for the record):", ""] + \
+             [f"- {e['text']}" for e in lst if e.get("license") not in ("by", "ai")]
     with open(p, "w") as fh:
         fh.write("\n".join(lines) + "\n")
     return p
