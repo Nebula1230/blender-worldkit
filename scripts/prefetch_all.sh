@@ -87,6 +87,8 @@ for s in "${ALL[@]}"; do
 done
 echo -e "\n== summary"
 for s in "${ALL[@]}"; do want "$s" && echo "  $s: ${RES[$s]:-skipped}"; done
+# download caches only (pip, conda packages, __pycache__): cloud workspaces limit the file count (Lightning: 100,000)
+bash "$REPO/scripts/studio_files.sh" clean 2>&1 | grep -E '^  [0-9]+ -> |over the limit|under the limit' | sed 's/^ */  files: /'
 echo "  disk free now: $(df -BG --output=avail "$REPO" | tail -1 | tr -dc 0-9) GB"
 echo -e "\n== manual actions"
 if [[ -s "$TODO" ]]; then awk '!seen[$0]++ { print "  " $0 }' "$TODO"; else echo "  none"; fi

@@ -86,6 +86,7 @@ wk_conda_prefix() {
 
 wk_conda_create() {
   local env="$1" ver="${2#*-}"; shift 2
+  _wk_parked "$env" && { echo "!! $env is parked: bash scripts/studio_files.sh unpark $env (then re-run)"; return 1; }
   wk_conda_init || return 1
   wk_conda_prefix "$env" >/dev/null && return 0
   echo "  conda env $env (python $ver, conda-forge only)"
@@ -102,7 +103,14 @@ env_python() {
     [[ "$l" == /* ]] || l="$WK_TOOLS/$l"
     [[ -x "$l" ]] && { echo "$l"; return 0; }
   done
+  _wk_parked "$name" && echo "  $name is parked: bash scripts/studio_files.sh unpark $name" >&2
   return 1
+}
+
+# env NAME archived by scripts/studio_files.sh park (file-count limit): restore it, never reinstall it
+_wk_parked() {
+  local root; root="$([ -d /teamspace/studios/this_studio ] && echo /teamspace/studios/this_studio || echo "$HOME")"
+  [[ -f "${WORLDKIT_PARKED:-${WORLDKIT_STUDIO_ROOT:-$root}/.worldkit_parked}/$1.path" ]]
 }
 
 env_pip() { local py; py="$(env_python "$1")" || { echo "env_pip: no env $1"; return 1; }; shift; "$py" -m pip install -q "$@"; }
@@ -113,6 +121,7 @@ make_env() {
   local name="$1" ver="$2"; shift 2
   local dir="$WK_TOOLS/$name/.venv" mode="${WORLDKIT_ENV:-auto}" base cenv
   WK_PY=""; WK_ENV_FRESH=0
+  _wk_parked "$name" && { echo "!! $name is parked: bash scripts/studio_files.sh unpark $name (then re-run)"; return 1; }
   if WK_PY="$(env_python "$name")" && { [[ -f "$WK_TOOLS/$name/.wk_env_done" ]] || [[ ! -s "$WK_TOOLS/$name/PYTHON" ]]; }; then
     [[ -s "$WK_TOOLS/$name/PYTHON" ]] || echo "$WK_PY" > "$WK_TOOLS/$name/PYTHON"   # an env from before PYTHON files
     echo "  env $name: $WK_PY"

@@ -42,6 +42,8 @@ scripts/run_all.sh --setup-args "--all" --depth --foley "street ambience, footst
 
 **Prefetch on a CPU machine:** `scripts/prefetch_all.sh [--personal] [--only a,b]` installs every tool once (Lightning: switch the Studio to a CPU machine, its disk persists). `--personal` sets `WORLDKIT_ALLOW_NONCOMMERCIAL=1` for the non-commercial installs (GVHMR mocap); without it that step is skipped. Every `!!` line a step prints (Hugging Face login, gated models, refused downloads, SMPL files, flash_attn) is listed at the end under "manual actions".
 
+**File-count limit (Lightning jobs: 100,000 files):** the Python envs make most of the files. `scripts/studio_files.sh report` counts them per folder; `clean` empties the download caches (the prefetch does it at the end); `fit [--keep gen3d]` also parks the envs least needed for rendering (one archive file each) until the workspace is under `WORLDKIT_FILE_LIMIT` (95,000). `unpark NAME` (or `--all`) restores an env exactly where it was; a parked tool fails with that hint instead of reinstalling. Renders need no env; the realism pass needs `ComfyUI`, the AI 3D tasks `gen3d`.
+
 Pick a Docker template that exposes the full driver (`NVIDIA_DRIVER_CAPABILITIES=all`): without it Eevee and RIFE can't use the GPU (Cycles still can).
 
 The script prints which Cycles backend it found (`OPTIX` on RTX cards). Copy your scene scripts and `data/polyhaven` cache across (`rsync -avz data/ host:blender-worldkit/data/`) to avoid re-downloading assets.

@@ -32,7 +32,17 @@ def python(name, *legacy):
     for c in cands:
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
             return c
+    if parked(os.path.basename(root)):
+        print(f"toolenv: {os.path.basename(root)} is parked: bash scripts/studio_files.sh unpark "
+              f"{os.path.basename(root)}", file=sys.stderr)
     return None
+
+
+def parked(name):
+    """True when scripts/studio_files.sh parked this env (archived to keep the workspace under a file limit)."""
+    root = "/teamspace/studios/this_studio" if os.path.isdir("/teamspace/studios/this_studio") else os.path.expanduser("~")
+    d = os.environ.get("WORLDKIT_PARKED") or os.path.join(os.environ.get("WORLDKIT_STUDIO_ROOT") or root, ".worldkit_parked")
+    return os.path.isfile(os.path.join(d, name + ".path"))
 
 
 if __name__ == "__main__":
