@@ -145,7 +145,7 @@ def main():
             (m.get("quality", {}).get("preview") if mode == "look" else None) or \
             ("gpu_preview" if mode in ("preview", "look") else "gpu_final")
         if mode == "look":                                   # tiny frames: one job, no tuning probe
-            jobs = jobs_cli or str(s.get("look_jobs", m.get("look_jobs", 1)))
+            jobs = jobs_cli or str(s.get("look_jobs", m.get("look_jobs", 2)))
         else:
             jobs = jobs_cli or str(s.get("jobs", m.get("jobs", "auto")))
         cmd = [os.path.join(REPO, "scripts", "render_scene.sh"), resolve(s["scene"], base),
