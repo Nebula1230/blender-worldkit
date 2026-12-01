@@ -7,6 +7,10 @@
     python3 scripts/job.py --list               # the manifests available
     python3 scripts/job.py --plan               # print what would run, render nothing
     python3 scripts/job.py --only A,D           # some shots only
+    python3 scripts/job.py --every 2 --quality gpu_fast --jobs 2
+                                                # override the manifest: every 2nd frame (fill the gaps with
+                                                # RIFE: post/reelpost.py --step 2), a quality preset, a fixed
+                                                # number of parallel renders (skips the tuning probe)
 
 Detection order (the first that exists wins):
   1. the manifest path given on the command line
@@ -24,6 +28,8 @@ Manifest (JSON):
   "out": "out/yard-test",                       # relative to $WORLDKIT_OUT_ROOT or the current dir
   "quality": {"preview": "gpu_preview", "final": "gpu_final"},
   "preview_every": 12,                          # preview renders every Nth frame of each shot
+  "final_every": 1,                             # optional: final renders every Nth frame (2 = half the time)
+  "jobs": "auto",                               # optional: parallel renders per shot (a number skips tuning)
   "env": {"WORLDKIT_POLYHAVEN": "/data/polyhaven"},   # optional extra environment
   "shots": [
     {"id": "yard", "scene": "worldkit/examples/yard.py", "frames": "1-48",
@@ -97,10 +103,13 @@ def main():
         return
     mode = "preview" if "--preview" in args else "final"
     plan_only = "--plan" in args
-    only = None
-    if "--only" in args:
-        only = set(args[args.index("--only") + 1].split(","))
-    pos = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--only")]
+    valued = ("--only", "--every", "--quality", "--jobs")
+
+    def opt(name):
+        return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+    only = set(opt("--only").split(",")) if opt("--only") else None
+    every_cli, quality_cli, jobs_cli = opt("--every"), opt("--quality"), opt("--jobs")
+    pos = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] not in valued)]
     how, path = find_manifest(pos[0] if pos else None)
     m = json.load(open(path))
     base = os.path.dirname(path)
@@ -111,17 +120,24 @@ def main():
     shots = [s for s in m["shots"] if only is None or s["id"] in only]
 
     print(f"== job: {m.get('name')} ({m.get('type', 'video')}), manifest {path} [found via {how}]")
-    print(f"   mode {mode}, {len(shots)} shot(s), output {out}")
+    print(f"   mode {mode}, {len(shots)} shot(s), output {out}"
+          + (f", every {every_cli} frames" if every_cli else "") + (f", quality {quality_cli}" if quality_cli else "")
+          + (f", {jobs_cli} parallel render(s)" if jobs_cli else ""))
     cmds = []
     for s in shots:
-        q = (s.get("quality") or {}).get(mode) or m.get("quality", {}).get(mode) or \
+        q = quality_cli or (s.get("quality") or {}).get(mode) or m.get("quality", {}).get(mode) or \
             ("gpu_preview" if mode == "preview" else "gpu_final")
+        jobs = jobs_cli or str(s.get("jobs", m.get("jobs", "auto")))
         cmd = [os.path.join(REPO, "scripts", "render_scene.sh"), resolve(s["scene"], base),
-               "--quality", q, "--out", os.path.join(out, mode, s["id"]), "--jobs", str(s.get("jobs", m.get("jobs", "auto")))]
+               "--quality", q, "--out", os.path.join(out, mode, s["id"]), "--jobs", jobs]
         if s.get("frames"):
             cmd += ["--frames", s["frames"]]
         if mode == "preview":
-            cmd += ["--every", str(s.get("preview_every", m.get("preview_every", 12)))]
+            every = every_cli or s.get("preview_every", m.get("preview_every", 12))
+        else:
+            every = every_cli or s.get("final_every", m.get("final_every", 1))
+        if int(every) > 1:
+            cmd += ["--every", str(every)]
         if s.get("args"):
             cmd += ["--"] + [str(a) for a in s["args"]]
         cmds.append((s["id"], q, cmd))

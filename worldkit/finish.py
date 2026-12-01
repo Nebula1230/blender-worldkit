@@ -26,6 +26,7 @@ PRESETS = {
     # GPU presets (Cycles on OptiX/CUDA/HIP/oneAPI): full resolution, every frame
     "gpu_preview": ((540, 960),  1,    16,            32),
     "gpu_final":   ((1080, 1920), 1,   64,            128),
+    "gpu_fast":    ((1080, 1920), 1,   64,            64),     # gpu_final at ~60 % of the time (OIDN cleans the rest)
     "gpu_hero":    ((2160, 3840), 1,   128,           256),
     "gpu_max":     ((1080, 1920), 1,   128,           512),
 }
@@ -37,6 +38,7 @@ GPU_TUNING = {
     #               noise   volume  max  diffuse  glossy  transmission
     "gpu_preview": (0.10,   1,      8,   3,       3,      4),
     "gpu_final":   (0.03,   1,      12,  4,       4,      8),
+    "gpu_fast":    (0.05,   1,      10,  4,       3,      8),
     "gpu_hero":    (0.02,   2,      12,  4,       4,      8),
     "gpu_max":     (0.01,   2,      16,  6,       6,      12),
 }
@@ -112,7 +114,7 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
             gpu = gpu_mod.require_gpu()
         c.device = "GPU" if gpu else "CPU"
         if gpu:
-            print("[finish] Cycles on", gpu[0], gpu[1])
+            print("[finish] Cycles on", gpu.get("backend"), ", ".join(gpu.get("devices") or []), flush=True)
             # Both default to the CPU in 4.5: at 1080x1920 the compositor (haze, bloom, lens)
             # and OIDN then leave the GPU idle for most of each frame.
             if hasattr(r, "compositor_device"):

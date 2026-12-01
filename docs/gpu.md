@@ -134,3 +134,28 @@ sc.frame_set(41); sc.render.filepath='/tmp/yard_gpu_041.png'; bpy.ops.render.ren
 ```
 
 Compare the `FRAME … s` lines and the stills, then update the table above with real numbers.
+
+## Faster finals
+
+`scripts/job.py` takes three overrides on top of the manifest:
+
+| Option | Effect | Cost on a phone screen |
+|---|---|---|
+| `--every 2` | renders every 2nd frame (half the time); fill the gaps with RIFE: `post/reelpost.py FRAMES OUT.mp4 --step 2` | slight ghosting on very fast hands only |
+| `--quality gpu_fast` | 1080x1920, up to 64 samples, noise threshold 0.05, OIDN (~60 % of `gpu_final`) | practically none |
+| `--jobs N` | fixed number of parallel renders per shot: skips the tuning probe (~5 min per shot) | none |
+
+Manifests can set the same as `"final_every"` and `"jobs"`. Take N from a previous run's `tune.txt`.
+
+## Keeping the GPU fed (`gpu.freeze_for_gpu`, run by `render.py build` for gpu_* presets)
+
+The first pyramid preview (Tesla T4) showed the GPU sampling ~3 s of each 12-22 s frame (mean utilisation
+11-34 %). The CPU work per frame was:
+
+- **camera-culled scatter** (OpenScatter re-evaluates when the camera moves, then Cycles re-syncs every
+  instance): 4-6 s. The build now evaluates each layer once with culling off and replaces it with fixed
+  instances (34k stones on the harbour shot; a frame change then costs 0.05 s instead of seconds).
+- **adaptive subdivision re-diced for the moving camera**: 6-7 s on a 3 x 5 km terrain. It is now turned
+  off on meshes larger than 400 m (their displacement stays as bump); close-up patches keep it.
+
+`WORLDKIT_FREEZE=0` skips both.
