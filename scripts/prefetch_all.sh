@@ -35,14 +35,22 @@ export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-7.5;8.0;8.6;8.9;9.0}"
 [ -f "$HOME/.config/worldkit/hf_token" ] && export HF_TOKEN="$(cat "$HOME/.config/worldkit/hf_token")"
 LOG="${WORLDKIT_PREFETCH_LOG:-$REPO/prefetch.log}"
 
+# system packages: some clouds block apt while the machine is being set up (Lightning: "still setting things up"),
+# or have no sudo; the libraries are usually there already: skip apt instead of failing the whole step
+APT=""
+if command -v apt-get >/dev/null; then
+  if [[ $(id -u) -ne 0 ]] && ! sudo -n true 2>/dev/null; then APT="--skip-apt"
+  elif ! { [[ $(id -u) -eq 0 ]] && apt-get update -qq >/dev/null 2>&1 || sudo -n apt-get update -qq >/dev/null 2>&1; }; then APT="--skip-apt"; fi
+  [[ -n "$APT" ]] && echo "== apt unavailable right now: system packages skipped (re-run later to install them)"
+fi
 wan_flag="--with-wan"
 grep -q -- "--with-wan-14b-fp8" "$REPO/scripts/gpu_cloud_setup.sh" && wan_flag="--with-wan-14b-fp8"
 
 declare -A CMD=(
-  [core]="bash $REPO/scripts/gpu_cloud_setup.sh"
-  [comfyui]="bash $REPO/scripts/gpu_cloud_setup.sh --with-comfyui"
-  [wan]="bash $REPO/scripts/gpu_cloud_setup.sh --with-comfyui $wan_flag"
-  [mmaudio]="bash $REPO/scripts/gpu_cloud_setup.sh --with-mmaudio"
+  [core]="bash $REPO/scripts/gpu_cloud_setup.sh $APT"
+  [comfyui]="bash $REPO/scripts/gpu_cloud_setup.sh --with-comfyui $APT"
+  [wan]="bash $REPO/scripts/gpu_cloud_setup.sh --with-comfyui $wan_flag $APT"
+  [mmaudio]="bash $REPO/scripts/gpu_cloud_setup.sh --with-mmaudio $APT"
   [trellis]="bash $REPO/scripts/gen3d_setup.sh"
   [chars]="bash $REPO/scripts/characters_setup.sh"
   [autorig]="bash $REPO/scripts/autorig_setup.sh"
