@@ -19,13 +19,16 @@ mkdir -p "$CH/quaternius" "$CH/packs" "$CH/mediapipe" "$TOOLS"
 UA="worldkit/1.0"
 
 echo "== CC0 characters"
-"$PY" -I - "$REPO/scripts/characters_assets.json" "$CH" <<'EOF'
-import json, os, sys, urllib.request
-man, root = json.load(open(sys.argv[1])), sys.argv[2]
+"$PY" -I - "$REPO/scripts/characters_assets.json" "$CH" "$REPO/assets/vendor/quaternius" <<'EOF'
+import json, os, shutil, sys, urllib.request
+man, root, vendor = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
 for e in man["quaternius"]:
     if e.get("license") != "cc0":
         print("  skip (not CC0):", e["name"]); continue
     glb = os.path.join(root, "quaternius", e["name"] + ".glb")
+    kept = os.path.join(vendor, e["name"] + ".glb")          # CC0 copy kept in the repo: no download needed
+    if not os.path.exists(glb) and os.path.exists(kept):
+        shutil.copy2(kept, glb)
     if not os.path.exists(glb):
         req = urllib.request.Request(f"https://static.poly.pizza/{e['id']}.glb", headers={"User-Agent": "worldkit/1.0"})
         data = None
