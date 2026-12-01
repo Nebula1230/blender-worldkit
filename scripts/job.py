@@ -16,6 +16,8 @@
                                                 # number of parallel renders (skips the tuning probe)
     python3 scripts/job.py --no-prebuild        # don't build the next shot on the CPU while one renders
     python3 scripts/job.py --look --pack        # also pack everything into one archive (scripts/results.py)
+    python3 scripts/job.py --parallel-shots 2   # 2 shots at once on the GPU(s), 1 render each
+                                                # (WORLDKIT_JOBS_PER_SHOT=2 for 2 each)
 
 Detection order (the first that exists wins):
   1. the manifest path given on the command line
@@ -119,7 +121,7 @@ def main():
         return
     mode = "look" if "--look" in args else "preview" if "--preview" in args else "final"
     plan_only = "--plan" in args
-    valued = ("--only", "--every", "--quality", "--jobs")
+    valued = ("--only", "--every", "--quality", "--jobs", "--parallel-shots")
 
     def opt(name):
         return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
@@ -195,22 +197,49 @@ def main():
         pending[sid] = subprocess.Popen(bcmd, env=env, stdout=log, stderr=subprocess.STDOUT)
         print(f"   building shot {sid} in the background (CPU) while the GPU renders", flush=True)
 
-    for i, (sid, q, cmd) in enumerate(cmds):
-        if sid in pending:
-            p = pending.pop(sid)
-            if p.poll() is None:
-                print(f"\n   waiting for shot {sid}'s background build...", flush=True)
-            if p.wait() != 0:
-                print(f"   background build of {sid} failed (see its logs/prebuild.log); building it now", flush=True)
-            else:
-                cmd = [c for c in cmd if c != "--rebuild"]   # just built: --rebuild must not build it twice
-        print(f"\n######## shot {sid} ({q})", flush=True)
-        t = time.time()
-        start_build(i + 1)
-        rc = subprocess.call(cmd, env=env)
-        results.append((sid, q, rc, time.time() - t))
-        if rc != 0:
-            print(f"shot {sid} failed (exit {rc}); continuing with the next shot", flush=True)
+    # --parallel-shots N: N shots at once on the same GPU(s) (each with WORLDKIT_JOBS_PER_SHOT renders, default 1,
+    # instead of the auto probe): while one shot's renders wait on the CPU (posing crowds), another's keep the GPU busy
+    par = int(opt("--parallel-shots") or m.get("parallel_shots", 1))
+    if par > 1:
+        per = os.environ.get("WORLDKIT_JOBS_PER_SHOT", "1")
+        queue, running = list(cmds), []
+        print(f"\n   {par} shots in parallel, {per} render(s) each", flush=True)
+        while queue or running:
+            while queue and len(running) < par:
+                sid, q, cmd = queue.pop(0)
+                cmd = list(cmd)
+                if "--jobs" in cmd and cmd[cmd.index("--jobs") + 1] == "auto":
+                    cmd[cmd.index("--jobs") + 1] = per
+                sh_out = cmd[cmd.index("--out") + 1]
+                os.makedirs(os.path.join(sh_out, "logs"), exist_ok=True)
+                fh = open(os.path.join(sh_out, "logs", "run.log"), "w")
+                print(f"\n######## shot {sid} ({q}) started (log: {fh.name})", flush=True)
+                running.append((sid, q, subprocess.Popen(cmd, env=env, stdout=fh, stderr=subprocess.STDOUT), time.time(), fh))
+            time.sleep(5)
+            for r in list(running):
+                if r[2].poll() is not None:
+                    running.remove(r)
+                    r[4].close()
+                    results.append((r[0], r[1], r[2].returncode, time.time() - r[3]))
+                    print(f"   shot {r[0]} {'done' if r[2].returncode == 0 else f'FAILED ({r[2].returncode})'} "
+                          f"in {(time.time() - r[3]) / 60:.1f} min", flush=True)
+    else:
+        for i, (sid, q, cmd) in enumerate(cmds):
+            if sid in pending:
+                p = pending.pop(sid)
+                if p.poll() is None:
+                    print(f"\n   waiting for shot {sid}'s background build...", flush=True)
+                if p.wait() != 0:
+                    print(f"   background build of {sid} failed (see its logs/prebuild.log); building it now", flush=True)
+                else:
+                    cmd = [c for c in cmd if c != "--rebuild"]   # just built: --rebuild must not build it twice
+            print(f"\n######## shot {sid} ({q})", flush=True)
+            t = time.time()
+            start_build(i + 1)
+            rc = subprocess.call(cmd, env=env)
+            results.append((sid, q, rc, time.time() - t))
+            if rc != 0:
+                print(f"shot {sid} failed (exit {rc}); continuing with the next shot", flush=True)
     if mode == "final" and m.get("after") and all(r[2] == 0 for r in results):
         cmd = m["after"].format(out=os.path.join(out, mode), repo=REPO)
         print(f"\n######## after: {cmd}", flush=True)

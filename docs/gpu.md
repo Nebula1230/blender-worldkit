@@ -193,8 +193,22 @@ models generated on the GPU). Download that one file; on the laptop
 (identical files skipped, `--dry-run` to preview, `--keep` to never replace). `results.py list <archive>` shows
 what is inside and the git commits it was made with. A Lightning **Job** may lose its disk when it ends: run
 from the Studio terminal (nohup) or copy the archive to persistent storage before the job finishes.
+
 ## Several GPUs
 On a machine with more than one GPU (e.g. Lightning's T4 x2), `render_scene.sh` pins each parallel render job to one
 card, round-robin (`CUDA_VISIBLE_DEVICES`), so `--jobs 2` on 2 cards = one job per card, `--jobs 4` = two per card;
 `--jobs auto` probes up to 4. `WORLDKIT_PIN_GPUS=0` gives every job every card (Blender's default). Look passes run
 2 jobs by default (`look_jobs` in the manifest).
+
+**Tuning limits** (environment): `WORLDKIT_MAX_JOBS` (default 4) caps how many parallel renders `--jobs auto`
+probes, `WORLDKIT_VRAM_CAP` (default 0.90) the share of VRAM a job count may peak at, `WORLDKIT_RAM_FREE_MIN`
+(default 20 %) the system RAM that must stay free. To fill the card: `WORLDKIT_MAX_JOBS=6 WORLDKIT_VRAM_CAP=0.95`.
+More VRAM in use only helps while frames/minute still rise; the probe keeps the fastest count it measured.
+
+## Several shots at once
+`job.py --parallel-shots N` runs N shots side by side on the same GPU(s), each with `WORLDKIT_JOBS_PER_SHOT`
+renders (default 1) instead of the auto probe (probes would fight over VRAM). Use it when a shot's renders wait on
+the CPU (heavy animated crowds): another shot keeps the GPU busy. Each shot logs to `OUT/<mode>/<shot>/logs/run.log`.
+Mind VRAM: N shots x renders per shot x the heaviest shot's memory must fit (on an L4, 2 x 1 or 2 x 2 for most reels).
+To use several machines instead, split with `--only` (e.g. `--only A,B,C` and `--only D,E,F`) and import every
+results archive on the laptop.

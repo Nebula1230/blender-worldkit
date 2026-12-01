@@ -745,12 +745,12 @@ def hand_anchor(inst, side, name=None):
 _PENDING = []                                            # (point in the instance parent's space, instance, side)
 
 
-def rope_points(inst, along=None, sides=("Left", "Right"), body_pass=0.27):
+def rope_points(inst, along=None, sides=("Left", "Right"), body_pass=0.32):
     """Where `inst`'s hands hold a rope (its mean grips, in the space of the instance's parent), ordered along
     `along` (the rope's running direction). The hand points are remembered: build the rope through them, then
-    hook_rope(rope) ties each to its hand. body_pass: also return a point `body_pass` m beside the body (on the
-    side of the hands, at their height) so a rope running on to the next hauler passes along the hip instead of
-    through the torso (None: hands only)."""
+    hook_rope(rope) ties each to its hand. body_pass: also return a point beside the body, on the side of the
+    hands, at least `body_pass` m out (and no closer than the hands), at their height, so a rope running on to the
+    next hauler passes along the hip instead of through the torso (None: hands only)."""
     M = Matrix.LocRotScale(inst.location, inst.rotation_euler.to_quaternion(), inst.scale)
     g = grips(inst.instance_collection)
     pts = [(M @ g[s], s) for s in sides]
@@ -760,7 +760,7 @@ def rope_points(inst, along=None, sides=("Left", "Right"), body_pass=0.27):
     if body_pass:
         gx = sum(g[s].x for s in sides) / len(sides)
         gz = sum(g[s].z for s in sides) / len(sides)
-        out.append(M @ Vector((math.copysign(body_pass, gx if abs(gx) > 1e-4 else 1.0), 0.0, gz)))
+        out.append(M @ Vector((math.copysign(max(body_pass, abs(gx)), gx if abs(gx) > 1e-4 else 1.0), 0.0, gz)))
     if along is not None:
         a = Vector(along)
         out.sort(key=lambda p: p.dot(a))
