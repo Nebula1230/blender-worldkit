@@ -159,3 +159,10 @@ The first pyramid preview (Tesla T4) showed the GPU sampling ~3 s of each 12-22 
   off on meshes larger than 400 m (their displacement stays as bump); close-up patches keep it.
 
 `WORLDKIT_FREEZE=0` skips both.
+
+## No GPU idle between shots (`job.py` build pipeline)
+A shot's build runs on the CPU (minutes for a big scene) while the GPU waits. `job.py` overlaps them:
+while shot *i* renders, shot *i+1* is built in the background (`render_scene.sh --build-only`, log in
+`OUT/<shot>/logs/prebuild.log`), so only the first build keeps the GPU idle. Shot *i+1* then starts with
+"reusing scene.blend". It needs ≥ 16 GB of free RAM when it starts (`WORLDKIT_PREBUILD_MIN_GB` changes the
+threshold); otherwise that shot builds the usual way. `--no-prebuild` turns it off.

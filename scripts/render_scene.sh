@@ -2,7 +2,8 @@
 # Render any worldkit scene at full GPU throughput: build once, render with N self-balancing jobs.
 #
 #   scripts/render_scene.sh SCENE.py [--out DIR] [--quality gpu_final|gpu_fast|gpu_max|gpu_hero|gpu_preview|final|preview]
-#                           [--frames A-B] [--every N] [--jobs N|auto] [--scale PCT] [--rebuild] [--cpu] [-- scene args...]
+#                           [--frames A-B] [--every N] [--jobs N|auto] [--scale PCT] [--rebuild] [--build-only] [--cpu]
+#                           [-- scene args...]
 #
 # 1. build     SCENE.py's build(quality, args) runs ONCE → OUT/scene.blend (+ scene.json, build.log).
 #              Reused on the next run unless --rebuild (resume after a crash costs nothing).
@@ -15,13 +16,14 @@
 #              VRAM peak, missing frames. OUT/gpu_log.csv: nvidia-smi every 2 s.
 #
 # --every N    render every Nth frame only (preview stills across a shot).
+# --build-only stop after step 1 (job.py builds the next shot on the CPU while this one renders on the GPU).
 # --cpu        allow a gpu_* scene on the CPU (WORLDKIT_ALLOW_CPU=1): laptop tests, with --scale 25.
 # BLENDER=/path overrides the Blender binary; WORLDKIT_FRAME_PATTERN overrides OUT/frames/f_####.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ $# -ge 1 && "$1" != -* ]] || { sed -n 2,22p "$0"; exit 2; }
 SCENE="$(realpath "$1")"; shift
-OUT="$PWD/out/$(basename "$SCENE" .py)"; QUALITY=gpu_final; FRAMES=""; JOBS=auto; SCALE=""; REBUILD=0; EVERY=1
+OUT="$PWD/out/$(basename "$SCENE" .py)"; QUALITY=gpu_final; FRAMES=""; JOBS=auto; SCALE=""; REBUILD=0; EVERY=1; BUILD_ONLY=0
 SCENE_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -32,6 +34,7 @@ while [[ $# -gt 0 ]]; do
     --scale) SCALE="$2"; shift 2;;
     --every) EVERY="$2"; shift 2;;
     --rebuild) REBUILD=1; shift;;
+    --build-only) BUILD_ONLY=1; shift;;
     --cpu) export WORLDKIT_ALLOW_CPU=1; shift;;
     --) shift; SCENE_ARGS=("$@"); break;;
     -h|--help) sed -n 2,22p "$0"; exit 0;;
@@ -73,6 +76,7 @@ if [[ $REBUILD == 1 || ! -f "$BLEND" ]]; then
 else
   say "1/4 build: reusing $BLEND (--rebuild to rebuild)"
 fi
+[[ $BUILD_ONLY == 1 ]] && { say "build only: $BLEND ready"; exit 0; }
 read -r FS FE PATTERN < <(python3 -c "
 import json,sys; m=json.load(open(sys.argv[1])); print(m['frame_start'], m['frame_end'], m['pattern'])" "$OUT/scene.json")
 if [[ -n "$FRAMES" ]]; then FS="${FRAMES%-*}"; FE="${FRAMES#*-}"; fi

@@ -62,6 +62,13 @@ def build(scene_path, out, quality, args):
             print("CREDITS", cp, flush=True)
     except Exception as e:
         print(f"[render] credits not written ({type(e).__name__}: {e})", flush=True)
+    try:
+        from worldkit import track
+        tp = track.write(out, sc)
+        if tp:
+            print("TRACKS", tp, flush=True)
+    except Exception as e:
+        print(f"[render] tracks not written ({type(e).__name__}: {e})", flush=True)
     bpy.ops.file.make_paths_absolute()
     blend = os.path.join(out, "scene.blend")
     bpy.ops.wm.save_as_mainfile(filepath=blend, compress=False)
