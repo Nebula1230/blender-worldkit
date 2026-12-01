@@ -179,3 +179,83 @@ def material(asset_id, res="1k", scale=1.0, displacement=0.0):
         nt.links.new(d.outputs["Displacement"], nt.nodes["Material Output"].inputs["Displacement"])
         mat.displacement_method = "BOTH"
     return mat
+
+
+def maps(asset_id, res="2k"):
+    """Local paths of a texture set's maps: {"Diffuse", "Rough", "nor_gl", "Displacement"} (downloaded once)."""
+    f = files(asset_id)
+    out = {}
+    for key in ("Diffuse", "Rough", "nor_gl", "Displacement"):
+        if key in f:
+            r = res if res in f[key] else ("2k" if "2k" in f[key] else next(iter(f[key])))
+            fmt = "jpg" if "jpg" in f[key][r] else next(iter(f[key][r]))
+            url = f[key][r][fmt]["url"]
+            out[key] = _fetch(url, os.path.join(ROOT, asset_id, r, os.path.basename(url)))
+    return out
+
+
+def box_layer(nt, asset_id, tile, res="2k", tint=(1, 1, 1), tint_mix=0.0, bright=1.0, sat=1.0, rough_add=0.0,
+              nor_strength=0.8, coord=None):
+    """Texture nodes for one Poly Haven set, box-projected in object space at `tile` metres (no UVs needed).
+    Returns (color socket, roughness socket, normal socket)."""
+    N, L = nt.nodes, nt.links
+    m = maps(asset_id, res)
+    if coord is None:
+        coord = N.new("ShaderNodeTexCoord").outputs["Object"]
+    mp = N.new("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (1.0 / tile,) * 3
+    L.new(coord, mp.inputs["Vector"])
+
+    def img(key, colour):
+        n = N.new("ShaderNodeTexImage")
+        n.image = bpy.data.images.load(m[key], check_existing=True)
+        n.image.colorspace_settings.name = "sRGB" if colour else "Non-Color"
+        n.projection = "BOX"
+        n.projection_blend = 0.3
+        L.new(mp.outputs["Vector"], n.inputs["Vector"])
+        return n
+    col = img("Diffuse", True).outputs["Color"]
+    if tint_mix or bright != 1.0 or sat != 1.0:
+        mix = N.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.blend_type = "MULTIPLY"
+        mix.inputs["Factor"].default_value = tint_mix
+        L.new(col, mix.inputs[6])
+        mix.inputs[7].default_value = (*tint, 1)
+        hsv = N.new("ShaderNodeHueSaturation")
+        hsv.inputs["Value"].default_value = bright
+        hsv.inputs["Saturation"].default_value = sat
+        L.new(mix.outputs[2], hsv.inputs["Color"])
+        col = hsv.outputs["Color"]
+    rough = img("Rough", False).outputs["Color"] if "Rough" in m else None
+    if rough is not None and rough_add:
+        ad = N.new("ShaderNodeMath")
+        ad.operation = "ADD"
+        ad.use_clamp = True
+        ad.inputs[1].default_value = rough_add
+        L.new(rough, ad.inputs[0])
+        rough = ad.outputs[0]
+    nor = None
+    if "nor_gl" in m:
+        nm = N.new("ShaderNodeNormalMap")
+        nm.inputs["Strength"].default_value = nor_strength
+        L.new(img("nor_gl", False).outputs["Color"], nm.inputs["Color"])
+        nor = nm.outputs["Normal"]
+    return col, rough, nor
+
+
+def box_material(name, asset_id, tile=1.0, res="2k", **kw):
+    """A complete box-projected PBR material (for procedural meshes without UVs)."""
+    if name in bpy.data.materials:
+        return bpy.data.materials[name]
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    b = nt.nodes["Principled BSDF"]
+    col, rough, nor = box_layer(nt, asset_id, tile, res, **kw)
+    nt.links.new(col, b.inputs["Base Color"])
+    if rough is not None:
+        nt.links.new(rough, b.inputs["Roughness"])
+    if nor is not None:
+        nt.links.new(nor, b.inputs["Normal"])
+    return mat

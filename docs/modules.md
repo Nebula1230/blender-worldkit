@@ -148,3 +148,14 @@ Bounded boxes with a Principled Volume (density per metre, forward scattering, o
 
 - `gpu.require_gpu()` enables the best Cycles backend or raises; `gpu.nvidia_info()` returns card, VRAM and driver.
 - `render.py` is the in-Blender half of `scripts/render_scene.sh`: `build` imports a scene module and saves `scene.blend` (placeholders on, overwrite off) plus `scene.json`; `device` re-enables the GPU in each render job (device choice is a user preference, not saved in the `.blend`). See [gpu.md](gpu.md).
+
+## World quality modules (any scene)
+
+| Module | Use | Notes |
+|---|---|---|
+| `worldkit.sky` | `sky.apply(scene, sun_az, sun_el, mood="golden_hour")` | A photographed Poly Haven sky (CC0, real clouds) lights the scene. The sun is found in the photo, the sky is turned so it sits at `sun_az`, and its strength is calibrated to the shot's sun irradiance. Moods: golden_hour, dawn, morning, noon, clear_noon, dusk, overcast. The chosen sky is the one whose sun elevation is closest to `sun_el`; skies whose sun is hidden by cloud are avoided. Analyses are cached in `data/polyhaven/_sky_sun.json`. |
+| `worldkit.terrain` | `T = Terrain(base, seed)`; `T.keep_flat(...)`, `T.quarry`, `T.outcrops`, `T.wadi`, `T.dunes`, `T.mounds`, `T.roughness`; `T.height(x, y)`; `T.build(name, area, cell, fine, fine_cell, materials, classify)` | Landforms fade out in keep-flat zones (`falloff` m), so anything built at a fixed height stays on the ground. The mesh is static (fine grid where the cameras fly, coarse beyond, with a skirt at the seam), so nothing is re-tessellated per frame. |
+| `worldkit.biome` | `col, kinds = biome.library()`; `biome.grove(area, n, kinds, mix)`; `biome.cover(fields, {mat_index: kind}, kinds, roi)` | Date palms, acacias, sycamore figs, papyrus, and crop patches (green and ripe wheat, young shoots, flax), each seeded so every variant differs. Bark is a Poly Haven scan. Placed with `instancing`. |
+| `worldkit.instancing` | `variants(name, objs)`, `place(name, col, pts)`, `place_cells(name, col, pts, cell)` | Geometry-nodes instances picked by index from per-point attributes (`rot`/`scl`/`idx`): hundreds of thousands of copies for almost no memory. |
+| `worldkit.assets` | `search(q)`, `model(uid, height=..., max_polys=...)`, `credit(text)`, `write_credits(out)` | Human-made Sketchfab models (CC0 / CC BY only). Anything tagged or described as AI-generated is refused. Downloads need `SKETCHFAB_API_TOKEN` in the environment. Every asset is recorded, and `render.py build` writes `OUT/CREDITS.md`: the CC BY lines go in the caption. |
+| `worldkit.gpu.freeze_for_gpu` | run by `render.py build` for gpu_* presets | Turns camera-culled scatter into fixed instances and switches adaptive subdivision off on meshes larger than 400 m, so no per-frame CPU work leaves the GPU idle. |
