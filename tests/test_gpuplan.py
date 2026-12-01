@@ -226,6 +226,19 @@ FAKE = r'''#!/usr/bin/env python3
 import fcntl, json, os, sys, time
 st = os.environ["FAKE_STATE"]
 a = sys.argv[1:]
+def gate(kind):
+    """Wait until calls.log has a line starting with each of $FAKE_GATE_<kind> ("A|B": both) (orders events without
+    wall-clock timing)."""
+    pat = os.environ.get("FAKE_GATE_" + kind)
+    t0 = time.time()
+    while pat and time.time() - t0 < 120:
+        p = os.path.join(st, "calls.log")
+        lines = open(p).read().splitlines() if os.path.exists(p) else []
+        if all(any(line.startswith(q) for line in lines) for q in pat.split("|")):
+            return
+        time.sleep(0.05)
+    if pat:
+        log("GATE_TIMEOUT", kind)
 def log(*x):
     with open(os.path.join(st, "calls.log"), "a") as fh:
         fh.write(" ".join(str(v) for v in x) + "\n")
@@ -256,12 +269,14 @@ if a[:1] == ["--task"]:                       # a GPU side task (TRELLIS, foley.
     locked(lambda: save(dict(table(), **{me: {"card": card, "mb": mb, "shot": name, "t": time.time(), "util": 60}})))
     log("TSTART", name, card, time.time())
     time.sleep(secs)
-    locked(lambda: save({k: v for k, v in table().items() if k != me}))
+    gate("TASK_" + name)
     log("TEND", name, card, time.time())
+    locked(lambda: save({k: v for k, v in table().items() if k != me}))
     sys.exit(0)
 if tail[:1] == ["build"]:
     scene, out, quality, sargs = tail[1], tail[2], tail[3], tail[4:]
     time.sleep(float(os.environ.get("FAKE_BUILD_S", "0.3")))
+    gate("BUILD")
     os.makedirs(os.path.join(out, "frames"), exist_ok=True)
     sys.path.insert(0, os.environ["FAKE_REPO"] + "/scripts")
     import buildkey
@@ -317,8 +332,9 @@ for f in range(s, e + 1, j):
         break
     open(p, "w").write("png")
     print(f"Saved: '{p}'", flush=True)
-locked(lambda: save({k: v for k, v in table().items() if k != me}))
+gate("RENDER_END")
 log("END", shot, card, time.time(), me)
+locked(lambda: save({k: v for k, v in table().items() if k != me}))
 sys.exit(rc)
 '''
 
@@ -520,30 +536,57 @@ def test_task_card_and_idle_meter():
 
 
 def test_fake_gpu_tasks_fill_idle_windows_only(fake):
+    """Ordered by events (calls.log order), not wall time: the fake build waits until 'small' has started, 'small'
+    runs until the renders have started, and the renders finish only after 'small' ended. So there is an idle window
+    (the build, until 'small' keeps the GPU busy), a window where 'medium' fits in memory but the GPU is busy (the
+    renders), and the end of the run. A running task counts as GPU load (60 %), so tasks do not pile up."""
     fb = str(fake.tmp / "fakeblender")
     (fake.tmp / "queue.d").mkdir()
-    (fake.tmp / "queue.d" / "extra.json").write_text(json.dumps({"cmd": f"{fb} --task extra 1024 0.3", "vram_gb": 1}))
-    tasks = [{"id": "small", "cmd": f"{fb} --task small 4096 1.0 oom_once", "vram_gb": 4, "priority": 2},
-             {"id": "medium", "cmd": f"{fb} --task medium 4096 0.5", "vram_gb": 4, "priority": 1},
-             {"id": "huge", "cmd": f"{fb} --task huge 20000 0.3", "vram_gb": 19.5},
+    (fake.tmp / "queue.d" / "extra.json").write_text(json.dumps({"cmd": f"{fb} --task extra 1024 0.2", "vram_gb": 1}))
+    tasks = [{"id": "small", "cmd": f"{fb} --task small 4096 0.2 oom_once", "vram_gb": 4, "priority": 2},
+             {"id": "medium", "cmd": f"{fb} --task medium 4096 0.2", "vram_gb": 4, "priority": 1},
+             {"id": "huge", "cmd": f"{fb} --task huge 19968 0.2", "vram_gb": 19.5},
              {"id": "after_huge", "cmd": f"{fb} --task after_huge 1024 0.2", "vram_gb": 1, "after": "huge"},
              {"id": "toobig", "cmd": f"{fb} --task toobig 1024 0.2", "vram_gb": 40}]
-    r, calls = fake([{"id": "S1"}, {"id": "S2"}], "--parallel-shots", "1", "--queue", f"{fb} --task cli 2048 0.3",
-                    est={"S1": 3000, "S2": 3000}, frames=8, manifest_extra={"gpu_tasks": tasks},
-                    env_extra={"FAKE_BUILD_S": "1.5", "FAKE_FRAME_S": "0.3", "WORLDKIT_PROBE": "0",
-                               "WORLDKIT_TASK_IDLE_S": "0.4", "WORLDKIT_TASK_VRAM_GB": "2"})
+    r, calls = fake([{"id": "S1"}], "--queue", f"{fb} --task cli 2048 0.2",
+                    est={"S1": 3000}, frames=8, manifest_extra={"gpu_tasks": tasks},
+                    env_extra={"FAKE_BUILD_S": "0", "FAKE_FRAME_S": "0.05", "WORLDKIT_PROBE": "0",
+                               "WORLDKIT_TASK_IDLE_S": "0.4", "WORLDKIT_TASK_VRAM_GB": "2",
+                               "FAKE_GATE_BUILD": "TSTART small", "FAKE_GATE_TASK_small": "START S1",
+                               "FAKE_GATE_RENDER_END": "TEND small"})
     assert r.returncode == 0, r.stdout + r.stderr
-    rs = renders(calls)
-    starts = {p[1]: float(p[3]) for p in (c.split() for c in calls) if p[0] == "TSTART"}
-    for name, t in starts.items():                               # only while no render runs (GPU idle)
-        assert not any(a < t < b for a, b in rs), (name, t, rs)
-    first_render, last_render = min(a for a, _ in rs), max(b for _, b in rs)
-    toom = [float(c.split()[2]) for c in calls if c.startswith("TOOM small")]
-    assert toom and toom[0] < first_render                       # first try during the first build (GPU idle)
-    assert starts["medium"] > last_render                        # 8 GB of tasks would block the 4 renders
-    assert starts["huge"] > last_render and starts["after_huge"] > starts["huge"]
-    for s in ("S1", "S2"):                                       # the renders were never squeezed
-        assert "Parallel jobs: 4" in (fake.tmp / "out" / "final" / s / "REPORT.md").read_text()
+    assert not [c for c in calls if c.startswith("GATE_TIMEOUT")], calls   # every window really happened
+
+    def first(prefix):
+        return next(i for i, c in enumerate(calls) if c.startswith(prefix))
+
+    def last(prefix):
+        return max(i for i, c in enumerate(calls) if c.startswith(prefix))
+    build, first_render, last_render = first("BUILD S1"), first("START S1"), last("END S1")
+    # idle window: the first try (out of memory) and its retry both ran while the shot was still building
+    assert first("TOOM small") < first("TSTART small") < build < first_render
+    for t in ("medium", "cli", "extra", "huge"):              # nothing else started while small or renders ran
+        assert first("TSTART " + t) > last_render
+    # busy window: 'small' ended while the renders ran, so 'medium' fitted in memory, yet it waited for the end
+    assert first_render < first("TEND small") < last_render < first("TSTART medium")
+    assert last_render < first("TSTART huge") < first("TEND huge") < first("TSTART after_huge")
+    # renders first: while renders were pending, running tasks never held more than budget - 4 renders
+    budget = 23034 - max(1536, 0.1 * 23034)
+    limit = budget - 4 * 3000 * 1.15
+    held, mb = {}, {"small": 4096, "medium": 4096, "cli": 2048, "extra": 1024, "huge": 19968, "after_huge": 1024}
+    medium_fitted_while_busy = False
+    for i, c in enumerate(calls[:last_render]):
+        p = c.split()
+        if p[0] == "TSTART":
+            held[p[1]] = mb[p[1]]
+        elif p[0] == "TEND":
+            held.pop(p[1], None)
+        assert sum(held.values()) <= limit, (c, held)
+        if i > first_render and sum(held.values()) + mb["medium"] <= limit:
+            medium_fitted_while_busy = True
+    assert medium_fitted_while_busy                           # so 'medium' waited because the GPU was busy
+    assert "Parallel jobs: 4" in (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
+    assert sum(1 for c in calls if c.startswith("START S1")) == 4             # the renders were never squeezed
     rep = report(fake)
     assert "## GPU tasks" in rep
     assert re.search(r"\| small \| manifest \| 4 GB \| 0 \| ok after a retry", rep)
