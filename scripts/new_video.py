@@ -3,6 +3,8 @@
 
     python3 scripts/new_video.py alien                       # ./alien, 6 shots of 5 s at 30 fps
     python3 scripts/new_video.py alien --shots 8 --seconds 4 --fps 30 --dir /teamspace/studios/this_studio
+    python3 scripts/new_video.py nile --template reel --shots 10 --seconds 7   # a reel: worldkit.shot project,
+                                                       # SCENARIO.md, job.json (+ bundle), reel.json (post spec)
 
 Creates:
     alien/
@@ -118,8 +120,54 @@ As a Lightning AI Job: `cd {folder} && WORLDKIT_OUT_ROOT=/teamspace/studios/this
 """
 
 
+TEMPLATES = os.path.join(REPO, "scripts", "templates")
+
+
+def reel_spec(name, spans, fps):
+    """The post-production spec (post/reelcut.py, overlay, music): one voice line and title per shot to edit."""
+    ids = list(spans)
+    return {"name": name, "fps": fps, "out_dir": f"out/{name}/post", "frames": "{seg}/frames/f_*.png",
+            "narrator": {"voice": "bm_george", "lang": "en-gb"},
+            "segments": [{"seg": k, "span": list(spans[k]), "out": {"type": "cut"}} for k in ids],
+            "shots": [{"id": k.lower(), "seg": k, "dur": round(spans[k][1] - spans[k][0], 3),
+                       "voice": [0.2, f"Voice line for shot {k}."], "text": f"SHOT {k}"} for k in ids],
+            "overlay": {}, "music": {}}
+
+
+def make_reel(a, folder):
+    """--template reel: one worldkit.shot project (scene.py), SCENARIO.md, job.json (+ bundle), reel.json."""
+    from string import Template
+    ids = [string.ascii_uppercase[i] for i in range(a.shots)]
+    spans = {sid: (round(i * a.seconds, 3), round((i + 1) * a.seconds, 3)) for i, sid in enumerate(ids)}
+    dur = a.shots * a.seconds
+    sub = dict(NAME=a.name, FPS=a.fps, REPO=REPO, N=a.shots, DUR=f"{dur:g}",
+               SPANS="{" + ", ".join(f'"{k}": ({v[0]}, {v[1]})' for k, v in spans.items()) + "}",
+               ROWS="\n".join(f"| {i + 1} | {spans[k][0]:g}-{spans[k][1]:g} s | | | | | | | |" for i, k in enumerate(ids)))
+    for fn in ("scene.py", "SCENARIO.md", "README.md"):
+        with open(os.path.join(TEMPLATES, "reel", fn)) as fh:
+            text = Template(fh.read()).safe_substitute(sub)
+        with open(os.path.join(folder, fn), "w") as fh:
+            fh.write(text)
+    shots = [{"id": k, "scene": "scene.py", "args": ["--seg", k],
+              "frames": f"{round(spans[k][0] * a.fps)}-{round(spans[k][1] * a.fps) - 1}"} for k in ids]
+    manifest = {"name": a.name, "type": f"reel, {a.shots} shots, {dur:g} s", "out": f"out/{a.name}",
+                "quality": {"preview": "gpu_preview", "final": "gpu_final"},
+                "preview_every": max(1, int(a.seconds * a.fps) // 3), "shots": shots,
+                "bundle": {"root": ".", "prefix": a.name, "out": f"out_build/{a.name}_gpu_bundle.tar.gz",
+                           "files": ["scene.py", "job.json", "reel.json", "*.py"], "dirs": [], "licensed": {}, "private": [],
+                           "exclude": ["*/__pycache__/*", "*.blend1"]}}
+    with open(os.path.join(folder, "job.json"), "w") as fh:
+        json.dump(manifest, fh, indent=1)
+    with open(os.path.join(folder, "reel.json"), "w") as fh:
+        json.dump(reel_spec(a.name, spans, a.fps), fh, indent=1)
+    print(f"created {folder}: SCENARIO.md, scene.py ({a.shots} shots), job.json, reel.json, README.md")
+    print(f"next: write SCENARIO.md, then fill scene.py; build check: see README.md")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Start a new video: shot scenes + job manifest.")
+    ap.add_argument("--template", choices=("shots", "reel"), default="shots",
+                    help="shots: one scene file per shot (default); reel: one worldkit.shot project + scenario + post spec")
     ap.add_argument("name")
     ap.add_argument("--shots", type=int, default=6)
     ap.add_argument("--seconds", type=float, default=5.0, help="seconds per shot")
@@ -134,6 +182,9 @@ def main():
         sys.exit(f"{folder}/job.json exists (use --force to overwrite)")
     if os.path.commonpath([folder, REPO]) == REPO:
         print("note: this folder is inside the blender-worldkit repo, which is public; prefer --dir outside it")
+    if a.template == "reel":
+        os.makedirs(folder, exist_ok=True)
+        return make_reel(a, folder)
     os.makedirs(os.path.join(folder, "shots"), exist_ok=True)
     per = int(round(a.seconds * a.fps))
     shots = []

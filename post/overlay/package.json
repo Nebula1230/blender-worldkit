@@ -1,0 +1,10 @@
+{
+  "name": "worldkit-reel-overlay",
+  "private": true,
+  "description": "Text layer for reels (post/overlay/overlay.mjs): puppeteer-core drives a local Chrome; Inter from @fontsource",
+  "type": "module",
+  "dependencies": {
+    "@fontsource/inter": "5.1.0",
+    "puppeteer-core": "23.11.1"
+  }
+}

@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Rendered GPU frames -> finished reel, in one resumable command driven by the reel spec.
+
+    pipeline.py FRAMES_ROOT [--spec reel.json] [--step N] [--from STEP] [--only a,b] [--skip a,b] [--force a,b|all]
+                [--jobs 4] [--list] [--dry-run]
+
+FRAMES_ROOT holds the GPU output, one folder per segment: FRAMES_ROOT/<seg>/frames/f_####.png (+ <seg>/tracks.json).
+Steps, in order (OUT is the spec's out_dir, or $REEL_OUT):
+  timeline  reelcut.py timeline                       -> OUT/timeline.json
+  voice     reelcut.py voice   (Kokoro)               -> OUT/voice_track.wav, OUT/voice_lines.json
+  music     music.py           (spec "music")         -> OUT/music_pad.wav
+  measure   reelpost.py measure (shot match)          -> OUT/grade.json   (kept once it exists: it holds hand edits)
+  render    reelpost.py render --step N (RIFE if N=2) -> OUT/graded/<seg>.mp4   (only segments whose input changed)
+  tracks    reelcut.py tracks                         -> OUT/tracks/<seg>.json
+  overlay   node overlay/overlay.mjs                  -> OUT/overlay/o_####.png
+  edit      reelcut.py edit --clips OUT/graded        -> OUT/film.mp4
+  final     reelcut.py final                          -> OUT/<name>.mp4
+
+Resumable: every step records a fingerprint of its inputs in OUT/pipeline.json and is skipped when the fingerprint
+and its outputs are unchanged. --force re-runs steps anyway; --from STEP forces that step and every later one;
+--only / --skip select steps. --step (else spec grade.step, else 1) is the frame step the GPU rendered with.
+Spec "grade": {"step": 2, "measure": [extra reelpost measure args], "render": [extra reelpost render args]}.
+"""
+import argparse
+import glob
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from reelspec import Spec  # noqa: E402
+
+STEPS = ["timeline", "voice", "music", "measure", "render", "tracks", "overlay", "edit", "final"]
+
+
+def fp(*parts):
+    h = hashlib.sha1()
+    for p in parts:
+        h.update(json.dumps(p, sort_keys=True, default=str).encode())
+    return h.hexdigest()[:16]
+
+
+def file_fp(*paths):
+    """(size, mtime) of files (missing -> None): cheap change detection."""
+    out = []
+    for p in paths:
+        try:
+            st = os.stat(p)
+            out.append([os.path.basename(p), st.st_size, int(st.st_mtime)])
+        except OSError:
+            out.append([os.path.basename(p), None])
+    return out
+
+
+def jload(p, default=None):
+    try:
+        return json.load(open(p))
+    except (OSError, ValueError):
+        return default
+
+
+class Pipeline:
+    def __init__(self, a):
+        self.a = a
+        self.S = Spec(a.spec)
+        S = self.S
+        self.frames = os.path.abspath(a.frames_root)
+        self.G = S.d.get("grade", {})
+        self.step = a.step or self.G.get("step", 1)
+        self.state_path = S.o("pipeline.json")
+        os.makedirs(S.out, exist_ok=True)
+        self.state = jload(self.state_path, {})
+        self.env = S.env()
+        self.py = sys.executable
+        self.node = os.environ.get("REEL_NODE", "node")
+
+    # ------------------------------------------------------------------ helpers
+    def run(self, cmd):
+        print("+", " ".join(os.path.basename(c) if i < 2 else c for i, c in enumerate(cmd)), flush=True)
+        if not self.a.dry_run:
+            subprocess.run(cmd, check=True, env=self.env)
+
+    def reelcut(self, *args):
+        self.run([self.py, os.path.join(HERE, "reelcut.py"), *args, "--spec", self.S.path])
+
+    def reelpost(self, *args):
+        self.run([self.py, os.path.join(HERE, "reelpost.py"), *args])
+
+    def seg_frames(self, seg):
+        return sorted(glob.glob(os.path.join(self.frames, self.S.frames.format(seg=seg))))
+
+    def seg_fp(self, seg):
+        f = self.seg_frames(seg)
+        return [len(f), file_fp(f[0], f[-1]) if f else None, int(max(os.path.getmtime(x) for x in f)) if f else None]
+
+    def sec(self, key):
+        return self.S.d.get(key, {})
+
+    # ------------------------------------------------------------------ steps: (fingerprint, outputs, action)
+    def tl(self):
+        return jload(self.S.o("timeline.json"), {})
+
+    def plan_timeline(self):
+        d = self.S.d
+        return (fp(d["shots"], d["segments"], d.get("fps"), self.S.voice.get("gap")), [self.S.o("timeline.json")],
+                lambda: self.reelcut("timeline"))
+
+    def plan_voice(self):
+        return (fp(self.tl().get("voice"), self.S.voice), [self.S.o("voice_track.wav"), self.S.o("voice_lines.json")],
+                lambda: self.reelcut("voice"))
+
+    def plan_music(self):
+        t = self.tl()
+        return (fp(t.get("starts"), t.get("total"), self.sec("music")), [self.S.o("music_pad.wav")],
+                lambda: self.run([self.py, os.path.join(HERE, "music.py"), "--spec", self.S.path]))
+
+    def segs(self):
+        return [s["seg"] for s in self.S.segs]
+
+    def check_frames(self):
+        missing = [s for s in self.segs() if not self.seg_frames(s)]
+        if missing:
+            sys.exit(f"no frames for segment(s) {missing}: expected {os.path.join(self.frames, self.S.frames)}")
+
+    def plan_measure(self):
+        g = self.S.o("grade.json")
+        # once grade.json exists it is kept (it holds hand edits): re-measure with --force measure
+        return ("measured" if os.path.exists(g) else "missing", [g],
+                lambda: (self.check_frames(), self.reelpost("measure", self.frames, "--json", g, "--shots", ",".join(self.segs()),
+                                                            *self.G.get("measure", []))))
+
+    def render_fps(self):
+        g = self.S.o("grade.json")
+        return {s: fp(self.seg_fp(s), file_fp(g), self.step, self.S.size, self.G.get("render", [])) for s in self.segs()}
+
+    def plan_render(self):
+        want = self.render_fps()
+        done = self.state.get("render_segs", {})
+        outs = [self.S.o("graded", s + ".mp4") for s in self.segs()]
+        force = self.forced("render")
+        todo = [s for s in self.segs() if force or done.get(s) != want[s] or not os.path.exists(self.S.o("graded", s + ".mp4"))]
+
+        def act():
+            self.check_frames()
+            if not todo:
+                return
+            self.reelpost("render", self.frames, self.S.o("graded"), "--json", self.S.o("grade.json"), "--shots", ",".join(todo),
+                          "--step", str(self.step), "--fps", str(self.S.fps), "--size", "x".join(map(str, self.S.size)),
+                          *self.G.get("render", []))
+            if not self.a.dry_run:
+                self.state["render_segs"] = {**done, **{s: want[s] for s in todo}}
+        return (fp(want), outs, act)
+
+    def plan_tracks(self):
+        src = [os.path.join(self.frames, s, "tracks.json") for s in self.segs()]
+        return (fp(file_fp(*src)), [self.S.o("tracks")], lambda: self.reelcut("tracks", self.frames))
+
+    def plan_overlay(self):
+        S = self.S
+        tracks = sorted(glob.glob(S.o("tracks", "*.json")))
+        n = len(self.tl().get("frames", []))
+        outs = [S.o("overlay", f"o_{i + 1:04d}.png") for i in (0, n - 1)] if n else [S.o("overlay")]
+        key = fp(file_fp(S.o("timeline.json"), S.o("voice_lines.json"), *tracks), self.sec("overlay"), S.size,
+                 file_fp(os.path.join(HERE, "overlay", "overlay.html"), os.path.join(HERE, "overlay", "overlay.mjs")))
+
+        def act():
+            if not os.path.isdir(os.path.join(HERE, "overlay", "node_modules")):
+                sys.exit(f"overlay: run `npm install` in {os.path.join(HERE, 'overlay')} first")
+            if self.state.get("overlay") != key and not self.a.dry_run:      # inputs changed: drop the old layer
+                for p in glob.glob(S.o("overlay", "o_*.png")):
+                    os.remove(p)
+            self.run([self.node, os.path.join(HERE, "overlay", "overlay.mjs"), "--spec", S.path, "--missing", "--jobs", str(self.a.jobs)])
+        complete = n and len(glob.glob(S.o("overlay", "o_*.png"))) >= n
+        return (key if complete else key + "-incomplete", outs, act)
+
+    def plan_edit(self):
+        clips = [self.S.o("graded", s + ".mp4") for s in self.segs()]
+        return (fp(file_fp(*clips), self.S.d["segments"], self.sec("edit"), self.S.fps), [self.S.o("film.mp4")],
+                lambda: self.reelcut("edit", "--clips", self.S.o("graded"), "--out", self.S.o("film.mp4")))
+
+    def plan_final(self):
+        S = self.S
+        out = S.o(S.name + ".mp4")
+        return (fp(file_fp(S.o("film.mp4"), S.o("voice_track.wav"), S.o("music_pad.wav")), self.state.get("overlay"),
+                   self.sec("mix")), [out], lambda: self.reelcut("final", "--film", S.o("film.mp4"), "--out", out))
+
+    # ------------------------------------------------------------------ driver
+    def forced(self, step):
+        f = self.a.force or []
+        return "all" in f or step in f or (self.a.from_ and STEPS.index(step) >= STEPS.index(self.a.from_))
+
+    def selected(self):
+        sel = [s for s in STEPS if (not self.a.only or s in self.a.only) and s not in (self.a.skip or [])]
+        return sel
+
+    def go(self):
+        sel = self.selected()
+        t00 = time.time()
+        for step in STEPS:
+            if step not in sel:
+                print(f"[{step}] skipped (--only/--skip)")
+                continue
+            key, outs, act = getattr(self, "plan_" + step)()
+            fresh = self.state.get(step) == key and all(os.path.exists(o) for o in outs)
+            if fresh and not self.forced(step):
+                print(f"[{step}] up to date")
+                continue
+            if self.a.list:
+                print(f"[{step}] would run")
+                continue
+            print(f"[{step}] running", flush=True)
+            t0 = time.time()
+            try:
+                act()
+            except subprocess.CalledProcessError as e:
+                json.dump(self.state, open(self.state_path, "w"), indent=1)
+                sys.exit(f"[{step}] failed (exit {e.returncode}); fix it and re-run: finished steps are kept")
+            if not self.a.dry_run:
+                # re-plan after the step: its key then describes the inputs as they are now (outputs it made included)
+                self.state[step] = getattr(self, "plan_" + step)()[0]
+                json.dump(self.state, open(self.state_path, "w"), indent=1)
+            print(f"[{step}] done in {time.time() - t0:.0f}s", flush=True)
+        if not self.a.list:
+            print(f"pipeline: {time.time() - t00:.0f}s -> {self.S.o(self.S.name + '.mp4')}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("frames_root", help="GPU output: <root>/<seg>/frames/f_####.png (layout = spec 'frames')")
+    ap.add_argument("--spec", help="reel.json (default: $REEL_SPEC)")
+    ap.add_argument("--step", type=int, help="frame step of the GPU render (2 = every 2nd frame, RIFE fills in)")
+    ap.add_argument("--from", dest="from_", choices=STEPS, help="re-run this step and every later one")
+    ap.add_argument("--only", type=lambda s: s.split(","), help=f"comma list of steps ({','.join(STEPS)})")
+    ap.add_argument("--skip", type=lambda s: s.split(","), help="comma list of steps to leave out")
+    ap.add_argument("--force", type=lambda s: s.split(","), help="comma list of steps to re-run, or 'all'")
+    ap.add_argument("--jobs", type=int, default=4, help="parallel browser pages for the overlay")
+    ap.add_argument("--list", action="store_true", help="show which steps would run, run nothing")
+    ap.add_argument("--dry-run", action="store_true", help="print the commands without running them")
+    a = ap.parse_args()
+    for k in ("only", "skip", "force"):
+        bad = [s for s in (getattr(a, k) or []) if s not in STEPS + ["all"]]
+        if bad:
+            sys.exit(f"--{k}: unknown step(s) {bad} (steps: {', '.join(STEPS)})")
+    Pipeline(a).go()
+
+
+if __name__ == "__main__":
+    main()

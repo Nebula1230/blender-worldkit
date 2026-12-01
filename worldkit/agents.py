@@ -1,0 +1,1090 @@
+"""Animated agents: everybody moves (real motion capture), nobody is a statue, and a crowd costs its library.
+
+A library of *agents* (distinct bodies x roles x time offsets) is built once, cached in a .blend and shown
+through collection instances: Cycles shares one deformed mesh per agent, so hundreds of people cost about as
+much as the library. The module is generic: the era's look (skin, hair, clothes, cloth sway, hand tools) is a
+*costume* plugin (e.g. worldkit.kits.egypt_ok.costume) and the roles are data.
+
+    from worldkit import agents as AG
+    ROLES = {
+        "walk":  dict(clip="07_01", walker=True, bodies="workers"),
+        "talk":  dict(clip="18_08"),
+        "pry":   dict(clip=("trim", "62_02", 50, 225), bodies="workers", grip=("Right",),
+                      props=[dict(mesh="lever", mode="lever", hand="Right", key="pry")]),
+        "mason": dict(clip=("layer", "23_03", 90, ("trim", "62_10", 40, 480), ["LowerBack"]), grip=("Right", "Left"),
+                      props=[dict(mesh="chisel", mode="work", hand="Left"), dict(mesh="mallet", mode="strike", hand="Right")]),
+        "haul":  dict(fbx="/path/to/Pulling A Rope.fbx", frames=range(145, 230), phases=4, yaw=0.0,
+                      speed=(0.95, 1.05), offsets=(17, 21, 5)),          # a Mixamo rope role
+    }
+    BODIES = [dict(age=0.46, muscle=0.85, weight=0.40, height=0.45, proportions=0.70, brow=3,
+                   race=dict(asian=0.1, caucasian=0.3, african=0.6)), ...]   # + any keys the costume reads
+    AG.load_or_build(ROLES, BODIES, costume="worldkit.kits.egypt_ok.costume", cache=CACHE_DIR, version="v1",
+                     groups={"workers": [0, 1, 2]}, rope_bodies=BODIES[:3])
+    AG.person("walk", (x, y, 0), facing)             # facing 0 = +Y; walkers travel along it over `frames`
+    AG.person("haul", (x, y, 0), facing)             # rope roles: same call, their yaw comes from the table
+    AG.install(people_module, {"walk": ("walk",), "talk": ("talk",)}, frames=(f0, f1), joints={...})
+
+Roles (the dict values; every key optional except clip / fbx):
+    clip      motion recipe, CMU clips through worldkit.mocap (cmu_mb rig):
+                "07_01"                                    a CMU id (searched in `clips` dirs) or a .bvh path
+                ("trim", recipe, a, b)                     frames [a, b)
+                ("layer", base, frame, over, bones[, mode]) base held at `frame`, `bones` moving like `over`
+                ("aim", recipe, dirs[, ref])               bones held in a direction relative to `ref`;
+                                                           dirs: {bone: (fwd, left, up)}, callable(clip) or a
+                                                           name in AIM ("shoulder": load on the right shoulder)
+    fbx       instead of clip: a Mixamo FBX (path passed in, never shipped) retargeted onto Mixamo-rigged bodies
+              built from `rope_bodies`; frames = the source frames to bake (one cycle)
+    walker    True: the instance travels forward at the clip's speed     bodies  group name or [indices] (all)
+    phases    time offsets per body (3)          speed   playback-rate jitter range ((0.93, 1.07))
+    offsets   None: random phases, or (base, per phase, per body) frames (deterministic, rope crews)
+    yaw       instance turn added to `facing` (pi: MPFB characters face -Y)
+    grip      hands whose fingers close around a handle (("Right", "Left")), grip_amount (1.25)
+    props     hand props, in attach order: dict(mesh=<costume prop name>, mode=..., hand="Right"|"Left", key=...)
+              modes: work (tool tip tracks a point under the hand: chisel, writes col[key+"_tip"]),
+                     strike (mallet hitting the top of the other hand's work tool, col["strike_gap"]),
+                     lever (pole on a fulcrum ahead, tip near the ground, col[key+"_tip"]), pen (brush),
+                     staff (upright, down to the ground), upright (pot held level), shoulder (sack), head (jar)
+              cmu_mb rig only (hand frames use its finger bones).
+
+Costume plugin (module, object or dotted module name; imported only when the library is built; every hook
+optional; `body` is a dict: rig, mesh, parts, spec, name, seed, dom, hv, center, eye_z, kd, gname):
+    skin(name, spec) -> material           prepare(body) (vertex masks for the skin shader...)
+    head(body) -> object | None            hair / headcloth / wig, joined with the eyes, brows and lashes
+    dress(body) -> dict(skirt=[bone names], colliders=[(bone_a, bone_b, radius)], clothes=[objects])
+    bake(body, rig, action, frames, walker) -> {"max_swing", "max_depth"} | None   (baked cloth sway)
+    prop_mesh(name, length=None) -> mesh
+Without a costume the bodies get a plain skin and no clothes, heads or props.
+
+Placement: an instance never shows the same body as anyone placed within 2 m (same parent) nor as the last
+few people placed (the no-twins rule). POOL caps the distinct agents used per role (None = all).
+"""
+import importlib
+import math
+import os
+import random
+import time
+
+import bmesh
+import bpy
+from mathutils import Matrix, Quaternion, Vector, kdtree
+
+from . import config
+
+LIB = {}                                                 # role -> [collection]; filled in place, never rebound
+STATS = {}
+CONFIG = {"roles": {}, "aliases": {}, "frames": 2300}
+POOL = None                                              # max distinct agents per role in a shot (None = all)
+PREFIX = "AG_"                                           # library collections
+INST = "ag_"                                             # instance empties
+
+# MakeHuman face targets (pairs: one side is picked) and head shapes, for distinct faces
+FACE = [("nose-scale-horiz-incr", "nose-scale-horiz-decr"), ("nose-hump-incr", "nose-hump-decr"),
+        ("nose-point-width-incr", "nose-point-width-decr"), ("nose-flaring-incr", "nose-flaring-decr"),
+        ("nose-scale-vert-incr", "nose-scale-vert-decr"), ("chin-prominent-incr", "chin-prominent-decr"),
+        ("chin-width-incr", "chin-width-decr"), ("mouth-scale-horiz-incr", "mouth-scale-horiz-decr"),
+        ("mouth-lowerlip-volume-incr", "mouth-lowerlip-volume-decr"), ("mouth-upperlip-volume-incr", "mouth-upperlip-volume-decr"),
+        ("forehead-scale-vert-incr", "forehead-scale-vert-decr"), ("head-fat-incr", "head-fat-decr"),
+        ("head-scale-horiz-incr", "head-scale-horiz-decr"), ("eyebrows-trans-down", "eyebrows-trans-up"),
+        (("l-cheek-bones-incr", "r-cheek-bones-incr"), ("l-cheek-bones-decr", "r-cheek-bones-decr")),
+        (("l-ear-scale-incr", "r-ear-scale-incr"), ("l-ear-scale-decr", "r-ear-scale-decr"))]
+HEAD_SHAPES = ("head-oval", "head-round", "head-square", "head-rectangular", "head-triangular", "head-diamond")
+
+
+def log(*a):
+    print("AGENTS", *a, flush=True)
+
+
+def _hide(o, hidden=True):
+    o.hide_render = o.hide_viewport = hidden
+
+
+# ---------------------------------------------------------------- MPFB
+_MPFB = {}
+
+
+def mpfb():
+    """MPFB services: dict(HS=HumanService, AS=AssetService, TS=TargetService) (the add-on is enabled once)."""
+    if not _MPFB:
+        mod = config.ext_module("mpfb")
+        if mod not in bpy.context.preferences.addons:
+            import addon_utils
+            addon_utils.enable(mod, default_set=True)
+        _MPFB.update(HS=importlib.import_module(mod + ".services.humanservice").HumanService,
+                     AS=importlib.import_module(mod + ".services.assetservice").AssetService,
+                     TS=importlib.import_module(mod + ".services.targetservice").TargetService)
+    return _MPFB
+
+
+# ---------------------------------------------------------------- shader helpers (for costume plugins)
+def new_mat(name):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    return m, m.node_tree, m.node_tree.nodes["Principled BSDF"]
+
+
+def node(nt, kind, **props):
+    nd = nt.nodes.new(kind)
+    for k, v in props.items():
+        setattr(nd, k, v)
+    return nd
+
+
+def sock(nd, name, kind=None, out=False):
+    socks = nd.outputs if out else nd.inputs
+    for s in socks:
+        if s.name == name and (kind is None or s.type == kind) and s.enabled:
+            return s
+    for s in socks:
+        if s.name == name and (kind is None or s.type == kind):
+            return s
+    raise KeyError(name)
+
+
+def mix(nt, a, b, fac, blend="MIX"):
+    """Colour mix node: inputs may be sockets or constants. Returns the result socket."""
+    nd = node(nt, "ShaderNodeMix", data_type="RGBA", blend_type=blend)
+    for s, val in ((sock(nd, "Factor", "VALUE"), fac), (sock(nd, "A", "RGBA"), a), (sock(nd, "B", "RGBA"), b)):
+        if isinstance(val, bpy.types.NodeSocket):
+            nt.links.new(val, s)
+        else:
+            s.default_value = val if not isinstance(val, tuple) or len(val) == 4 else (*val, 1.0)
+    return sock(nd, "Result", "RGBA", out=True)
+
+
+def fmath(nt, op, a, b=None, c=None, clamp=False):
+    """Math node `op` on sockets or constants. Returns the output socket."""
+    nd = node(nt, "ShaderNodeMath", operation=op, use_clamp=clamp)
+    for i, v in enumerate((a, b, c)):
+        if v is None:
+            continue
+        if isinstance(v, bpy.types.NodeSocket):
+            nt.links.new(v, nd.inputs[i])
+        else:
+            nd.inputs[i].default_value = v
+    return nd.outputs[0]
+
+
+def attr(nt, name):
+    return node(nt, "ShaderNodeAttribute", attribute_type="GEOMETRY", attribute_name=name).outputs["Fac"]
+
+
+def instance_random(nt):
+    """Three independent per-instance random numbers (Object Info random is unique per collection instance)."""
+    oi = node(nt, "ShaderNodeObjectInfo")
+    wn = node(nt, "ShaderNodeTexWhiteNoise", noise_dimensions="1D")
+    nt.links.new(oi.outputs["Random"], wn.inputs["W"])
+    sep = node(nt, "ShaderNodeSeparateColor")
+    nt.links.new(wn.outputs["Color"], sep.inputs["Color"])
+    return sep.outputs["Red"], sep.outputs["Green"], sep.outputs["Blue"]
+
+
+def uv(nt, scale=(1, 1, 1)):
+    tc = node(nt, "ShaderNodeTexCoord")
+    if scale == (1, 1, 1):
+        return tc.outputs["UV"]
+    mp = node(nt, "ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = scale
+    nt.links.new(tc.outputs["UV"], mp.inputs["Vector"])
+    return mp.outputs["Vector"]
+
+
+def bump(nt, height, strength, distance, normal=None):
+    bp = node(nt, "ShaderNodeBump")
+    bp.inputs["Strength"].default_value = strength
+    bp.inputs["Distance"].default_value = distance
+    nt.links.new(height, bp.inputs["Height"])
+    if normal is not None:
+        nt.links.new(normal, bp.inputs["Normal"])
+    return bp.outputs["Normal"]
+
+
+def plain_material(name, rgb, rough=0.6, sss=0.0, sheen=0.0, grain=0.0):
+    """A simple Principled material (reused when it exists): colour, roughness, SSS, sheen, fine noise bump."""
+    m = bpy.data.materials.get(name)
+    if m:
+        return m
+    m, nt, b = new_mat(name)
+    b.inputs["Base Color"].default_value = (*rgb, 1)
+    b.inputs["Roughness"].default_value = rough
+    if sss:
+        b.inputs["Subsurface Weight"].default_value = sss
+        b.inputs["Subsurface Radius"].default_value = (0.9, 0.45, 0.3)
+        b.inputs["Subsurface Scale"].default_value = 0.01
+    if sheen:
+        b.inputs["Sheen Weight"].default_value = sheen
+    if grain:
+        nz = nt.nodes.new("ShaderNodeTexNoise")
+        nz.inputs["Scale"].default_value = 180.0
+        bp = nt.nodes.new("ShaderNodeBump")
+        bp.inputs["Strength"].default_value = grain
+        nt.links.new(nz.outputs["Fac"], bp.inputs["Height"])
+        nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    return m
+
+
+# ---------------------------------------------------------------- geometry helpers (for costume plugins)
+def lathe(name, prof, segs=16, mat=None):
+    """Mesh of revolution around Z from [(radius, z)], capped; reused when a mesh of that name exists."""
+    me = bpy.data.meshes.get(name)
+    if me:
+        return me
+    bm = bmesh.new()
+    rows = [[bm.verts.new((r * math.cos(2 * math.pi * s / segs), r * math.sin(2 * math.pi * s / segs), z)) for s in range(segs)]
+            for r, z in prof]
+    for a, b in zip(rows[:-1], rows[1:]):
+        for s in range(segs):
+            f = bm.faces.new((a[s], a[(s + 1) % segs], b[(s + 1) % segs], b[s]))
+            f.smooth = True
+    bm.faces.new(rows[0][::-1]).smooth = True
+    bm.faces.new(rows[-1]).smooth = True
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    if mat:
+        me.materials.append(mat)
+    return me
+
+
+def bone(rig, *names):
+    """The first of `names` that the rig has (a Bone)."""
+    for n in names:
+        if n in rig.data.bones:
+            return rig.data.bones[n]
+    raise KeyError(names)
+
+
+def bone_name(rig, name):
+    """cmu_mb bone name -> this rig's name (mixamo rigs prefix 'mixamorig:')."""
+    if name in rig.data.bones:
+        return name
+    return "mixamorig:" + name
+
+
+def dominant_bones(body, rig):
+    """Name of the bone that moves each vertex most (MakeHuman also has non-bone groups: body, helpers...)."""
+    gname = {g.index: g.name for g in body.vertex_groups if g.name in rig.data.bones}
+    out = []
+    for v in body.data.vertices:
+        gs = [(g.weight, gname[g.group]) for g in v.groups if g.group in gname]
+        out.append(max(gs)[1] if gs else "")
+    return out
+
+
+def copy_weights(target_me, target_ob, body, rig, kd, gname, k=4, only=None):
+    """Skin `target_ob` like the nearest body vertices (inverse-distance blend of their weights)."""
+    groups = {}
+    for v in target_me.vertices:
+        w = {}
+        for co, i, d in kd.find_n(v.co, k):
+            for g in body.data.vertices[i].groups:
+                n = gname.get(g.group, "")
+                if n in rig.data.bones and (only is None or only(n)):
+                    w[n] = w.get(n, 0.0) + g.weight / (d + 1e-3)
+        tot = sum(w.values()) or 1.0
+        for n, val in w.items():
+            if n not in groups:
+                groups[n] = target_ob.vertex_groups.get(n) or target_ob.vertex_groups.new(name=n)
+            groups[n].add([v.index], val / tot, "REPLACE")
+
+
+def smoothstep(t):
+    t = max(0.0, min(1.0, t))
+    return t * t * (3 - 2 * t)
+
+
+def _body_kd(body):
+    kd = kdtree.KDTree(len(body.data.vertices))
+    for v in body.data.vertices:
+        kd.insert(v.co, v.index)
+    kd.balance()
+    return kd, {g.index: g.name for g in body.vertex_groups}
+
+
+def _head_info(body, rig, parts):
+    """Head centre, eye height and the head vertices (rest pose, armature space = object space)."""
+    dom = dominant_bones(body, rig)
+    hv = [body.data.vertices[i].co.copy() for i, g in enumerate(dom) if g.endswith("Head")]
+    eyes = next((o for o in parts if "high-poly" in o.name or "eye" in o.name.lower() and "brow" not in o.name.lower()
+                 and "lash" not in o.name.lower()), None)
+    if eyes is not None and len(eyes.data.vertices):
+        ez = sum(v.co.z for v in eyes.data.vertices) / len(eyes.data.vertices)
+    else:
+        ez = min(v.z for v in hv) + 0.62 * (max(v.z for v in hv) - min(v.z for v in hv))
+    cx = sum(v.x for v in hv) / len(hv)
+    cy = 0.5 * (min(v.y for v in hv) + max(v.y for v in hv))
+    return dom, hv, Vector((cx, cy, ez + 0.015)), ez
+
+
+def _join(target, others):
+    objs = [target] + [o for o in others if o is not None]
+    if len(objs) == 1:
+        return target
+    with bpy.context.temp_override(active_object=target, object=target, selected_objects=objs, selected_editable_objects=objs):
+        bpy.ops.object.join()
+    return target
+
+
+# ---------------------------------------------------------------- bodies
+def _hook(costume, name):
+    return getattr(costume, name, None) if costume is not None else None
+
+
+def _face_targets(rnd):
+    picks = [(rnd.choice(HEAD_SHAPES),), ]
+    weights = [rnd.uniform(0.25, 0.6)]
+    for pair in rnd.sample(FACE, 7):
+        side = rnd.choice(pair)
+        picks.append(side if isinstance(side, tuple) else (side,))
+        weights.append(rnd.uniform(0.15, 0.6))
+    return list(zip(picks, weights))
+
+
+def _make_human(spec, rig_type, name, seed, costume):
+    """One MakeHuman man: macros + face targets, eyes/brows/lashes, `rig_type` rig; helper geometry removed and
+    shape keys baked. Returns (body mesh, rig, face-parts object)."""
+    S = mpfb()
+    AS, TS, HS = S["AS"], S["TS"], S["HS"]
+    rnd = random.Random(seed)
+    macro = {"gender": spec.get("gender", 1.0), "age": spec["age"], "muscle": spec["muscle"], "weight": spec["weight"],
+             "proportions": spec["proportions"], "height": spec["height"], "cupsize": spec.get("cupsize", 0.5),
+             "firmness": spec.get("firmness", 0.5),
+             "race": dict(spec.get("race") or {"asian": 0.33, "caucasian": 0.33, "african": 0.34})}
+    h = HS.create_human(scale=0.1, macro_detail_dict=macro)
+    for names, w in _face_targets(rnd):
+        for tn in names:
+            path = TS.target_full_path(tn)
+            if path:
+                TS.load_target(h, path, weight=w)
+    rig = HS.add_builtin_rig(h, rig_type)
+    parts = []
+    for typ, fn in (("Eyes", "high-poly.mhclo"), ("Eyebrows", f"eyebrow{spec.get('brow', 1):03d}.mhclo"),
+                    ("Eyelashes", "eyelashes01.mhclo")):
+        path = AS.find_asset_absolute_path(fn, typ.lower())
+        if path:
+            parts.append(HS.add_mhclo_asset(path, h, asset_type=typ, subdiv_levels=0, material_type="MAKESKIN"))
+    h.name, rig.name = f"agbody_{name}", f"agbody_{name}.rig"
+    gi = h.vertex_groups["body"].index
+    keep = {v.index for v in h.data.vertices if any(g.group == gi and g.weight > 0.5 for g in v.groups)}
+    bm = bmesh.new()
+    bm.from_mesh(h.data)
+    bm.verts.ensure_lookup_table()
+    bmesh.ops.delete(bm, geom=[v for v in bm.verts if v.index not in keep], context="VERTS")
+    bm.to_mesh(h.data)
+    bm.free()
+    for m in list(h.modifiers):
+        if m.type == "MASK":
+            h.modifiers.remove(m)
+    if h.data.shape_keys:
+        h.shape_key_add(name="mix", from_mix=True)
+        for kb in list(h.data.shape_keys.key_blocks):
+            if kb.name != "mix":
+                h.shape_key_remove(kb)
+        h.shape_key_remove(h.data.shape_keys.key_blocks["mix"])
+    for o in parts:
+        if o.data.shape_keys:
+            o.shape_key_clear()
+    h.data.materials.clear()
+    skin = _hook(costume, "skin")
+    h.data.materials.append(skin(name, spec) if skin else
+                            plain_material("ag_skin", tuple(spec.get("skin", (0.42, 0.27, 0.19))), 0.5, sss=0.2, grain=0.08))
+    for p in h.data.polygons:
+        p.use_smooth = True
+    return h, rig, parts                                      # no subdivision: hundreds of agents must fit in RAM
+
+
+def build_body(spec, rig_type, name, seed, work, costume=None):
+    """A dressed body template: body + face parts (+ the costume's head and clothes). Returns the body dict."""
+    h, rig, parts = _make_human(spec, rig_type, name, seed, costume)
+    for o in [h, rig] + parts:
+        for c in list(o.users_collection):
+            c.objects.unlink(o)
+        work.objects.link(o)
+    h.parent = rig
+    for o in parts:
+        o.parent = rig
+    dom, hv, c, ez = _head_info(h, rig, parts)
+    body = dict(rig=rig, mesh=h, parts=parts, spec=spec, name=name, seed=seed, dom=dom, hv=hv, center=c, eye_z=ez,
+                actions={}, skirt=[], colliders=[], clothes=[])
+    if _hook(costume, "prepare"):
+        costume.prepare(body)
+    body["kd"], body["gname"] = _body_kd(h)
+    shell = costume.head(body) if _hook(costume, "head") else None
+    head = _join(parts[0], parts[1:] + [shell]) if parts else shell
+    if head is not None:
+        head.name = f"head_{name}"
+        for m in head.modifiers:
+            if m.type == "ARMATURE":
+                m.object = rig
+    body["head"] = head
+    if _hook(costume, "dress"):
+        body.update(costume.dress(body) or {})
+    if body["colliders"]:
+        rig["ag_colliders"] = ";".join(f"{a},{b},{r:.4f}" for a, b, r in body["colliders"])   # leg capsules (checks)
+    return body
+
+
+# ---------------------------------------------------------------- hand props (geometry from the costume)
+def _frame(origin, z, y_hint):
+    z = z.normalized()
+    x = y_hint.cross(z)
+    if x.length < 1e-5:
+        x = Vector((1, 0, 0)).cross(z)
+    x.normalize()
+    y = z.cross(x)
+    M = Matrix((x, y, z)).transposed().to_4x4()
+    M.translation = origin
+    return M
+
+
+def hand_frame(rig, side):
+    """Rest-pose grip frame of a cmu_mb hand: palm centre, finger direction, thumb direction, palm normal, bone."""
+    B = rig.data.bones
+    hand, fb, th = B[f"{side}Hand"], B[f"{side}FingerBase"], B[("L" if side == "Left" else "R") + "Thumb"]
+    fdir = (fb.tail_local - hand.head_local).normalized()
+    tv = th.tail_local - hand.head_local
+    g = (tv - fdir * tv.dot(fdir)).normalized()
+    n = fdir.cross(g)
+    if n.x * hand.head_local.x > 0:                           # the palm faces the thigh in the rest A-pose
+        n = -n
+    palm = fb.head_local + (fb.tail_local - fb.head_local) * 0.25
+    return palm, fdir, g, n, hand.name
+
+
+def attach(ob, rig, bone_, M_arm):
+    """Bone-parent `ob` so that it sits at armature-space M_arm in the rest pose (pure math, no depsgraph)."""
+    b = rig.data.bones[bone_]
+    ob.parent = rig
+    ob.parent_type = "BONE"
+    ob.parent_bone = bone_
+    ob.matrix_parent_inverse = Matrix.Identity(4)
+    ob.matrix_basis = (b.matrix_local @ Matrix.Translation((0, b.length, 0))).inverted() @ M_arm
+
+
+def _palm_track(rig, act, frames, side):
+    """Armature-space palm positions over the action frames."""
+    from . import mocap
+    palm, _, _, _, hb = hand_frame(rig, side)
+    rel = rig.data.bones[hb].matrix_local.inverted() @ palm
+    return [T[hb] @ rel for T in mocap.pose_track(rig, act, frames, [hb])]
+
+
+def _curl(rig, act, side, palm_n, amount=1.25):
+    """Close the fingers around a handle: rotate the finger bones (all keys) toward the palm."""
+    for bn, ang in ((f"{side}FingerBase", amount * 0.55), (f"{side}HandFinger1", amount), (("L" if side == "Left" else "R") + "Thumb", 0.45)):
+        b = rig.data.bones.get(bn)
+        if b is None:
+            continue
+        R = b.matrix_local.to_3x3()
+        best = max((1, -1), key=lambda s: (R @ Quaternion((1, 0, 0), s * ang).to_matrix() @ Vector((0, 1, 0))).dot(palm_n))
+        qc = Quaternion((1, 0, 0), best * ang)
+        fcs = [act.fcurves.find(f'pose.bones["{bn}"].rotation_quaternion', index=k) for k in range(4)]
+        if all(fcs):
+            n = len(fcs[0].keyframe_points)
+            vals = []
+            for fc in fcs:
+                co = [0.0] * (2 * n)
+                fc.keyframe_points.foreach_get("co", co)
+                vals.append(co)
+            for kk in range(n):
+                q = Quaternion([vals[c][2 * kk + 1] for c in range(4)]) @ qc
+                for c in range(4):
+                    vals[c][2 * kk + 1] = q[c]
+            for c, fc in enumerate(fcs):
+                fc.keyframe_points.foreach_set("co", vals[c])
+                fc.update()
+        else:
+            pb = rig.pose.bones[bn]
+            pb.rotation_mode = "QUATERNION"
+            pb.rotation_quaternion = pb.rotation_quaternion @ qc
+
+
+def _new_obj(name, me, col):
+    ob = bpy.data.objects.new(name, me)
+    col.objects.link(ob)
+    return ob
+
+
+def _target(name, rig, col, loc):
+    e = bpy.data.objects.new(name, None)
+    col.objects.link(e)
+    e.parent = rig
+    e.location = loc
+    e.empty_display_size = 0.05
+    return e
+
+
+def _bone_parent(ob, rig, bone_, basis):
+    ob.parent = rig
+    ob.parent_type = "BONE"
+    ob.parent_bone = bone_
+    ob.matrix_parent_inverse = Matrix.Identity(4)
+    ob.matrix_basis = basis
+
+
+def _prop_work(p, rig, col, act, frames, geo, costume):
+    """A tool held in the hand whose tip tracks a work point under the hand (chisel on stone)."""
+    palm, fdir, g, n, hb = hand_frame(rig, p.get("hand", "Left"))
+    ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"]), col)
+    attach(ob, rig, hb, _frame(palm + n * 0.02, -g, fdir))
+    if "work_at" not in geo:
+        pts = _palm_track(rig, act, frames, p.get("hand", "Left"))
+        m = sum(pts, Vector()) / len(pts)
+        geo["work_at"] = m + Vector(p.get("at", (0.0, -0.07, -0.32)))            # the work under the hand (rig faces -Y)
+        geo["work_tip"] = m + (geo["work_at"] - m).normalized() * p.get("tip", 0.155)
+        geo["work_hand"] = p.get("hand", "Left")
+    col[f"{p.get('key', p['mesh'])}_tip"] = tuple(geo["work_tip"])
+    tc = ob.constraints.new("DAMPED_TRACK")
+    tc.target = _target(f"{rig.name}_work", rig, col, geo["work_at"])
+    tc.track_axis = "TRACK_NEGATIVE_Z"
+    return ob
+
+
+def _strike(rig, act, frames, geo, hand, other, reach=0.25, top=0.075):
+    """Mallet placement in `hand`: at the frame where the hand comes closest to the work tool's struck end
+    (held in `other`), the mallet points from the palm to that end and its striking face lands on it. Returns
+    the bone-relative matrix_basis (constant: the mallet then follows the wrist like a held tool)."""
+    from . import mocap
+    pr, _, _, _, hr = hand_frame(rig, hand)
+    pl, _, _, nl, hl = hand_frame(rig, other)
+    br, bl = rig.data.bones[hr], rig.data.bones[hl]
+    rr, rl = br.matrix_local.inverted() @ pr, bl.matrix_local.inverted() @ (pl + nl * 0.02)
+    track = mocap.pose_track(rig, act, frames, [hr, hl])
+    best = None
+    for T in track:
+        P, G = T[hr] @ rr, T[hl] @ rl
+        end = G - (geo["work_at"] - G).normalized() * top                     # the struck end of the tool
+        d = (end - P).length
+        if best is None or d < best[0]:
+            best = (d, T, P, end)
+    d, T, P, end = best
+    axis = (end - P).normalized()
+    off = max(-0.07, min(0.075, d - reach))                                   # grip along the handle: the end face hits
+    M = _frame(P + axis * off, axis, T[hr].to_3x3() @ Vector((0, 1, 0)))
+    geo["strike_gap"] = max(0.0, d - reach - off)
+    return (T[hr] @ Matrix.Translation((0, br.length, 0))).inverted() @ M
+
+
+def _prop_strike(p, rig, col, act, frames, geo, costume):
+    """A mallet striking the top of the other hand's work tool (needs a "work" prop listed before it)."""
+    hand = p.get("hand", "Right")
+    palm, fdir, g, n, hb = hand_frame(rig, hand)
+    ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"]), col)
+    if "strike_basis" not in geo:
+        geo["strike_basis"] = _strike(rig, act, frames, geo, hand, geo.get("work_hand", "Left"))
+    _bone_parent(ob, rig, hb, geo["strike_basis"])
+    col["strike_gap"] = geo["strike_gap"]
+    return ob
+
+
+def _prop_lever(p, rig, col, act, frames, geo, costume):
+    """A pole held in the hand, resting on a fulcrum ahead, its tip near the ground (prying a block)."""
+    hand = p.get("hand", "Right")
+    palm, fdir, g, n, hb = hand_frame(rig, hand)
+    if "fulcrum" not in geo:
+        pts = _palm_track(rig, act, frames, hand)
+        m = sum(pts, Vector()) / len(pts)
+        ahead, up, clear = p.get("fulcrum", (1.05, 0.25, 0.03))
+        F = Vector((m.x * 0.5, m.y - ahead, up))                              # fulcrum ahead (rig faces -Y)
+        d = F - m
+        reach = (m.z - clear) / max(0.05, m.z - F.z) * d.length                # the tip ends `clear` off the ground
+        geo.update(fulcrum=F, lever_len=reach, tip=m + d.normalized() * reach)
+    ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"], geo["lever_len"]), col)
+    attach(ob, rig, hb, _frame(palm + n * 0.022, g, fdir))
+    tc = ob.constraints.new("DAMPED_TRACK")
+    tc.target = _target(f"{rig.name}_fulcrum", rig, col, geo["fulcrum"])
+    tc.track_axis = "TRACK_NEGATIVE_Z"
+    col[f"{p.get('key', p['mesh'])}_tip"] = tuple(geo["tip"])
+    return ob
+
+
+def _prop_pen(p, rig, col, act, frames, geo, costume):
+    """A brush or pen held between the fingers, tip forward."""
+    palm, fdir, g, n, hb = hand_frame(rig, p.get("hand", "Right"))
+    ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"]), col)
+    attach(ob, rig, hb, _frame(palm + n * 0.016 + g * 0.012, (fdir + n * 0.45).normalized(), g))
+    return ob
+
+
+def _upright(ob, rig):
+    cr = ob.constraints.new("COPY_ROTATION")                            # stays upright whatever the wrist does
+    cr.target = rig
+
+
+def _prop_staff(p, rig, col, act, frames, geo, costume):
+    """A staff held upright, reaching down to the ground (its length from the hand's mean height)."""
+    hand = p.get("hand", "Left")
+    palm, fdir, g, n, hb = hand_frame(rig, hand)
+    if "staff_len" not in geo:
+        pts = _palm_track(rig, act, frames, hand)
+        geo["staff_len"] = max(0.6, sum(q.z for q in pts) / len(pts) - 0.01)
+    ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"], geo["staff_len"]), col)
+    attach(ob, rig, hb, Matrix.Translation(palm + n * 0.022))
+    _upright(ob, rig)
+    return ob
+
+
+def _prop_upright(p, rig, col, act, frames, geo, costume):
+    """A container held by its rim, kept level (paint pot)."""
+    palm, fdir, g, n, hb = hand_frame(rig, p.get("hand", "Left"))
+    ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"]), col)
+    attach(ob, rig, hb, Matrix.Translation(palm + n * 0.03 + Vector((0, 0, -0.01))))
+    _upright(ob, rig)
+    return ob
+
+
+def _prop_shoulder(p, rig, col, act, frames, geo, costume):
+    """A load on the right shoulder (pair with the "shoulder" aim recipe)."""
+    sp = bone_name(rig, "Spine1")
+    sh = rig.data.bones[bone_name(rig, "RightArm")].head_local
+    ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"]), col)
+    attach(ob, rig, sp, Matrix.Translation(Vector((sh.x * 0.72, sh.y + 0.01, sh.z + 0.12))) @ Matrix.Rotation(0.25, 4, "Y"))
+    return ob
+
+
+def _prop_head(p, rig, col, act, frames, geo, costume):
+    """A load balanced on the head (jar)."""
+    hd = rig.data.bones[bone_name(rig, "Head")]
+    ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"]), col)
+    attach(ob, rig, hd.name, Matrix.Translation(hd.head_local + (hd.tail_local - hd.head_local) * 1.05 + Vector((0, 0, 0.05))))
+    return ob
+
+
+PROP_MODES = {"work": _prop_work, "strike": _prop_strike, "lever": _prop_lever, "pen": _prop_pen, "staff": _prop_staff,
+              "upright": _prop_upright, "shoulder": _prop_shoulder, "head": _prop_head}
+
+
+def add_props(role, rig, col, act, frames, geo, costume):
+    """Hand props of `role` (its "props" list, in order) on agent `rig`. `geo`: per (role, body) cache."""
+    if costume is None or not hasattr(costume, "prop_mesh"):
+        return []
+    return [PROP_MODES[p["mode"]](p, rig, col, act, frames, geo, costume) for p in role.get("props", ())]
+
+
+# ---------------------------------------------------------------- motions
+def _shoulder_dirs(clip):
+    """Right arm holding a load on top of the right shoulder: upper arm forward-out, forearm back up to the load."""
+    lens = clip["lengths"]
+    k = sum(lens[n] for n in ("LeftUpLeg", "LeftLeg", "LeftFoot")) / 0.93            # source units per metre
+    up = Vector((0.55, -0.55, 0.12)).normalized()                                     # (forward, left, up)
+    E = up * lens["RightArm"]
+    T = Vector((0.03, 0.06, 0.2)) * k
+    fore = (T - E).normalized()
+    return {"RightArm": tuple(up), "RightForeArm": tuple(fore), "RightHand": tuple(fore)}
+
+
+AIM = {"shoulder": _shoulder_dirs}                       # named aim presets: clip -> {bone: (fwd, left, up)}
+
+
+def _bvh(cid, dirs):
+    if cid.endswith(".bvh") and os.path.exists(cid):
+        return cid
+    for d in dirs:
+        p = os.path.join(d, f"{cid}.bvh")
+        if os.path.exists(p):
+            return p
+    raise FileNotFoundError(f"CMU clip {cid} not found in {dirs}")
+
+
+def motion(recipe, dirs, cache):
+    """Clip for a recipe (see the module doc), CMU clips searched in `dirs`, sampled clips pickled in `cache`."""
+    from . import mocap
+    if isinstance(recipe, str):
+        return mocap.load_clip(_bvh(recipe, dirs), cache_dir=cache)
+    op = recipe[0]
+    if op == "trim":
+        return mocap.trim(motion(recipe[1], dirs, cache), recipe[2], recipe[3])
+    if op == "layer":        # (base, base frame, over, bones[, mode]): e.g. kneeling legs under a working torso
+        base = motion(recipe[1], dirs, cache)
+        over = motion(recipe[3], dirs, cache)
+        bones = list(recipe[4]) if len(recipe) > 4 else ["LowerBack"]
+        mode = recipe[5] if len(recipe) > 5 else "world"
+        return mocap.layer(base, over, bones, base_frame=recipe[2], mode=mode, name=f"{base['name']}@{recipe[2]}+{over['name']}")
+    if op == "aim":          # (clip, dirs | preset | callable[, ref])
+        clip = motion(recipe[1], dirs, cache)
+        d = recipe[2]
+        label = d if isinstance(d, str) else "aim"
+        d = AIM[d](clip) if isinstance(d, str) else d(clip) if callable(d) else d
+        return mocap.aim(clip, d, ref=recipe[3] if len(recipe) > 3 else "Spine1", name=f"{clip['name']}+{label}")
+    raise ValueError(recipe)
+
+
+def _nla(rig, action, L, phase, scale, f0, frames):
+    """Loop frames [f0, f0+L) of `action` over the whole film, shifted by `phase` frames, played at 1/scale."""
+    rig.animation_data_create()
+    rig.animation_data.action = None
+    trk = rig.animation_data.nla_tracks.new()
+    span = L * scale
+    st = trk.strips.new(action.name, int(-span - phase), action)
+    st.action_frame_start, st.action_frame_end = f0, f0 + L
+    st.scale = scale
+    st.repeat = (frames + 2 * span + phase) / span
+    if hasattr(st, "action_slot") and action.slots and st.action_slot is None:
+        st.action_slot = action.slots[0]
+
+
+def _unhide(rig):
+    for o in [rig] + list(rig.children):
+        o.hide_render = o.hide_viewport = False
+
+
+# ---------------------------------------------------------------- Mixamo (FBX passed in, retargeted)
+_FBX = {}
+
+
+def _depth(b):
+    n = 0
+    while b.parent:
+        b, n = b.parent, n + 1
+    return n
+
+
+def fbx_source(path):
+    """Import a Mixamo FBX once; returns (armature, action, frame range)."""
+    if path in _FBX:
+        return _FBX[path]
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.fbx(filepath=path)
+    new = [o for o in bpy.data.objects if o not in before]
+    arm = next(o for o in new if o.type == "ARMATURE")
+    for o in new:
+        if o is not arm:
+            bpy.data.objects.remove(o)                              # the Mixamo character mesh is not used
+    act = arm.animation_data.action
+    _hide(arm, False)
+    _FBX[path] = (arm, act, (int(act.frame_range[0]), int(act.frame_range[1])))
+    return _FBX[path]
+
+
+def retarget_fbx(tgt, path, frames):
+    """Bake the Mixamo FBX motion onto MPFB "mixamo" rig `tgt` (world-space retarget, robust to bone roll and to
+    the T-pose / A-pose difference): keys 0..len(frames)-1 from source `frames`. Returns the new action; the rig
+    is left hidden (as the library build expects)."""
+    src, act, _ = fbx_source(path)
+    sc = bpy.context.scene
+    _hide(tgt, False)
+    bones = [b for b in sorted(tgt.data.bones, key=_depth) if b.name in src.data.bones]
+    Ws = src.matrix_world
+    Wt = tgt.matrix_world
+    s_rest = {b.name: (Ws @ src.data.bones[b.name].matrix_local).to_quaternion() for b in bones}
+    t_rest = {b.name: (Wt @ b.matrix_local).to_quaternion() for b in bones}
+    t_fit = {}
+    for b in bones:
+        sd = (Ws.to_3x3() @ (src.data.bones[b.name].tail_local - src.data.bones[b.name].head_local)).normalized()
+        td = (t_rest[b.name].to_matrix().col[1]).normalized()
+        t_fit[b.name] = td.rotation_difference(sd) @ t_rest[b.name]
+
+    def leg(arm, w):
+        return ((w @ arm.data.bones["mixamorig:LeftUpLeg"].head_local) - (w @ arm.data.bones["mixamorig:LeftFoot"].head_local)).length
+    k = leg(tgt, Wt) / leg(src, Ws)
+    hips_rest_s = Ws @ src.data.bones["mixamorig:Hips"].head_local
+    hips_rest_t = Wt @ tgt.data.bones["mixamorig:Hips"].head_local
+    new_act = bpy.data.actions.new(f"{tgt.name}_{os.path.splitext(os.path.basename(path))[0]}")
+    tgt.animation_data_create()
+    tgt.animation_data.action = new_act
+    src.animation_data.action = act
+    for i, f in enumerate(frames):
+        sc.frame_set(f)
+        final = {}
+        for b in bones:
+            pb_s = src.pose.bones[b.name]
+            s_pose = (Ws @ pb_s.matrix).to_quaternion()
+            q_world = s_pose @ s_rest[b.name].inverted() @ t_fit[b.name]
+            q_arm = Wt.to_quaternion().inverted() @ q_world
+            if b.name == "mixamorig:Hips":
+                hs = Ws @ pb_s.head
+                loc_w = hips_rest_t + (hs - hips_rest_s) * k
+                loc_arm = Wt.inverted() @ loc_w
+            else:
+                Mp = final[b.parent.name]
+                loc_arm = (Mp @ (b.parent.matrix_local.inverted() @ b.matrix_local)).translation
+            M = Matrix.LocRotScale(loc_arm, q_arm, None)
+            final[b.name] = M
+            base = (final[b.parent.name] @ (b.parent.matrix_local.inverted() @ b.matrix_local)) if b.parent else b.matrix_local
+            pb = tgt.pose.bones[b.name]
+            pb.rotation_mode = "QUATERNION"
+            pb.matrix_basis = base.inverted() @ M
+            pb.keyframe_insert("rotation_quaternion", frame=i)
+            if b.parent is None:
+                pb.keyframe_insert("location", frame=i)
+    tgt.animation_data.action = None
+    _hide(tgt)
+    return new_act
+
+
+# ---------------------------------------------------------------- the library
+def _resolve_costume(costume):
+    if isinstance(costume, str):
+        return importlib.import_module(costume)
+    return costume
+
+
+def _group(sel, groups, n):
+    if sel is None:
+        return list(range(n))
+    if isinstance(sel, str):
+        return list(groups[sel])
+    return list(sel)
+
+
+def _bake(costume, body, rig, act, frames, walker):
+    fn = _hook(costume, "bake")
+    return fn(body, rig, act, frames, walker) if fn and body.get("skirt") else None
+
+
+def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=2300, seed=2560, body_seed=900,
+          rope_seed=330, clips=None, mocap_cache=None, fps=30):
+    """Build the library (see load_or_build): {role: [collection]}. The collections are not linked to the scene."""
+    from . import mocap
+    from .crowd import _copy_character
+    costume = _resolve_costume(costume)
+    groups = groups or {}
+    clips = [d for d in (clips or [config.CMU]) if d and os.path.isdir(d)]
+    cache = mocap_cache or config.MOCAP_CACHE
+    rnd = random.Random(seed)
+    t0 = time.time()
+    sc = bpy.context.scene
+    sc.render.fps = fps
+    work = bpy.data.collections.new("agent_templates")
+    sc.collection.children.link(work)
+    lib = {}
+    cmu = {k: r for k, r in roles.items() if "fbx" not in r}
+    built = [build_body(s, "cmu_mb", f"b{i}", body_seed + i, work, costume) for i, s in enumerate(bodies)] if cmu else []
+    log(f"{len(built)} cmu bodies in {time.time() - t0:.0f} s")
+    for kind, role in cmu.items():
+        tk = time.time()
+        clip = motion(role["clip"], clips, cache)
+        c0, c1 = mocap.find_cycle(clip)
+        L = max(2, c1 - c0)
+        walker = role.get("walker", False)
+        phases = role.get("phases", 3)
+        lib[kind] = []
+        swing, depth = [], []
+        for b in _group(role.get("bodies"), groups, len(built)):
+            body = built[b]
+            col0 = bpy.data.collections.new(f"{PREFIX}{kind}_{b}_0")
+            rig0 = _copy_character(body["rig"], col0, f"{PREFIX}{kind}_{b}_0")
+            act = mocap.apply_clip(rig0, clip, frame_start=1, speed=1.0, loop_to=1 + L, root_motion=False)
+            act.name = f"ag_{kind}_{b}"
+            fr = list(range(1, 1 + L))
+            for side in role.get("grip", ()):
+                _curl(rig0, act, side, hand_frame(rig0, side)[3], role.get("grip_amount", 1.25))
+            v = 0.0
+            if walker:
+                C = mocap._calibrate(rig0, clip)
+                h0 = (C["F"] @ clip["frames"][c0]["Hips"]).translation
+                h1 = (C["F"] @ clip["frames"][c1]["Hips"]).translation
+                v = Vector((h1.x - h0.x, h1.y - h0.y)).length * C["scale"] / L        # m per frame
+            st = _bake(costume, body, rig0, act, fr, walker)
+            if st:
+                swing.append(st["max_swing"])
+                depth.append(st["max_depth"])
+            mocap.prune_constant(rig0, act)
+            rig0.animation_data.action = None
+            rigs = [(rig0, col0)]
+            for ph in range(1, phases):
+                col = bpy.data.collections.new(f"{PREFIX}{kind}_{b}_{ph}")
+                rigs.append((_copy_character(rig0, col, f"{PREFIX}{kind}_{b}_{ph}"), col))
+            geo = {}
+            for ph, (rig, col) in enumerate(rigs):
+                scale = rnd.uniform(*role.get("speed", (0.93, 1.07)))
+                off = role.get("offsets")
+                phase = (off[0] + ph * off[1] + b * off[2]) if off else int((ph + rnd.random() * 0.8) * L / phases)
+                _nla(rig, act, L, phase, scale, 1, frames)
+                add_props(role, rig, col, act, fr, geo, costume)
+                col["kind"], col["body"] = kind, f"b{b}"
+                if walker:
+                    col["walk_speed"] = v / scale
+                lib[kind].append(col)
+        STATS[kind] = dict(clip=clip["name"], cycle=L, agents=len(lib[kind]), swing=max(swing, default=0.0),
+                           depth=max(depth, default=0.0), secs=time.time() - tk)
+        log(f"{kind}: {len(lib[kind])} agents ({clip['name']}, cycle {L} frames, cloth swing max "
+            f"{STATS[kind]['swing'] * 100:.1f} cm, leg penetration max {STATS[kind]['depth'] * 100:.1f} cm, "
+            f"{time.time() - tk:.0f} s)")
+    # --- Mixamo roles (rope crews): bodies with the mixamo rig, built once and shared by these roles
+    rope = {}
+    for kind, role in roles.items():
+        if "fbx" not in role:
+            continue
+        lib[kind] = []
+        swing, depth = [], []
+        src = list(role.get("frames") or range(*fbx_source(role["fbx"])[2]))
+        L = len(src)
+        phases = role.get("phases", 4)
+        for b in _group(role.get("bodies"), groups, len(rope_bodies or ())):
+            if b not in rope:
+                rope[b] = build_body(rope_bodies[b], "mixamo", f"h{b}", rope_seed + b, work, costume)
+            body = rope[b]
+            rig0 = body["rig"]
+            act = retarget_fbx(rig0, role["fbx"], src)
+            act.name = f"ag_{kind}_{b}"
+            fr = list(range(0, L))
+            st = _bake(costume, body, rig0, act, fr, role.get("walker", False))
+            if st:
+                swing.append(st["max_swing"])
+                depth.append(st["max_depth"])
+            mocap.prune_constant(rig0, act)
+            for ph in range(phases):
+                col = bpy.data.collections.new(f"{PREFIX}{kind}_{b}_{ph}")
+                rig = _copy_character(rig0, col, f"{PREFIX}{kind}_{b}_{ph}")
+                _unhide(rig)
+                off = role.get("offsets")
+                phase = (off[0] + ph * off[1] + b * off[2]) if off else int((ph + rnd.random() * 0.8) * L / phases)
+                _nla(rig, act, L, phase, rnd.uniform(*role.get("speed", (0.95, 1.05))), 0, frames)
+                col["kind"], col["body"] = kind, f"h{b}"
+                lib[kind].append(col)
+        STATS[kind] = dict(clip=os.path.basename(role["fbx"]), cycle=L, agents=len(lib[kind]),
+                           swing=max(swing, default=0.0), depth=max(depth, default=0.0))
+        log(f"{kind}: {len(lib[kind])} agents (Mixamo {os.path.basename(role['fbx'])}, cloth swing max "
+            f"{STATS[kind]['swing'] * 100:.1f} cm)")
+    sc.collection.children.unlink(work)
+    log(f"library built in {time.time() - t0:.0f} s")
+    return lib
+
+
+def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", frames=2300, aliases=None, name="agents",
+                  **build_kw):
+    """Append the cached library <cache>/<name>_<version>.blend, or build it (first shot) and cache it.
+
+    roles: {role: dict} (module doc). bodies: body specs for the CMU roles; build_kw: groups={name: [indices]},
+    rope_bodies=[specs] (Mixamo roles), clips=[CMU dirs], mocap_cache, seed, body_seed, rope_seed, fps.
+    costume: plugin, used (and imported, when given as a module name) only when building. frames: every
+    agent loops over [0, frames]. Bump `version` whenever roles, bodies or the costume change.
+    Returns LIB ({role: [collection]}, the same dict object every call)."""
+    CONFIG.update(roles=roles, aliases=dict(aliases or {}), frames=frames)
+    if LIB:
+        return LIB
+    cache = cache or os.path.join(config.DATA, "agents")
+    path = os.path.join(cache, f"{name}_{version}.blend")
+    if os.path.exists(path):
+        t0 = time.time()
+        with bpy.data.libraries.load(path, link=False) as (src, dst):
+            dst.collections = [c for c in src.collections if c.startswith(PREFIX)]
+        for col in dst.collections:
+            LIB.setdefault(col.get("kind", col.name.split("_")[1]), []).append(col)
+        log(f"loaded {sum(len(v) for v in LIB.values())} agents from {path} in {time.time() - t0:.1f} s")
+        return LIB
+    LIB.update(build(roles, bodies, costume=costume, frames=frames, **build_kw))
+    os.makedirs(cache, exist_ok=True)
+    cols = {c for v in LIB.values() for c in v}
+    for img in bpy.data.images:                       # skin, eye and brow textures travel inside the cache
+        if img.source == "FILE" and not img.packed_file and img.filepath:
+            img.pack()
+    bpy.data.libraries.write(path, cols, fake_user=True, compress=True)
+    log(f"built {len(cols)} agents, cached in {path} ({os.path.getsize(path) / 1e6:.0f} MB)")
+    return LIB
+
+
+# ---------------------------------------------------------------- placing people
+_n_inst = [0]
+_recent = []
+_near = {}                                               # (parent, 2 m cell) -> [(x, y, body)]
+
+
+def reset():
+    """Forget the library and the placement history (a new scene)."""
+    LIB.clear()
+    STATS.clear()
+    _n_inst[0] = 0
+    _recent.clear()
+    _near.clear()
+
+
+def _instance(col, loc, rot, scale=1.0, parent=None):
+    _n_inst[0] += 1
+    e = bpy.data.objects.new(f"{INST}{_n_inst[0]}", None)
+    e.instance_type = "COLLECTION"
+    e.instance_collection = col
+    e.location = loc
+    e.rotation_euler = (0, 0, rot)
+    e.scale = (scale,) * 3
+    e.empty_display_size = 0.3
+    bpy.context.scene.collection.objects.link(e)
+    if parent is not None:
+        e.parent = parent
+    return e
+
+
+def pick(role, seed, loc=None, parent=None, pool=None):
+    """An agent of `role` whose body is not used by anyone placed within 2 m (same parent) nor by the last
+    few people placed: neighbours are never twins."""
+    pool_n = POOL if pool is None else pool
+    agents = LIB[role]
+    if pool_n:
+        by = {}
+        for c in agents:
+            by.setdefault(c.get("body", c.name), []).append(c)
+        inter = [c for i in range(max(len(v) for v in by.values())) for v in by.values() if i < len(v)]
+        agents = inter[:pool_n]
+    order = list(agents)
+    random.Random(seed).shuffle(order)
+    bodies = {c.get("body") for c in agents}
+    K = min(5, max(0, len(bodies) - 1))
+    recent = set(_recent[-K:]) if K else set()
+    near = set()
+    key = parent.name if parent is not None else ""
+    if loc is not None:
+        cx, cy = math.floor(loc[0] / 2.0), math.floor(loc[1] / 2.0)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for x, y, b in _near.get((key, cx + dx, cy + dy), ()):
+                    if (x - loc[0]) ** 2 + (y - loc[1]) ** 2 < 4.0:
+                        near.add(b)
+    col = (next((c for c in order if c.get("body") not in near | recent), None)
+           or next((c for c in order if c.get("body") not in near), None)
+           or next((c for c in order if c.get("body") not in recent), order[0]))
+    _recent.append(col.get("body"))
+    del _recent[:-16]
+    if loc is not None:
+        _near.setdefault((key, math.floor(loc[0] / 2.0), math.floor(loc[1] / 2.0)), []).append((loc[0], loc[1], col.get("body")))
+    return col
+
+
+def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=None):
+    """An animated person of `role`, facing like people poses (0 = +Y). Walkers move forward over `frames`
+    (default: the whole library span); rope roles turn by their table "yaw"."""
+    role = CONFIG["aliases"].get(role, role)
+    col = pick(role, seed, loc, parent, pool)
+    e = _instance(col, loc, facing + CONFIG["roles"].get(role, {}).get("yaw", math.pi), scale, parent)
+    v = col.get("walk_speed")
+    if v:
+        fwd = Vector((-math.sin(facing), math.cos(facing), 0.0)) * v * scale
+        f0, f1 = frames or (0, CONFIG["frames"])
+        e.location = Vector(loc)
+        e.keyframe_insert("location", frame=f0)
+        e.location = Vector(loc) + fwd * (f1 - f0)
+        e.keyframe_insert("location", frame=f1)
+        for fc in (e.animation_data.action.fcurves if e.animation_data and e.animation_data.action else []):
+            for kp in fc.keyframe_points:
+                kp.interpolation = "LINEAR"
+    return e
+
+
+_STATIC = {}
+
+
+def install(target, pose_roles, frames=None, joints=None, pool=None):
+    """Route target.person(body, pose, loc, facing, seed=, scale=, parent=) through the agents for every pose in
+    `pose_roles` ({pose: (role, ...)}, one picked per person by seed; other poses keep the original), and give
+    agents approximate joints for target.joint(p, name) (`joints`: {name: (x, y, z)} in agent space, +Y forward)
+    so ropes or tools can hang from them. `target` is a module or object with person() and joint()."""
+    key = id(target)
+    if key not in _STATIC:
+        _STATIC[key] = dict(person=target.person, joint=target.joint)
+    orig = _STATIC[key]
+    joints = joints or {}
+
+    def animated(body, pose, loc, facing, seed=0, scale=1.0, parent=None):
+        roles = pose_roles.get(pose)
+        if roles is None:
+            return orig["person"](body, pose, loc, facing, seed=seed, scale=scale, parent=parent)
+        return person(random.Random(seed).choice(roles), loc, facing, seed=seed, scale=scale, parent=parent,
+                      frames=frames, pool=pool)
+
+    def joint(p, name):
+        if p.name.startswith(INST):
+            m = Matrix.LocRotScale(p.location, p.rotation_euler.to_quaternion(), p.scale)
+            return m @ Vector(joints.get(name, (0.0, 0.0, 1.0)))
+        return orig["joint"](p, name)
+
+    target.person = animated
+    target.joint = joint

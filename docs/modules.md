@@ -111,6 +111,23 @@ python3 post/reelpost.py FRAMES_DIR OUT.mp4 [--step 2] [--fps 24] [--size 1080x1
 
 For GPU renders at full frame rate use `--step 1` (no interpolation).
 
+## post kit: one reel spec → finished reel
+
+Everything after the frames (text layer, voice, music, edit, mix) is driven by one `reel.json`; no shot id appears in the code. Full reference (spec schema, components, steps): [pipeline.md](pipeline.md#post-production-the-reel-spec-and-the-post-kit).
+
+| File | Does |
+|---|---|
+| `post/reelspec.py` | loads the spec (`--spec` or `$REEL_SPEC`, `$REEL_OUT` overrides `out_dir`), time expressions (`"nile"`, `"nile.end"`, `"land-0.35"`, `"end-2.5"`), tool lookup (env → spec `tools` → `<engine>/tools` → PATH) |
+| `post/reelcut.py` | `timeline` · `voice` (Kokoro, slot fitting, reverb, LUFS) · `tracks` · `edit` (cut/whip/flash/wipe/dissolve/… at exact times, BT.709) · `final` (text layer + voice + ducked music) |
+| `post/overlay/overlay.mjs` + `overlay.html` | the transparent text layer: hook, shot titles, big text, captions synced to the voice, honesty label, counter, gauge, inset (image or stylised papyrus), ring tracker, route map, end card |
+| `post/music.py` | synthesised score (pad, drone, arp, bass, ticks, hit, shimmer, riser) whose curves, silences and hits are timed on shots |
+| `post/pipeline.py` | GPU frames → `measure` → `render` (RIFE with `--step 2`) → `tracks` → `overlay` → `edit` → `final` (+ `timeline`, `voice`, `music`), resumable, each step skippable |
+
+```bash
+cd post/overlay && npm install          # once: puppeteer-core + @fontsource/inter (uses the system Chrome)
+python3 post/pipeline.py GPU_OUT --spec reel.json --step 2
+```
+
 ## examples/yard.py: the test scene
 
 ```bash
@@ -231,3 +248,36 @@ dz = terrain.curvature_drop(d, refraction=0.13, d0=4500)                 # earth
 | `worldkit.gen3d` | `gen3d.model(name, height=..., max_polys=...)` | Loads those models into a scene, **only when the project sets `WORLDKIT_ALLOW_AI=1`**. Each one is listed under "AI-reconstructed" in `OUT/CREDITS.md` with its source photo. |
 
 Licence switches per project: `WORLDKIT_ALLOW_LICENSES` (`cc0` = no credit line needed, `cc0,by` = CC BY allowed with credits) and `WORLDKIT_ALLOW_AI` (`0` by default).
+
+## kits/egypt_ok: ancient Egypt, Old Kingdom
+
+`worldkit.kits` holds era-and-place kits: ready-made, historically checked building blocks for a setting. `worldkit.kits.egypt_ok` is a 4th-dynasty work site, river and town (c. 2600-2200 BCE), so every Egypt video gets the same detailed stone, sledges, boats, props and mud-brick buildings. Procedural geometry with Poly Haven CC0 textures; real models (Poly Haven props, licence-checked Sketchfab museum scans, AI-reconstructed museum objects only with `WORLDKIT_ALLOW_AI=1`) join the prop library when they load. Every builder is seeded, so a scene built twice is identical.
+
+```python
+from worldkit.kits import egypt_ok as EK
+EK.configure(polyhaven_dir="assets/polyhaven", tex_res="4k")     # optional hooks, see below
+EK.block_obj("cargo", -0.7, 0.7, -0.5, 0.5, 0.0, 0.9, EK.M_tura())   # a cut stone filling those bounds
+EK.sledge("s1", (0, 0, 0), facing=0.3, block_mat=EK.M_tura())        # runners, lashed bars, roped block
+EK.block_piles(20, (-40, 40, 20, 60), seed=1)                         # rows/stacks on rollers, with tools
+col, K = EK.props()                                                   # the prop library, kind -> indices
+pts = EK.camp_points(area, 80, rnd, avoid=path) + EK.features(area, rnd, shelters=3, heaps=2, jars_station=1)
+EK.scatter_place("camp", col, pts)                                    # one instancer per 60 m cell
+root = EK.boat("cargo1", (0, 0, 0), heading=0.0, L=20.0)              # hull, bipod mast, sail, oars, rowers
+EK.bring_to_life(root, moving=True, frame_start=1, frame_end=240)     # once the shot's animation is known
+EK.town(0, 0, rows=4, cols=5, seed=1, smoke=my_smoke); EK.galleries(-52, 22, rnd); EK.scatter_town_props("townprops")
+EK.courses_object("Pyramid", [(z, h), ...], backing_mat, half=115.0, full_h=146.6, partial=True)
+```
+
+| Module | Contents |
+|---|---|
+| `materials` | Giza core, Tura and weathered limestone with a per-instance tone and texture window (`_per_instance`), red-ochre masons' marks (`marked(m)`: levelling line, crew cartouche), polished casing with course and block joints (`casing_material`), bark, worked wood, reed, tafla clay, gypsum, mud brick, plaster, roof mud, reed mats, hull planks, sewn linen sail cloth, fired clay. Each returns the existing material when there is one. |
+| `stone` | `_block_bm` (dressed block, chipped corners and spalls, origin at the bottom centre, front -Y), loose-block sets (`small_set`), `block_obj`, `block_piles`, and pyramid courses: `core_set` (24 shapes + 6 marked), `courses_object(name, courses, mat, half, full_h, ...)` (a set-back core + a ring of real blocks per course + the top course laid, optionally half-laid or ruined), `course_heights`. No site constants: the caller gives the base and apex. |
+| `proplib` | `props()`: rope coils, levers, log rollers, ramp sleepers, posts, wedges, water jars, jugs, baskets, bread moulds, mallets, dolerite pounders, chip and gypsum heaps, reed mats, reed sun shelters, reed/papyrus clumps, plus real models. `camp_points` / `features` (via `worldkit.camps`), `scatter_place` (via `worldkit.instancing.instancer_cells`, keeping out of `FOOTPRINTS`). |
+| `hauling` | `sledge(name, loc, facing, block_size, block_mat)`: faces +Y, `root["front"]` is where the hauling ropes attach. |
+| `boats` | `boat(...)`: planked hull with rising ends, gunwale rails, one or two steering oars a side (noise-driven), rowers facing the stern with oars on rope tholes, bipod mast with rungs, yard and boom, a sail that breathes (two shape keys with noise), forestay, backstays, braces, sheets, lifts, a deck cabin on boats of 18 m and more, and heave/roll/pitch on a float empty. `bring_to_life(root, moving, f0, f1)` keys every oar on the rower's hands (or ships the oars). `hull()` is the default base (hull, deck, cargo blocks). |
+| `settlement` | `house_shell` (walls with a door gap and lintel, palm-log roof under mud, parapet, protruding beams, window slits), `house` (+ walled yard, stair to the roof, roof clutter and things by the door into `TOWN_PROPS`), `bakery` (domed ovens, bread moulds, jars, smoke), `jar`, `town` (a grid of houses), `galleries` (barracks), `scatter_town_props`. |
+| `marks`, `costume` | Painted crew marks as decal strokes; workers' linen and skin (see those files). |
+
+- **Shared state.** `VSETS` (instance collections; `"props"`, `"props_kinds"`), `FOOTPRINTS`, `TOWN_PROPS` and `boats.ROW_STATS` are module-level objects: a project aliases them (`VSETS = EK.VSETS`) and must never rebind them.
+- **Hooks** (`EK.configure(**kw)`, unknown keys raise): `pbr(name, tex, tile, tint=, tint_mix=, bright=, rough_add=)` returns a texture material (the default `pbr_default` box-projects Poly Haven maps and carries the "shade" attribute node the stone materials re-route per instance); `polyhaven_dir` and `tex_res` say where `pbr_default` looks first (`<dir>/<tex>/<tex>_<map>_<res>.jpg`), else the `worldkit.polyhaven` cache; `sketchfab_props` / `gen3d_props` replace the real-model lists; `agents()` returns an animated-agents module (`LIB`, `person(kind, loc, facing, seed=, parent=)`) for rowing and idle deck crew; `person(kind, loc, facing, seed)` makes posed stand-ins otherwise (without either, rowers are empties and the oars follow a synthetic stroke); `boat_base(...)` replaces `boats.hull`.
+- **GPU.** Blocks, props and camps are geometry-nodes instances (tens of thousands for little memory); boats move through F-curve noise and shape keys only, so nothing is simulated or re-tessellated per frame.
