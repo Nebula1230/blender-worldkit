@@ -217,8 +217,15 @@ def write_credits(out_dir, scene=None):
     if ai:
         lines += ["AI-reconstructed 3D models (open-source TRELLIS on our GPU; disclose if the platform asks):", ""] + \
                  [f"- {e['text']}" for e in ai] + [""]
-    lines += ["Other (CC0, no credit required, listed for the record):", ""] + \
-             [f"- {e['text']}" for e in lst if e.get("license") not in ("by", "ai")]
+    nc = [e for e in lst if e.get("license") not in ("by", "ai") and "non-commercial" in (e.get("license", "") + e.get("text", "")).lower()]
+    if nc:
+        lines += ["Non-commercial (personal videos only: remove before any monetised use):", ""] + [f"- {e['text']}" for e in nc] + [""]
+    mo = [e for e in lst if e.get("license") == "motion" or e.get("kind") == "motion"]
+    mo = [e for e in mo if e not in nc]
+    if mo:
+        lines += ["Motion (capture libraries, captured or generated motion):", ""] + [f"- {e['text']}" for e in mo] + [""]
+    rest = [e for e in lst if e.get("license") not in ("by", "ai") and e not in nc and e not in mo]
+    lines += ["Other (CC0, no credit required, listed for the record):", ""] + [f"- {e['text']}" for e in rest]
     with open(p, "w") as fh:
         fh.write("\n".join(lines) + "\n")
     return p

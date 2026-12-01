@@ -115,9 +115,14 @@ FRAME_DIR="$(dirname "$PATTERN")"; mkdir -p "$FRAME_DIR"
 # empty placeholders = frames claimed by a job that died: free them so this run renders them
 find "$FRAME_DIR" -maxdepth 1 -type f -size 0 -delete
 
+NGPU=0; [[ $HAS_NVIDIA == 1 ]] && NGPU=$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')
 job() {   # job LOG [extra blender args...] : one render process over the current range
   local log="$1"; shift
-  "$BL" -b -y "$BLEND" --python-exit-code 1 --python "$REPO/worldkit/render.py" "${LOOK_ARGS[@]}" "$@" -- device $SCALE > "$log" 2>&1
+  # several GPUs (e.g. T4 x2): pin each job to one card, round-robin, so jobs don't share a card's VRAM
+  # (WORLDKIT_PIN_GPUS=0 lets every job use every card, Blender's default)
+  local pin=()
+  if (( NGPU > 1 )) && [[ "${WORLDKIT_PIN_GPUS:-1}" != 0 ]]; then pin=(env CUDA_VISIBLE_DEVICES=$(( ${GPU_SLOT:-0} % NGPU ))); fi
+  "${pin[@]}" "$BL" -b -y "$BLEND" --python-exit-code 1 --python "$REPO/worldkit/render.py" "${LOOK_ARGS[@]}" "$@" -- device $SCALE > "$log" 2>&1
 }
 
 # ------------------------------------------------------------------ 2. tune
@@ -139,7 +144,7 @@ if [[ "$JOBS" == auto ]]; then
       T=$(date +%s.%N); PIDS=()
       PE=$(( FS + 3 * J - 1 )); PE=$(( PE > FE ? FE : PE ))
       for (( k = 0; k < J; k++ )); do
-        job "$P/job_$k.log" -o "$P/p_####" -s "$FS" -e "$PE" -a & PIDS+=($!); sleep 2
+        GPU_SLOT=$k job "$P/job_$k.log" -o "$P/p_####" -s "$FS" -e "$PE" -a & PIDS+=($!); sleep 2
       done
       OK=1; for p in "${PIDS[@]}"; do wait "$p" || OK=0; done
       kill $MON 2>/dev/null || true
@@ -163,7 +168,7 @@ fi
 say "3/4 render frames $FS-$FE (every $EVERY) with $JOBS job(s)$([[ $LOOK == 1 ]] && echo ', look pass') → $FRAME_DIR"
 T_RENDER0=$(now); PIDS=()
 for (( k = 0; k < JOBS; k++ )); do
-  job "$OUT/logs/job_$k.log" -s "$FS" -e "$FE" -j "$EVERY" -a & PIDS+=($!)
+  GPU_SLOT=$k job "$OUT/logs/job_$k.log" -s "$FS" -e "$FE" -j "$EVERY" -a & PIDS+=($!)
   sleep 3   # stagger: the jobs don't race for the same first frame
 done
 FAIL=0; for p in "${PIDS[@]}"; do wait "$p" || FAIL=1; done
