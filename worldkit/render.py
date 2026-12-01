@@ -44,6 +44,9 @@ def build(scene_path, out, quality, args):
     sc = _load(scene_path).build(quality, args)
     if sc is None:
         sc = bpy.context.scene
+    if quality.startswith("gpu") and os.environ.get("WORLDKIT_FREEZE", "1") != "0":
+        from worldkit import gpu                  # no per-frame CPU work that would leave the GPU idle
+        gpu.freeze_for_gpu(sc)
     r = sc.render
     pattern = os.environ.get("WORLDKIT_FRAME_PATTERN", os.path.join(out, "frames", "f_####"))
     os.makedirs(os.path.dirname(pattern), exist_ok=True)

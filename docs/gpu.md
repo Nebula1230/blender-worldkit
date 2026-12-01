@@ -146,3 +146,16 @@ Compare the `FRAME … s` lines and the stills, then update the table above with
 | `--jobs N` | fixed number of parallel renders per shot: skips the tuning probe (~5 min per shot) | none |
 
 Manifests can set the same as `"final_every"` and `"jobs"`. Take N from a previous run's `tune.txt`.
+
+## Keeping the GPU fed (`gpu.freeze_for_gpu`, run by `render.py build` for gpu_* presets)
+
+The first pyramid preview (Tesla T4) showed the GPU sampling ~3 s of each 12-22 s frame (mean utilisation
+11-34 %). The CPU work per frame was:
+
+- **camera-culled scatter** (OpenScatter re-evaluates when the camera moves, then Cycles re-syncs every
+  instance): 4-6 s. The build now evaluates each layer once with culling off and replaces it with fixed
+  instances (34k stones on the harbour shot; a frame change then costs 0.05 s instead of seconds).
+- **adaptive subdivision re-diced for the moving camera**: 6-7 s on a 3 x 5 km terrain. It is now turned
+  off on meshes larger than 400 m (their displacement stays as bump); close-up patches keep it.
+
+`WORLDKIT_FREEZE=0` skips both.
