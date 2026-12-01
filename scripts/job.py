@@ -15,6 +15,7 @@
                                                 # RIFE: post/reelpost.py --step 2), a quality preset, a fixed
                                                 # number of parallel renders (skips the tuning probe)
     python3 scripts/job.py --no-prebuild        # don't build the next shot on the CPU while one renders
+    python3 scripts/job.py --look --pack        # also pack everything into one archive (scripts/results.py)
 
 Detection order (the first that exists wins):
   1. the manifest path given on the command line
@@ -228,6 +229,15 @@ def main():
     with open(os.path.join(out, mode, "JOB_REPORT.md"), "w") as fh:
         fh.write("\n".join(lines) + "\n")
     print("\n".join(lines))
+    if "--pack" in args or (m.get("results") or {}).get("auto_pack"):
+        try:                                                 # one archive to download and re-import (results.py)
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import results as _res
+            arc = _res.pack(path, mode, out_root=out_root)
+            print(f"\nRESULTS {arc}\n  download it, then on the laptop: python3 <engine>/scripts/results.py import "
+                  f"{os.path.basename(arc)} --job <project>/job.json", flush=True)
+        except BaseException as e:                           # packing never fails the run
+            print(f"results not packed ({type(e).__name__}: {e})", flush=True)
     sys.exit(0 if all(r[2] == 0 for r in results) else 1)
 
 

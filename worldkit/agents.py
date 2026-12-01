@@ -350,8 +350,9 @@ def _face_targets(rnd):
 
 
 def _make_human(spec, rig_type, name, seed, costume):
-    """One MakeHuman man: macros + face targets, eyes/brows/lashes, `rig_type` rig; helper geometry removed and
-    shape keys baked. Returns (body mesh, rig, face-parts object)."""
+    """One MakeHuman person (spec macros: gender, age, muscle, weight, proportions, height, race) + face targets,
+    eyes/brows/lashes, `rig_type` rig; helper geometry removed and shape keys baked.
+    Returns (body mesh, rig, [face-part objects])."""
     S = mpfb()
     AS, TS, HS = S["AS"], S["TS"], S["HS"]
     rnd = random.Random(seed)
@@ -402,8 +403,10 @@ def _make_human(spec, rig_type, name, seed, costume):
     return h, rig, parts                                      # no subdivision: hundreds of agents must fit in RAM
 
 
-def build_body(spec, rig_type, name, seed, work, costume=None):
-    """A dressed body template: body + face parts (+ the costume's head and clothes). Returns the body dict."""
+def build_body(spec, rig_type, name, seed, work, costume=None, join_head=True):
+    """A dressed body template: body + face parts (+ the costume's head and clothes). Returns the body dict.
+    join_head=False keeps the eyes, brows, lashes and the costume's head as separate objects (body["parts"],
+    body["head"]): brows and lashes can then follow face units (worldkit.characters)."""
     h, rig, parts = _make_human(spec, rig_type, name, seed, costume)
     for o in [h, rig] + parts:
         for c in list(o.users_collection):
@@ -419,7 +422,7 @@ def build_body(spec, rig_type, name, seed, work, costume=None):
         costume.prepare(body)
     body["kd"], body["gname"] = _body_kd(h)
     shell = costume.head(body) if _hook(costume, "head") else None
-    head = _join(parts[0], parts[1:] + [shell]) if parts else shell
+    head = (_join(parts[0], parts[1:] + [shell]) if parts else shell) if join_head else shell
     if head is not None:
         head.name = f"head_{name}"
         for m in head.modifiers:
@@ -1077,7 +1080,6 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
     cast = cast or {}
     clips = [d for d in (clips or [config.CMU]) if d and os.path.isdir(d)]
     cache = mocap_cache or config.MOCAP_CACHE
-    rnd = random.Random(seed)
     t0 = time.time()
     sc = bpy.context.scene
     sc.render.fps = fps
@@ -1110,6 +1112,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
     log(f"{len(built)} cmu bodies in {time.time() - t0:.0f} s")
     for kind, role in cmu.items():
         tk = time.time()
+        rnd = random.Random(f"{seed}:{kind}")                 # one stream per role: adding roles shifts nothing
         clip = motion(role["clip"], clips, cache)
         c0, c1 = mocap.find_cycle(clip)
         L = max(2, c1 - c0)
@@ -1180,6 +1183,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
     for kind, role in roles.items():
         if "fbx" not in role:
             continue
+        rnd = random.Random(f"{seed}:{kind}")
         lib[kind] = []
         swing, depth = [], []
         src = list(role.get("frames") or range(*fbx_source(role["fbx"])[2]))
@@ -1236,8 +1240,9 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
     costume: plugin, used (and imported, when given as a module name) only when building. frames: every
     agent loops over [0, frames]. Bump `version` whenever roles, bodies, cast or the costume change.
     Returns LIB ({role: [collection]}, the same dict object every call); look variants go to LOOKS."""
-    CONFIG.update(roles=roles, aliases=dict(aliases or {}), frames=frames, cast=dict(cast or {}), bodies=list(bodies))
-    if LIB:
+    CONFIG["roles"].update({k: dict(v) for k, v in roles.items()})
+    CONFIG.update(aliases=dict(aliases or {}), frames=frames, cast=dict(cast or {}), bodies=list(bodies))
+    if LIB and all(k in LIB for k in roles):                 # this library is already here
         return LIB
     cache = cache or os.path.join(config.DATA, "agents")
     path = os.path.join(cache, f"{name}_{version}.blend")
@@ -1265,6 +1270,14 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
     bpy.data.libraries.write(path, cols, fake_user=True, compress=True)
     log(f"built {len(cols)} agents, cached in {path} ({os.path.getsize(path) / 1e6:.0f} MB)")
     return LIB
+
+
+def register(role, cols, yaw=math.pi):
+    """Add agent collections made elsewhere (worldkit.characters: animals, AI creatures, hero casts) as `role`,
+    placed by person() like library agents (yaw: their turn added to `facing`; pi for characters facing -Y)."""
+    LIB[role] = list(cols)
+    CONFIG["roles"].setdefault(role, {})["yaw"] = yaw
+    return LIB[role]
 
 
 # ---------------------------------------------------------------- placing people
@@ -1345,6 +1358,10 @@ def pick(role, seed, loc=None, parent=None, pool=None, body=None, head=None, loo
 def _pick_any(role, seed, loc=None, parent=None, pool=None, agents=None):
     pool_n = POOL if pool is None else pool
     agents = LIB[role] if agents is None else agents
+    reserved = {c["body"] if isinstance(c["body"], str) else f"b{c['body']}"
+                for c in CONFIG.get("cast", {}).values() if c.get("body") is not None}
+    if reserved:                                         # a cast member's face never shows up on someone else
+        agents = [c for c in agents if c.get("body") not in reserved] or agents
     if pool_n:
         by = {}
         for c in agents:
@@ -1436,7 +1453,8 @@ def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=
            cast=None, look_at=None, speed=None, travel=True):
     """An animated person of `role`, facing like people poses (0 = +Y). Walkers move forward over `frames`
     (default: the whole library span); rope roles turn by their table "yaw".
-    cast: a name in the cast table (pinned body and head); body/head: pin a body or a head style.
+    cast: a name in the cast table (pinned body and head; cast bodies are kept out of every other pick);
+    body/head: pin a body or a head style.
     look_at: (x, y, z) the head turns toward (a look variant, when the library has them for this role).
     speed: ground speed (m/s) a walker must move at: its feet stay planted (speed_match). travel=False: the
     parent carries the instance (a sledge crew): no own motion, the clip is only matched to `speed`."""
