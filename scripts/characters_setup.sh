@@ -25,7 +25,19 @@ for e in man["quaternius"]:
     glb = os.path.join(root, "quaternius", e["name"] + ".glb")
     if not os.path.exists(glb):
         req = urllib.request.Request(f"https://static.poly.pizza/{e['id']}.glb", headers={"User-Agent": "worldkit/1.0"})
-        data = urllib.request.urlopen(req, timeout=120).read()
+        data = None
+        for attempt in range(3):                     # transient errors: wait and retry; a refusal is respected
+            try:
+                data = urllib.request.urlopen(req, timeout=120).read()
+                break
+            except Exception as ex:
+                print(f"  {e['name']}: {type(ex).__name__} {getattr(ex, 'code', '')} (attempt {attempt + 1}/3)")
+                if getattr(ex, "code", None) in (401, 403):
+                    break
+                import time; time.sleep(3 * (attempt + 1))
+        if data is None:
+            print(f"  not downloaded: {e['name']} (the site refused automated download: get it by hand from {e.get('url', 'poly.pizza')} and put it in {os.path.dirname(glb)})")
+            continue
         if data[:4] != b"glTF":
             print("  not a GLB, skipped:", e["name"]); continue
         open(glb + ".part", "wb").write(data); os.replace(glb + ".part", glb)

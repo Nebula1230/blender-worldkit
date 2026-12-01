@@ -25,21 +25,23 @@ fi
 
 CONDA_BASE="$(conda info --base 2>/dev/null || true)"
 if [ -z "$CONDA_BASE" ]; then
-  say "installing miniconda (no conda found)"
-  curl -fsSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -o /tmp/miniconda.sh
-  bash /tmp/miniconda.sh -b -p "$HOME/miniconda3"
-  CONDA_BASE="$HOME/miniconda3"
+  # Miniforge: conda with the community conda-forge channel by default (no Anaconda terms-of-service to accept)
+  say "installing miniforge (no conda found)"
+  curl -fsSL https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -o /tmp/miniforge.sh
+  bash /tmp/miniforge.sh -b -p "$HOME/miniforge3"
+  CONDA_BASE="$HOME/miniforge3"
 fi
 source "$CONDA_BASE/etc/profile.d/conda.sh"
 
 if ! conda env list | grep -q "^gen3d "; then
   say "conda env gen3d (python 3.10)"
-  conda create -y -n gen3d python=3.10
+  # conda-forge only: Anaconda's default channels now require accepting their terms of service
+  conda create -y -n gen3d --override-channels -c conda-forge python=3.10
 fi
 conda activate gen3d
 
 say "CUDA 12.1 toolkit (nvcc for TRELLIS's extensions) + PyTorch 2.4.0 cu121"
-conda install -y -c "nvidia/label/cuda-12.1.0" cuda-toolkit
+conda install -y --override-channels -c "nvidia/label/cuda-12.1.0" -c conda-forge cuda-toolkit
 pip install torch==2.4.0 torchvision==0.19.0 --index-url https://download.pytorch.org/whl/cu121
 export CUDA_HOME="$CONDA_PREFIX"
 export PATH="$CUDA_HOME/bin:$PATH"
