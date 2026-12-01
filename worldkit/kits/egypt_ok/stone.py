@@ -5,6 +5,7 @@ stockpiles on log rollers with their tools, and pyramid courses laid as rings of
     block_piles(30, (x0, x1, y0, y1), seed=1)                       # rows / stacks of blocks with tools
     col = core_set()                                                # 24 block shapes + 6 with masons' marks
     courses_object("Pyramid", [(z, h), ...], backing_mat, half=115.0, full_h=146.6, partial=True)
+    ob = hero_block("hero", (1.3, 1.0, 0.85), seed=2560)              # close-up block: dense mesh, chisel marks
 
 Every block set is an instance collection in VSETS (built once per scene, seeded by name).
 """
@@ -152,6 +153,72 @@ def block_piles(n, region, seed=0, white=False):
             gear.append((x + math.cos(a) * r, y + math.sin(a) * r, 0.0, 0, 0, rnd.uniform(0, 6.28), sc_, sc_, sc_, rnd.choice(K[kind])))
     scatter_place(f"piles{seed}", col, blocks)
     scatter_place(f"pilegear{seed}", VSETS["props"], gear)
+
+
+# ---------------------------------------------------------------- close-up (hero) blocks
+def chiselled(m, depth=0.0025, pitch=0.022, patch=0.09, pits=0.5, seed=0.0):
+    """Copy of a block material with dressing marks: patches of parallel copper-chisel strokes and pounder pits,
+    a little fresher (lighter, rougher) in the grooves. Displacement 'BOTH', inward only (midlevel 1) and at
+    most `depth` m, so a decal 3 mm off a face (worldkit.decal.on_face) stays clear while depth < 3 mm."""
+    name = f"{m.name}_chisel"
+    mm = bpy.data.materials.get(name)
+    if mm:
+        return mm
+    from .detail import G, _base_col, _bsdf, _displace, _linked, chisel_group
+    mm = m.copy()
+    mm.name = name
+    g = G(mm.node_tree)
+    b = _bsdf(mm)
+    tc = g.N.new("ShaderNodeTexCoord")
+    ch = g.group(chisel_group(), Vector=tc.outputs["Object"], Patch=patch, Pitch=pitch, Pits=pits, Seed=seed)
+    g.L.new(g.mix(g.m("MULTIPLY", ch["Groove"], 0.5), _base_col(b), (1.06, 1.05, 1.02), "MULTIPLY"), b.inputs["Base Color"])
+    r = _linked(b.inputs["Roughness"]) or b.inputs["Roughness"].default_value
+    g.L.new(g.m("ADD", r, g.m("MULTIPLY", ch["Groove"], 0.12), clamp=True), b.inputs["Roughness"])
+    _displace(mm, g, ch["Height"], depth, midlevel=1.0)
+    mm["wk_detail"] = "chisel"
+    mm["chisel_depth"] = depth
+    return mm
+
+
+def densify(bm, spacing, max_faces=400_000):
+    """Split every edge longer than `spacing` (after triangulating) until none is left: a dense, shape-true mesh
+    for displacement, made once at build time (no subdivision modifier). Stops early at max_faces."""
+    bmesh.ops.triangulate(bm, faces=list(bm.faces), quad_method="BEAUTY", ngon_method="BEAUTY")
+    for _ in range(14):
+        long_ = [e for e in bm.edges if e.calc_length() > spacing]
+        if not long_ or len(bm.faces) > max_faces:
+            break
+        bmesh.ops.subdivide_edges(bm, edges=long_, cuts=1, use_grid_fill=True)
+        bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 3])
+    return bm
+
+
+def hero_block(name, size, seed=2560, mat=None, chips=(0, 1), chip=(0.03, 0.07), chisel=True, spacing=0.016,
+               depth=0.0025, sharp=50.0):
+    """A block built to be seen at 4K: the dressed-block shape (_block_bm, few chips; same shape as a plain block
+    of that seed) densified to edges <= `spacing` m so the chiselled() material displaces real vertices; smooth
+    shaded with edges sharper than `sharp` degrees kept. Origin bottom centre, front face -Y, faces planar (a
+    decal can sit on them). ~210k triangles (~75 MB on the GPU) for 1.3 x 1.0 x 0.85 m at 16 mm, 1.8 s.
+    chisel=False or spacing=0: the plain low-poly block (bump only)."""
+    L, Dp, H = size
+    base = mat or M_tura()
+    bm = _block_bm(L, Dp, H, random.Random(seed), chips=chips, chip=chip)
+    dense = bool(chisel and spacing)
+    if dense:
+        densify(bm, spacing)
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    if dense:
+        me.shade_smooth()
+        me.set_sharp_from_angle(angle=math.radians(sharp))
+        me.materials.append(chiselled(base, depth=depth))
+    else:
+        me.materials.append(base)
+    ob = bpy.data.objects.new(name, me)
+    ob["detailed"] = 1
+    ob["dims"] = (L, Dp, H)
+    return ob
 
 
 # ---------------------------------------------------------------- pyramid courses

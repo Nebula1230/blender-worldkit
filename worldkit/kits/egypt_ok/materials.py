@@ -1,5 +1,5 @@
 """Materials of the Old Kingdom building site: Giza/Tura limestone (per-instance tone and texture window),
-masons' marks in red ochre, polished casing with fine joints, timber, reed, tafla clay, gypsum, mud brick and
+masons' marks in red ochre, polished casing with joints (detail.casing), timber, reed, tafla clay, gypsum, mud brick and
 plaster, boat planks, sewn linen, fired clay. Every function returns the existing material when there is one.
 """
 import bpy
@@ -235,51 +235,8 @@ def marked(m):
     return mm
 
 
-def casing_material():
-    """Polished Tura limestone casing with fine course and block joints (brick pattern on the face plane)."""
-    m = bpy.data.materials.get("casing_hq")
-    if m:
-        return m
-    m = pbr("casing_hq", "rock_boulder_dry", 5.0, tint=(1.0, 0.96, 0.88), tint_mix=0.35, bright=1.55, rough_add=-0.3)
-    nt = m.node_tree
-    N, L = nt.nodes, nt.links
-    bsdf = N["Principled BSDF"]
-    tc = N.new("ShaderNodeTexCoord")
-    p = N.new("ShaderNodeSeparateXYZ")
-    L.new(tc.outputs["Object"], p.inputs[0])
-    nn = N.new("ShaderNodeSeparateXYZ")
-    L.new(tc.outputs["Normal"], nn.inputs[0])
-    ew = _math(nt, "GREATER_THAN", _math(nt, "ABSOLUTE", nn.outputs["X"]), _math(nt, "ABSOLUTE", nn.outputs["Y"]))
-    u = _math(nt, "ADD", _math(nt, "MULTIPLY", p.outputs["Y"], ew), _math(nt, "MULTIPLY", p.outputs["X"], _math(nt, "SUBTRACT", 1.0, ew)))
-    cv = N.new("ShaderNodeCombineXYZ")
-    L.new(u, cv.inputs["X"])
-    L.new(p.outputs["Z"], cv.inputs["Y"])
-    br = N.new("ShaderNodeTexBrick")
-    br.offset = 0.5
-    L.new(cv.outputs[0], br.inputs["Vector"])
-    br.inputs["Scale"].default_value = 1.0
-    br.inputs["Mortar Size"].default_value = 0.010
-    br.inputs["Mortar Smooth"].default_value = 0.3
-    br.inputs["Brick Width"].default_value = 1.9
-    br.inputs["Row Height"].default_value = 1.05
-    br.inputs["Color1"].default_value = (0.90, 0.89, 0.87, 1)
-    br.inputs["Color2"].default_value = (1.0, 1.0, 1.0, 1)
-    br.inputs["Mortar"].default_value = (0.72, 0.70, 0.66, 1)
-    src = bsdf.inputs["Base Color"].links[0].from_socket
-    mul = N.new("ShaderNodeMix")
-    mul.data_type = "RGBA"
-    mul.blend_type = "MULTIPLY"
-    mul.inputs["Factor"].default_value = 1.0
-    L.new(src, mul.inputs[6])
-    L.new(br.outputs["Color"], mul.inputs[7])
-    L.new(mul.outputs[2], bsdf.inputs["Base Color"])
-    bp = N.new("ShaderNodeBump")
-    bp.invert = True
-    bp.inputs["Strength"].default_value = 0.35
-    bp.inputs["Distance"].default_value = 0.02
-    L.new(br.outputs["Fac"], bp.inputs["Height"])
-    old = bsdf.inputs["Normal"].links[0].from_socket if bsdf.inputs["Normal"].links else None
-    if old is not None:
-        L.new(old, bp.inputs["Normal"])
-    L.new(bp.outputs["Normal"], bsdf.inputs["Normal"])
-    return m
+def casing_material(**kw):
+    """Polished Tura limestone casing laid in offset courses with hairline joints, per-block tone and polish,
+    worn arrises and dust in the joints (detail.casing; keyword arguments go there)."""
+    from .detail import casing
+    return casing(**kw)

@@ -66,6 +66,8 @@ few people placed (the no-twins rule). POOL caps the distinct agents used per ro
     person("walk", loc, facing, speed=0.35)      feet planted at any speed: stride change or time-warp
     pts = rope_points(inst, along=d); rope = <curve through pts>; hook_rope(rope)   rope held in both hands
     slide_stats(col), grips(col)                 foot slide per step, measured hand grips (checks, ropes)
+    crowd_field(area, density, roles, camera=cam)   thousands of people (or rope_team units), distance LOD
+    to_library("egypt_v6"); assemble("crowd_role/egypt_v6_mason", register_as="mason")   asset-library units
 """
 import importlib
 import math
@@ -423,6 +425,8 @@ def build_body(spec, rig_type, name, seed, work, costume=None, join_head=True):
     body["kd"], body["gname"] = _body_kd(h)
     shell = costume.head(body) if _hook(costume, "head") else None
     head = (_join(parts[0], parts[1:] + [shell]) if parts else shell) if join_head else shell
+    if head is not None and head.parent is None:
+        head.parent = rig                                    # agents copy the rig's children
     if head is not None:
         head.name = f"head_{name}"
         for m in head.modifiers:
@@ -881,6 +885,11 @@ def motion(recipe, dirs, cache):
         bones = list(recipe[4]) if len(recipe) > 4 else ["LowerBack"]
         mode = recipe[5] if len(recipe) > 5 else "world"
         return mocap.layer(base, over, bones, base_frame=recipe[2], mode=mode, name=f"{base['name']}@{recipe[2]}+{over['name']}")
+    if op == "capture":      # (name,): a recorded motion (worldkit.library motion/<name> or $WORLDKIT_MOTIONS/<name>)
+        from .characters import load_motion
+        clip = load_motion(_capture_dir(recipe[1]))
+        clip["name"] = f"capture:{recipe[1]}"
+        return clip
     if op == "aim":          # (clip, dirs | preset | callable[, ref])
         clip = motion(recipe[1], dirs, cache)
         d = recipe[2]
@@ -1089,6 +1098,14 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
     # Mixamo hero roles: a role naming clips by search terms plays the first matching FBX (on Mixamo-rigged
     # copies of the same bodies), or its CMU recipe when none was downloaded
     roles = {k: dict(r) for k, r in roles.items()}
+    for kind, role in roles.items():                     # captured motions first (the user's own recordings)
+        cap = next((n for n in role.get("capture", ()) if _capture_dir(n)), None)
+        if cap:
+            role["clip"] = ("capture", cap)
+            role.pop("mixamo", None)
+            log(f"{kind}: captured motion {cap}")
+        elif role.get("capture"):
+            log(f"{kind}: no capture {role['capture']} yet")
     for kind, role in roles.items():
         if role.get("mixamo") and "fbx" not in role:
             path = find_fbx(mixamo or [], role["mixamo"])
@@ -1108,7 +1125,9 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
         return out
 
     cmu = {k: r for k, r in roles.items() if "fbx" not in r}
-    built = [build_body(s, "cmu_mb", f"b{i}", body_seed + i, work, costume) for i, s in enumerate(bodies)] if cmu else []
+    faces = {c.get("body") for c in cast.values() if c.get("face")}      # faces need brows/lashes apart
+    built = [build_body(s, "cmu_mb", f"b{i}", body_seed + i, work, costume, join_head=i not in faces)
+             for i, s in enumerate(bodies)] if cmu else []
     log(f"{len(built)} cmu bodies in {time.time() - t0:.0f} s")
     for kind, role in cmu.items():
         tk = time.time()
@@ -1522,6 +1541,8 @@ def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=
             fx, fy = -math.sin(facing + r), math.cos(facing + r)
         look = math.degrees(math.atan2(fx * t.y - fy * t.x, fx * t.x + fy * t.y))
     col = pick(role, seed, loc, parent, pool, body, head, look)
+    if cast is not None and CONFIG["cast"][cast].get("face"):        # a captured face, when it was recorded
+        col = faced(col, CONFIG["cast"][cast]["face"], frame_start=(frames or (1, 0))[0])
     fps = CONFIG.get("fps", 30)                          # walk speeds are per frame of the library's fps
     if speed is not None and col.get("walk_speed"):
         col, scale = speed_match(col, speed / fps, scale)
@@ -1573,3 +1594,378 @@ def install(target, pose_roles, frames=None, joints=None, pool=None, hands=True)
 
     target.person = animated
     target.joint = joint
+
+
+# ---------------------------------------------------------------- crowds at scale: distance LOD
+def _camera_xy(camera, frames, step=10):
+    if camera is None:
+        return []
+    if isinstance(camera, (tuple, list)) and camera and isinstance(camera[0], (int, float)):
+        return [(camera[0], camera[1])]
+    if isinstance(camera, (tuple, list)):
+        return [(p[0], p[1]) for p in camera]
+    sc = bpy.context.scene
+    f0, f1 = frames or (sc.frame_start, sc.frame_end)
+    from . import track
+    return [tuple(track.camera_at(camera, f)[0].translation[:2]) for f in range(f0, f1 + 1, step)]
+
+
+def crowd_field(area, density, roles, camera=None, lod=((40.0, None), (150.0, 8), (1e9, 2)), seed=0, avoid=(),
+                z=0.0, facing=None, frames=None, unit=None, parent=None, speed=None):
+    """Fill rectangle `area` (x0, x1, y0, y1) with people (or `unit`s) at `density` per m², GPU-friendly at any
+    count: each distinct agent costs one deformed mesh per frame and every instance of it is free, so the tier a
+    point falls in (its distance to the camera path, `lod` = [(max distance m, agents per role: None = all)])
+    caps how many distinct agents serve it. Near the camera: the whole library (no twins); far: a few agents.
+    roles: {role: weight}. camera: camera object (path sampled over `frames`), (x, y), or [(x, y)].
+    avoid: footprints() boxes. facing: angle, callable(x, y) -> angle, or None (random).
+    unit(loc, facing, tier, seed) places a composite instead (a rope team...). Returns stats:
+    {"placed", "tiers": [count per tier], "distinct": distinct agent collections used}."""
+    rnd = random.Random(seed)
+    x0, x1, y0, y1 = area
+    cell = 1.0 / math.sqrt(max(density, 1e-6))
+    cams = _camera_xy(camera, frames)
+    names, weights = list(roles), [roles[k] for k in roles]
+    tiers = [0] * len(lod)
+    used = set()
+    placed = 0
+    y = y0 + cell / 2
+    while y < y1:
+        x = x0 + cell / 2
+        while x < x1:
+            px, py = x + rnd.uniform(-0.4, 0.4) * cell, y + rnd.uniform(-0.4, 0.4) * cell
+            f = facing(px, py) if callable(facing) else (facing if facing is not None else rnd.uniform(-math.pi, math.pi))
+            sd = rnd.randrange(10 ** 6)
+            role = rnd.choices(names, weights)[0]
+            x += cell
+            if any(bx0 - 0.4 < px < bx1 + 0.4 and by0 - 0.4 < py < by1 + 0.4 for _, bx0, bx1, by0, by1 in avoid):
+                continue
+            d = min((math.hypot(px - cx, py - cy) for cx, cy in cams), default=0.0)
+            t = next((i for i, (dmax, _) in enumerate(lod) if d <= dmax), len(lod) - 1)
+            tiers[t] += 1
+            if unit is not None:
+                unit((px, py, z), f, t, sd)
+            else:
+                e = person(role, (px, py, z), f, seed=sd, parent=parent, frames=frames, pool=lod[t][1] or 0,
+                           speed=speed)
+                used.add(e.instance_collection.name)
+            placed += 1
+        y += cell
+    return {"placed": placed, "tiers": tiers, "distinct": len(used)}
+
+
+def rope_team(loc, facing, n=6, spacing=1.0, role=None, sledge=None, rope=None, pool=None, hook=True, speed=None,
+              t0=0.0, t1=0.0, fps=None, seed=0, name="team"):
+    """A hauling team: an object from `sledge(name, (0, 0, 0), facing)` (with a "front" custom point, local +Y),
+    two lines of `n` haulers, and two ropes from `rope(name, points)` running through both hands of each hauler
+    (hooked to them when `hook`; far teams skip the hooks: no per-frame cost). speed (m/s): the team moves from
+    t0 to t1 (s) and the haulers walk with it, feet planted (role default "haul_walk", else "haul").
+    pool caps distinct agents (LOD). Returns the team's root empty."""
+    rnd = random.Random(seed)
+    fps = fps or CONFIG.get("fps", 30)
+    d = Vector((-math.sin(facing), math.cos(facing), 0.0))
+    side = Vector((-d.y, d.x, 0.0))
+    grp = bpy.data.objects.new(name, None)
+    bpy.context.scene.collection.objects.link(grp)
+    front = d * 1.2 + Vector((0, 0, 0.35))
+    if sledge is not None:
+        sl = sledge(f"{name}_sledge", (0, 0, 0), facing)
+        sl.parent = grp
+        if "front" in sl.keys():
+            front = Matrix.Rotation(facing, 4, "Z") @ Vector(sl["front"])
+    role = role or ("haul_walk" if speed and "haul_walk" in LIB else "haul")
+    for s in (-1, 1):
+        pts = [front + side * 0.3 * s]
+        for i in range(n):
+            base = front + d * (1.5 + i * spacing) + side * (0.6 * s + rnd.uniform(-0.07, 0.07))
+            h = person(role, (base.x, base.y, 0.0), facing + rnd.uniform(-0.03, 0.03), seed=rnd.randrange(10 ** 6),
+                       scale=rnd.uniform(0.96, 1.04), parent=grp, pool=pool, speed=speed or None, travel=False)
+            pts += rope_points(h, along=d)
+        tail = pts[-1] + d * 1.2
+        pts += [tail + Vector((0, 0, -0.6)), Vector((tail.x, tail.y, 0.03)) + d * 0.8]
+        if rope is not None:
+            r = rope(f"{name}_rope{s}", [tuple(p) for p in pts])
+            r.parent = grp
+            if hook:
+                hook_rope(r)
+        _PENDING.clear()
+    grp.location = loc
+    if speed:
+        for t, p in ((t0, Vector(loc)), (t1, Vector(loc) + d * speed * (t1 - t0))):
+            grp.location = p
+            grp.keyframe_insert("location", frame=round(t * fps))
+        for fc in grp.animation_data.action.fcurves:
+            for kp in fc.keyframe_points:
+                kp.interpolation = "LINEAR"
+    return grp
+
+
+# ---------------------------------------------------------------- captured motions and faces
+def _capture_dir(name):
+    """The folder of captured motion `name`: library item motion/<name> (worldkit.library), else
+    $WORLDKIT_MOTIONS/<name> (worldkit.characters). None when it has not been recorded yet."""
+    try:
+        from . import library as L
+        if L.exists(f"motion/{name}"):
+            return L.get(f"motion/{name}").dir
+    except Exception:
+        pass
+    from .characters import MOTIONS
+    p = os.path.join(MOTIONS, name)
+    return p if os.path.isdir(p) else None
+
+
+def face_data(name):
+    """A captured face performance (scripts/face_capture.py JSON): library item face/<name>, else
+    <data>/faces/<name>.json; None when missing."""
+    try:
+        from . import library as L
+        if L.exists(f"face/{name}"):
+            it = L.get(f"face/{name}")
+            f = next((it.path(x) for x in it["files"] if x.endswith(".json")), None)
+            if f:
+                return f
+    except Exception:
+        pass
+    p = os.path.join(config.DATA, "faces", f"{name}.json")
+    return p if os.path.exists(p) else None
+
+
+_FACED = {}
+
+
+def faced(col, face, frame_start=1):
+    """A private copy of agent `col` whose body plays the captured face `face` (ARKit units keyed from the
+    capture; brows and lashes follow when the body was built with join_head=False). Cached per (agent, face)."""
+    key = (col.name, face)
+    if key in _FACED:
+        return _FACED[key]
+    data = face_data(face)
+    if data is None:
+        return col
+    from . import characters as CH
+    new = _copy_agent(col, f"_face_{face}")
+    body = next(o for o in new.all_objects if o.type == "MESH" and o.data.attributes.get("ag_dust") is not None)
+    body.data = body.data.copy()                              # its own mesh: face keys are per character
+    CH.face_units(body)
+    CH.face_keys(body, data, frame_start=frame_start)
+    _FACED[key] = new
+    return new
+
+
+# ---------------------------------------------------------------- the asset library: units and recipes
+def _agent_parts(col):
+    rig = rig_of(col)
+    out = dict(rig=rig, body=None, heads=[], garments=[], props=[], empties=[])
+    for o in col.all_objects:
+        if o is rig:
+            continue
+        if o.type == "EMPTY":
+            out["empties"].append(o)
+        elif o.type == "MESH" and o.data.attributes.get("ag_dust") is not None:
+            out["body"] = o
+        elif o.type == "MESH" and o.data.name.startswith("prop_"):
+            out["props"].append(o)
+        elif o.type == "MESH" and (o.name.startswith("head_") or any(k in o.name.lower() for k in ("eye", "brow", "lash", "high-poly"))):
+            out["heads"].append(o)                               # hair/headcloth/wig (+ eyes, brows, lashes)
+        elif o.type == "MESH":
+            out["garments"].append(o)
+    return out
+
+
+def _unit_copy(ob):
+    c = ob.copy()
+    c.parent = None
+    c.animation_data_clear()
+    c.constraints.clear() if hasattr(c.constraints, "clear") else None
+    return c
+
+
+def _plain(v):
+    """IDProperty / mathutils values -> JSON-able."""
+    if hasattr(v, "to_list"):
+        return v.to_list()
+    if hasattr(v, "to_dict"):
+        return v.to_dict()
+    if isinstance(v, (list, tuple)) or (hasattr(v, "__len__") and not isinstance(v, (str, dict))):
+        return [_plain(x) for x in v]
+    return v
+
+
+def to_library(prefix, licence="CC0 (MakeHuman assets, procedural) + CMU mocap (free incl. commercial)", tags=(),
+               roles=None, source=None):
+    """Store the loaded agent library as the smallest reusable units of worldkit.library: rig/, body/, head/,
+    garment/ (per body), prop/ (per prop mesh), motion/ (per role: its baked actions, cloth sway included), then
+    recipes crowd_role/<prefix>_<role> (every agent: parts, timing, props, look) and character/ for the cast.
+    assemble(ref) rebuilds the agents from these alone. Returns {"units": n, "recipes": n}."""
+    from . import library as L
+    tags = list(tags)
+    src = dict(source or {}, code="worldkit.agents.build", config={k: CONFIG.get(k) for k in ("frames", "fps")})
+    done, n_units, n_rec = {}, 0, 0
+    pool = {k: v for k, v in LIB.items() if roles is None or k in roles}
+
+    def unit(kind, name, obj, extra_tags=(), note="", **params):
+        nonlocal n_units
+        ref = f"{kind}/{prefix}_{name}"
+        if ref not in done:
+            c = _unit_copy(obj)
+            L.save_blend(kind, f"{prefix}_{name}", [c], tags=tags + list(extra_tags), licence=licence, source=src,
+                         params=params, note=note)
+            bpy.data.objects.remove(c)
+            done[ref] = True
+            n_units += 1
+        return ref
+
+    for role, cols in pool.items():
+        allc = cols + LOOKS.get(role, [])
+        acts = {AG_strip.action for c in allc for AG_strip in [_strip(rig_of(c))] if AG_strip is not None}
+        looks = {st.action for c in allc for t in rig_of(c).animation_data.nla_tracks for st in t.strips
+                 if st.blend_type == "COMBINE"}
+        mref = f"motion/{prefix}_{role}"
+        L.save_blend("motion", f"{prefix}_{role}", list(acts | looks), tags=tags + [role], licence=licence, source=src,
+                     params={"role": {k: (v if isinstance(v, (str, int, float, bool, list, tuple, dict, type(None))) else str(v))
+                                      for k, v in CONFIG["roles"].get(role, {}).items()}},
+                     note=f"{role}: retargeted, looped clip per body with its baked cloth sway (skirt bones)")
+        n_units += 1
+        agents = []
+        for c in allc:
+            p = _agent_parts(c)
+            b = c.get("body", "x") + ("_mx" if c.get("rig") == "mixamo" else "")   # Mixamo-rigged copies: own units
+            rig = p["rig"]
+            ent = dict(name=c.name, body=c.get("body", "x"), kind=c.get("kind", role),
+                       props={k: _plain(c[k]) for k in c.keys() if k not in ("kind", "body")})
+            ent["rig"] = unit("rig", b, rig, ["rig"], note="armature with skirt bones", bones=len(rig.data.bones))
+            if p["body"] is not None:
+                ent["body_unit"] = unit("body", b, p["body"], ["body"], spec=CONFIG["bodies"][int(b[1:])] if
+                                        b[1:].isdigit() and b[0] == "b" and int(b[1:]) < len(CONFIG["bodies"]) else {})
+            ent["heads"] = [unit("head", f"{b}_{_head_of(c) or 'face'}" + ("" if h.name.startswith("head_") else
+                                 "_" + "".join(ch if ch.isalnum() else "_" for ch in h.data.name).strip("_")),
+                                 h, ["head"]) for h in p["heads"]]
+            ent["garments"] = [unit("garment", f"{b}_" + "".join(ch if ch.isalnum() else "_" for ch in g.data.name.split("_")[0]),
+                                    g, ["garment"]) for g in p["garments"]]
+            ent["strips"] = [dict(action=st.action.name, start=st.frame_start, a0=st.action_frame_start,
+                                  a1=st.action_frame_end, scale=st.scale, repeat=st.repeat, blend=st.blend_type,
+                                  extrapolation=st.extrapolation)
+                             for t in rig.animation_data.nla_tracks for st in t.strips]
+            ent["pose"] = {pb.name: [list(map(float, pb.location)), list(map(float, pb.rotation_quaternion))] for pb in rig.pose.bones
+                           if pb.location.length > 1e-6 or abs(pb.rotation_quaternion.w - 1.0) > 1e-6}
+            ent["empties"] = [dict(name=e.name, bone=e.parent_bone or None, loc=list(map(float, e.location)),
+                                   size=e.empty_display_size) for e in p["empties"]]
+            ent["prop_list"] = []
+            for o in p["props"]:
+                pr = unit("prop", o.data.name[5:], o, ["prop"])
+                cons = [dict(type=k.type, target=("rig" if k.target == rig else k.target.name if k.target else None),
+                             track_axis=getattr(k, "track_axis", None)) for k in o.constraints]
+                ent["prop_list"].append(dict(unit=pr, name=o.name, bone=o.parent_bone, parent_type=o.parent_type,
+                                             basis=[list(map(float, r)) for r in o.matrix_basis], constraints=cons))
+            agents.append(ent)
+        L.add("crowd_role", f"{prefix}_{role}", recipe={"motion": mref,
+                                                       "units": sorted({u for e in agents for u in
+                                                                        [e["rig"], e.get("body_unit")] + e["heads"] + e["garments"]
+                                                                        + [p["unit"] for p in e["prop_list"]] if u})},
+              tags=tags + [role, "crowd_role"], licence=licence, source=src,
+              params={"agents": agents, "yaw": CONFIG["roles"].get(role, {}).get("yaw", math.pi)},
+              note=f"{len(agents)} agents of {role}; worldkit.agents.assemble() rebuilds them")
+        n_rec += 1
+    for cname, c in CONFIG.get("cast", {}).items():
+        tag = c["body"] if isinstance(c["body"], str) else f"b{c['body']}"
+        motions = {r: f"motion/{prefix}_{r}" for r in c.get("roles", ()) if r in pool}
+        rig = f"rig/{prefix}_{tag}"
+        rec = {"rig": rig, "body": f"body/{prefix}_{tag}", "motions": motions}
+        heads = [r for r in done if r.startswith(f"head/{prefix}_{tag}_")]
+        gar = [r for r in done if r.startswith(f"garment/{prefix}_{tag}_")]
+        if heads:
+            rec["head"] = heads[0] if len(heads) == 1 else heads
+        if gar:
+            rec["garments"] = gar
+        if c.get("face"):
+            if face_data(c["face"]):
+                rec["face"] = f"face/{c['face']}"
+        if all(r in done for r in (rig, rec["body"])):
+            L.add("character", f"{prefix}_{cname}", recipe=rec, tags=tags + ["cast"], licence=licence, source=src,
+                  params={"cast": {k: v for k, v in c.items() if k != "roles"}, "roles": list(c.get("roles", ()))},
+                  note=f"the cast member {cname}: one body, head and kilt in every role he plays")
+            n_rec += 1
+    return {"units": n_units, "recipes": n_rec}
+
+
+_UNITS = {}
+
+
+def _load_unit(ref):
+    if ref not in _UNITS:
+        from . import library as L
+        got = L.load_blend(ref)
+        _UNITS[ref] = got
+        for o in got.get("objects", []):                        # units are templates: not in the scene
+            for c in list(o.users_collection):
+                c.objects.unlink(o)
+    return _UNITS[ref]
+
+
+def assemble(ref, register_as=None):
+    """Rebuild the agents of a crowd_role recipe (to_library) from its units alone, in a new file or project:
+    rigs, bodies, heads, garments, props, actions and NLA timing. With register_as, they become LIB[role].
+    Returns the collections."""
+    from . import library as L
+    it = L.get(ref)
+    acts = {a.name: a for a in _load_unit(it["recipe"]["motion"]).get("actions", [])}
+    cols = []
+    for ent in it["params"]["agents"]:
+        col = bpy.data.collections.new(ent["name"])
+        rig = _load_unit(ent["rig"])["objects"][0].copy()
+        rig.name = ent["name"]
+        col.objects.link(rig)
+        for bn, (loc, q) in ent.get("pose", {}).items():
+            pb = rig.pose.bones.get(bn)
+            if pb is not None:
+                pb.rotation_mode = "QUATERNION"
+                pb.location, pb.rotation_quaternion = loc, q
+        rig.animation_data_create()
+        for s in ent["strips"]:
+            a = acts.get(s["action"]) or bpy.data.actions.get(s["action"])
+            trk = rig.animation_data.nla_tracks.new()
+            st = trk.strips.new(a.name, int(s["start"]), a)
+            st.blend_type = s["blend"]
+            st.action_frame_start, st.action_frame_end = s["a0"], s["a1"]
+            st.scale, st.repeat = s["scale"], s["repeat"]
+            st.extrapolation = s["extrapolation"]
+            if hasattr(st, "action_slot") and a.slots and st.action_slot is None:
+                st.action_slot = a.slots[0]
+        for r in [ent.get("body_unit")] + ent.get("heads", []) + ent.get("garments", []):
+            if not r:
+                continue
+            o = _load_unit(r)["objects"][0].copy()
+            col.objects.link(o)
+            o.parent = rig
+            for m in o.modifiers:
+                if m.type == "ARMATURE":
+                    m.object = rig
+        named = {}
+        for e in ent.get("empties", []):
+            t = bpy.data.objects.new(e["name"], None)
+            col.objects.link(t)
+            t.parent = rig
+            t.location = e["loc"]
+            t.empty_display_size = e["size"]
+            named[e["name"]] = t
+        for p in ent.get("prop_list", []):
+            o = bpy.data.objects.new(p["name"], _load_unit(p["unit"])["objects"][0].data)
+            col.objects.link(o)
+            o.parent = rig
+            o.parent_type = p["parent_type"]
+            o.parent_bone = p["bone"] or ""
+            o.matrix_parent_inverse = Matrix.Identity(4)
+            o.matrix_basis = Matrix(p["basis"])
+            for k in p["constraints"]:
+                c = o.constraints.new(k["type"])
+                c.target = rig if k["target"] == "rig" else named.get(k["target"])
+                if k.get("track_axis") and hasattr(c, "track_axis"):
+                    c.track_axis = k["track_axis"]
+        for k, v in ent.get("props", {}).items():
+            col[k] = v
+        col["kind"], col["body"] = ent.get("kind", ""), ent["body"]
+        cols.append(col)
+    if register_as:
+        register(register_as, [c for c in cols if c.get("look") is None], it["params"].get("yaw", math.pi))
+        LOOKS[register_as] = [c for c in cols if c.get("look") is not None]
+    return cols

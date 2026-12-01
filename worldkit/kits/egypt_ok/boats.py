@@ -240,7 +240,7 @@ def boat(name, loc, heading, L=20.0, cargo=4, crew=5, sail=True, seed=0, white=T
     fl.parent = root
     A = _agents()
     if A is not None:                                             # the deck crew stands, talks, points: only the
-        idle = [c for k in IDLE_KINDS for c in A.LIB.get(k, [])]  # rowers at the oars row
+        idle = [c for k in IDLE_KINDS for c in (A.free(k) if hasattr(A, "free") else A.LIB.get(k, []))]  # rowers at the oars row
         for ch in fl.children:
             col = getattr(ch, "instance_collection", None)
             if idle and col is not None and col.get("kind") in ("row", "push"):
@@ -480,7 +480,7 @@ def bring_to_life(root, moving, frame_start, frame_end):
             oar.rotation_quaternion = Vector((1.0, 0.0, 0.03)).normalized().to_track_quat("X", "Z")
             col = getattr(rower, "instance_collection", None) if rower else None
             if A is not None and col is not None and col.get("kind") == "row":
-                idle = [c for k in IDLE_KINDS for c in A.LIB.get(k, [])]
+                idle = [c for k in IDLE_KINDS for c in (A.free(k) if hasattr(A, "free") else A.LIB.get(k, []))]
                 rower.instance_collection = random.Random(rower.name).choice(idle)
             continue
         frames = list(range(frame_start - 2, frame_end + 3))
