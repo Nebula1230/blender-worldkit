@@ -158,9 +158,12 @@ _wk_missing_libs() {
   local prefix="$1" mod="$2" d
   d="$("$prefix/bin/python" -c "import importlib.util as u, os, sys; s = u.find_spec(sys.argv[1]); print(os.path.dirname(s.origin) if s and s.origin else '')" "$mod" 2>/dev/null || true)"
   [[ -n "$d" ]] || return 0
-  find "$d" -name '*.so*' -type f -print0 \
+  # optional framework plug-ins (open3d's *_ops.so for PyTorch / TensorFlow) load those frameworks' own libraries
+  # only when used through them: not system libraries, so neither they nor their dependencies are checked
+  find "$d" -name '*.so*' -type f ! -name '*_ops.so*' ! -path '*/ml/*' -print0 \
     | LD_LIBRARY_PATH="$prefix/lib/wk-runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" xargs -0 -r ldd 2>/dev/null \
-    | awk '/=> not found/ { print $1 }' | grep -Ev '^lib(cuda|nvidia-|nvcuvid|nvoptix)' | sort -u || true   # driver libs: GPU machine only
+    | awk '/=> not found/ { print $1 }' \
+    | grep -Ev '^lib(cuda|nvidia-|nvcuvid|nvoptix)|^lib(torch|c10|tensorflow|Open3D)' | sort -u || true   # driver libs: GPU machine only
 }
 
 env_fix_libs() {
@@ -187,6 +190,12 @@ export LD_LIBRARY_PATH="${WK_SAVED_LD_LIBRARY_PATH:-}"; unset WK_SAVED_LD_LIBRAR
 [ -n "$LD_LIBRARY_PATH" ] || unset LD_LIBRARY_PATH
 EOF
   libs="$(_wk_missing_libs "$prefix" "$mod")"
-  if [[ -n "$libs" ]]; then echo "!! $mod in conda env $env still misses:" $libs "(install them as system packages)"; return 0; fi
+  if [[ -n "$libs" ]]; then
+    # the import is the real test: a library only an unused part of the package needs is not a problem
+    if LD_LIBRARY_PATH="$prefix/lib/wk-runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$prefix/bin/python" -c "import $mod" >/dev/null 2>&1; then
+      echo "  $mod: imports fine (unresolved but unused by the import:" $libs ")"; return 0
+    fi
+    echo "!! $mod in conda env $env still misses:" $libs "(install them as system packages)"; return 0
+  fi
   echo "  $mod: libraries resolved (LD_LIBRARY_PATH set when $env is activated)"
 }

@@ -17,7 +17,15 @@ jobs:
           python-version: "3.11"
       - run: pip install pyyaml pytest
       - name: pytest (registry, spec, compile, bundle, fingerprint)
-        run: python -m pytest -q tests
+        # failures are also written as annotations: readable without signing in (the API's check-run annotations)
+        run: |
+          python -m pytest -q -rfE --tb=short tests > "$RUNNER_TEMP/pytest.txt" 2>&1; rc=$?
+          cat "$RUNNER_TEMP/pytest.txt"
+          if [ $rc -ne 0 ]; then
+            grep -E '^(FAILED|ERROR) |^E  ' "$RUNNER_TEMP/pytest.txt" | head -30 | while IFS= read -r l; do echo "::error::$l"; done
+            tail -3 "$RUNNER_TEMP/pytest.txt" | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          exit $rc
       - name: spec CLI on the example
         run: |
           python scripts/video.py check examples/specs/demo_cairo.yaml
