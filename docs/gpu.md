@@ -193,7 +193,6 @@ models generated on the GPU). Download that one file; on the laptop
 (identical files skipped, `--dry-run` to preview, `--keep` to never replace). `results.py list <archive>` shows
 what is inside and the git commits it was made with. A Lightning **Job** may lose its disk when it ends: run
 from the Studio terminal (nohup) or copy the archive to persistent storage before the job finishes.
-
 ## Several GPUs
 On a machine with more than one GPU (e.g. Lightning's T4 x2), `render_scene.sh` pins each parallel render job to one
 card, round-robin (`CUDA_VISIBLE_DEVICES`), so `--jobs 2` on 2 cards = one job per card, `--jobs 4` = two per card;
