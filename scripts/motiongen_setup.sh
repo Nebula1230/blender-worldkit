@@ -14,7 +14,7 @@ set -eo pipefail
 B="${1:-kimodo}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
-command -v nvidia-smi >/dev/null || { echo "motiongen_setup: skipped (no NVIDIA GPU here; run it on the GPU machine)"; exit 0; }
+[ "${WORLDKIT_PREFETCH:-0}" = 1 ] || command -v nvidia-smi >/dev/null || { echo "motiongen_setup: skipped (no NVIDIA GPU here; run it on the GPU machine)"; exit 0; }
 if [ "$B" != kimodo ] && [ "${WORLDKIT_ALLOW_NONCOMMERCIAL:-0}" != 1 ]; then
   echo "motiongen_setup: $B is non-commercial (AMASS/HumanML3D weights, SMPL); set WORLDKIT_ALLOW_NONCOMMERCIAL=1 for a"
   echo "personal / non-commercial project, or use the commercial-safe default: kimodo"; exit 2

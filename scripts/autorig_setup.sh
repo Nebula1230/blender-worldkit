@@ -6,7 +6,7 @@ set -eo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
 U="$TOOLS/UniRig"
-command -v nvidia-smi >/dev/null || { echo "autorig_setup: skipped (no NVIDIA GPU here; run it on the GPU machine)"; exit 0; }
+[ "${WORLDKIT_PREFETCH:-0}" = 1 ] || command -v nvidia-smi >/dev/null || { echo "autorig_setup: skipped (no NVIDIA GPU here; run it on the GPU machine)"; exit 0; }
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda env list | grep -q "^unirig " || conda create -y -n unirig python=3.11
 conda activate unirig

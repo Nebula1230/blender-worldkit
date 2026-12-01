@@ -10,7 +10,7 @@ set -eo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
 G="$TOOLS/GVHMR"
-command -v nvidia-smi >/dev/null || { echo "videomocap_setup: skipped (no NVIDIA GPU here)"; exit 0; }
+[ "${WORLDKIT_PREFETCH:-0}" = 1 ] || command -v nvidia-smi >/dev/null || { echo "videomocap_setup: skipped (no NVIDIA GPU here)"; exit 0; }
 [ "${WORLDKIT_ALLOW_NONCOMMERCIAL:-0}" = 1 ] || { echo "videomocap_setup: GVHMR + SMPL are non-commercial; set WORLDKIT_ALLOW_NONCOMMERCIAL=1 (personal project) or use scripts/pose_capture.py"; exit 2; }
 source "$(conda info --base)/etc/profile.d/conda.sh"
 [ -d "$G/.git" ] || git clone https://github.com/zju3dv/GVHMR.git "$G"

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Install every tool and download every model ONCE, on a cheap CPU machine (e.g. switch a Lightning Studio to a CPU
+# machine: its disk persists), so the GPU machine never pays GPU prices for downloads. Then switch back to the GPU.
+#
+#   bash scripts/prefetch_all.sh              # everything below (re-runnable: finished steps are skipped)
+#   bash scripts/prefetch_all.sh --list       # what would run, and the disk it needs
+#   bash scripts/prefetch_all.sh --only comfyui,wan,trellis
+#
+# Steps (approximate disk):
+#   core      Blender 4.5, extensions, MakeHuman packs, CMU clips, RIFE, ffmpeg      gpu_cloud_setup.sh      ~1 GB
+#   comfyui   ComfyUI + Manager                                                     --with-comfyui           ~6 GB
+#   wan       Wan 2.1 VACE: 14B fp8 when the setup offers it (fits 24 GB cards), else 1.3B  --with-wan*      ~10-24 GB
+#   mmaudio   MMAudio (AI foley)                                                    --with-mmaudio           ~6 GB
+#   trellis   TRELLIS image/text-to-3D env (CUDA extensions compiled for T4..H100)  gen3d_setup.sh           ~12 GB
+#   chars     MediaPipe, Quaternius CC0 packs, face units                           characters_setup.sh      ~2 GB
+#   autorig   UniRig auto-rigging                                                   autorig_setup.sh         ~5 GB
+#   motion    text-to-motion (Kimodo; MDM/MoMask behind the personal-use switch)    motiongen_setup.sh       ~8 GB
+#   mocap     GVHMR video-to-motion (personal use; SMPL files need your free account, see its messages)  ~6 GB
+# Gated downloads (a Hugging Face token in ~/.config/worldkit/hf_token, or SMPL registration) are reported, not failed.
+set -uo pipefail
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+ALL=(core comfyui wan mmaudio trellis chars autorig motion mocap)
+ONLY=""; LIST=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --only) ONLY="$2"; shift 2;;
+    --list) LIST=1; shift;;
+    -h|--help) sed -n 2,22p "$0"; exit 0;;
+    *) echo "unknown option $1"; exit 2;;
+  esac
+done
+want() { [[ -z "$ONLY" || ",$ONLY," == *",$1,"* ]]; }
+export WORLDKIT_PREFETCH=1
+export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-7.5;8.0;8.6;8.9;9.0}"
+[ -f "$HOME/.config/worldkit/hf_token" ] && export HF_TOKEN="$(cat "$HOME/.config/worldkit/hf_token")"
+LOG="${WORLDKIT_PREFETCH_LOG:-$REPO/prefetch.log}"
+
+wan_flag="--with-wan"
+grep -q -- "--with-wan-14b-fp8" "$REPO/scripts/gpu_cloud_setup.sh" && wan_flag="--with-wan-14b-fp8"
+
+declare -A CMD=(
+  [core]="bash $REPO/scripts/gpu_cloud_setup.sh"
+  [comfyui]="bash $REPO/scripts/gpu_cloud_setup.sh --with-comfyui"
+  [wan]="bash $REPO/scripts/gpu_cloud_setup.sh --with-comfyui $wan_flag"
+  [mmaudio]="bash $REPO/scripts/gpu_cloud_setup.sh --with-mmaudio"
+  [trellis]="bash $REPO/scripts/gen3d_setup.sh"
+  [chars]="bash $REPO/scripts/characters_setup.sh"
+  [autorig]="bash $REPO/scripts/autorig_setup.sh"
+  [motion]="bash $REPO/scripts/motiongen_setup.sh"
+  [mocap]="bash $REPO/scripts/videomocap_setup.sh"
+)
+
+free_gb=$(df -BG --output=avail "$REPO" | tail -1 | tr -dc 0-9)
+echo "== prefetch: $free_gb GB free on $(df --output=target "$REPO" | tail -1); plan ~60-80 GB for everything"
+if [[ $LIST == 1 ]]; then
+  for s in "${ALL[@]}"; do want "$s" && echo "  $s: ${CMD[$s]}"; done
+  exit 0
+fi
+(( free_gb < 20 )) && { echo "not enough disk (< 20 GB free): free some space or use --only"; exit 1; }
+
+declare -A RES
+for s in "${ALL[@]}"; do
+  want "$s" || continue
+  echo -e "\n######## $s  ($(date +%H:%M))" | tee -a "$LOG"
+  script="${CMD[$s]#bash }"; script="${script%% *}"
+  [[ -f "$script" ]] || { echo "  missing $script: skipped" | tee -a "$LOG"; RES[$s]="missing"; continue; }
+  if ${CMD[$s]} >> "$LOG" 2>&1; then RES[$s]="ok"; else RES[$s]="FAILED (see $LOG)"; fi
+  echo "  $s: ${RES[$s]}"
+done
+echo -e "\n== summary"
+for s in "${ALL[@]}"; do want "$s" && echo "  $s: ${RES[$s]:-skipped}"; done
+echo "  disk free now: $(df -BG --output=avail "$REPO" | tail -1 | tr -dc 0-9) GB"
+echo "Switch the machine back to a GPU to render; nothing here needs downloading again."

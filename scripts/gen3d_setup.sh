@@ -14,8 +14,14 @@ TRELLIS_REV="${TRELLIS_REV:-main}"
 mkdir -p "$TOOLS"
 say() { echo -e "\n== $*"; }
 
-command -v nvidia-smi >/dev/null || { echo "gen3d_setup: no NVIDIA GPU here (run it on the GPU machine)"; exit 1; }
-nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+if [ "${WORLDKIT_PREFETCH:-0}" = 1 ]; then
+  # install on a CPU machine: compile the CUDA extensions for the usual cloud cards (T4, A10G/L4, A100, H100)
+  export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-7.5;8.0;8.6;8.9;9.0}"
+  echo "gen3d_setup: prefetch mode (no GPU needed), CUDA archs $TORCH_CUDA_ARCH_LIST"
+else
+  command -v nvidia-smi >/dev/null || { echo "gen3d_setup: no NVIDIA GPU here (run it on the GPU machine, or WORLDKIT_PREFETCH=1 to install anyway)"; exit 1; }
+  nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+fi
 
 CONDA_BASE="$(conda info --base 2>/dev/null || true)"
 if [ -z "$CONDA_BASE" ]; then
