@@ -33,6 +33,7 @@ if REPO not in sys.path:
 def _load(path):
     spec = importlib.util.spec_from_file_location("worldkit_scene", path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod                  # scene modules may hand themselves to worldkit.shot.run
     sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
     spec.loader.exec_module(mod)
     return mod
@@ -62,6 +63,16 @@ def build(scene_path, out, quality, args):
             print("CREDITS", cp, flush=True)
     except Exception as e:
         print(f"[render] credits not written ({type(e).__name__}: {e})", flush=True)
+    try:
+        from worldkit import track
+        tp = track.write(out, sc)
+        if tp:
+            print("TRACKS", tp, flush=True)
+    except Exception as e:
+        print(f"[render] tracks not written ({type(e).__name__}: {e})", flush=True)
+    if os.environ.get("WORLDKIT_FINGERPRINT") == "1":
+        from worldkit import fingerprint                # compare builds without rendering (refactors)
+        print("FINGERPRINT", fingerprint.write(out, sc), flush=True)
     bpy.ops.file.make_paths_absolute()
     blend = os.path.join(out, "scene.blend")
     bpy.ops.wm.save_as_mainfile(filepath=blend, compress=False)

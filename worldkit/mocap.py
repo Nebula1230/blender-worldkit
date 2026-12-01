@@ -237,9 +237,9 @@ def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=Tr
     hips_end = (FF @ frames[c1]["Hips"]).translation
     lap = Vector((hips_end.x - hips0.x, hips_end.y - hips0.y, 0)) * s
 
-    last = frame_start + int((n_src - 1 - c0) / speed)
-    if loop_to:
-        last = max(last, loop_to)
+    # a looping clip is keyed up to loop_to and no further (keys past it only cost memory: a cached agent
+    # library of looping clips was 7 M keys, most of them after the loop)
+    last = loop_to if loop_to else frame_start + int((n_src - 1 - c0) / speed)
 
     rig.animation_data_create()
     action = bpy.data.actions.new(f"{rig.name}.{clip['name']}")
@@ -299,3 +299,345 @@ def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=Tr
     if hasattr(rig.animation_data, "action_slot") and action.slots and rig.animation_data.action_slot is None:
         rig.animation_data.action_slot = action.slots[0]
     return action
+
+
+# ---------------------------------------------------------------- composing clips
+# Clips are plain dicts of per-frame bone matrices (source armature space), so new motions can be made
+# from existing ones before retargeting: trim a span, hold a pose, put one clip's upper body on another
+# clip's legs, or pin a limb in a fixed pose (an arm holding a load on the shoulder). Only the bones'
+# world rotations and the hips translation are read by apply_clip, so that is all these functions set.
+
+def _children(parents):
+    kids = {}
+    for b, p in parents.items():
+        kids.setdefault(p, []).append(b)
+    return kids
+
+
+def _subtree(parents, roots):
+    kids, out, stack = _children(parents), [], list(roots)
+    while stack:
+        b = stack.pop()
+        if b not in out:
+            out.append(b)
+            stack += kids.get(b, [])
+    return [b for b in _ordered(parents) if b in out]
+
+
+def _heading(fr):
+    v = fr["LeftUpLeg"].translation - fr["RightUpLeg"].translation
+    return math.atan2(v.y, v.x)
+
+
+def _rot(M):
+    return M.to_3x3().normalized()
+
+
+def trim(clip, start, end, name=None):
+    """Frames [start, end) of `clip` as a new clip (find_cycle then searches this span only)."""
+    out = {k: v for k, v in clip.items() if k != "cycle"}
+    out["frames"] = clip["frames"][start:end]
+    out["name"] = name or f"{clip['name']}[{start}:{end}]"
+    return out
+
+
+def layer(base, over, bones, base_frame=None, mode="world", name=None):
+    """`base` with `bones` (and everything below them) moving like `over`.
+
+    base_frame: hold the base at this frame (a kneeling or seated pose) and play `over` on top; the
+    result then lasts as long as `over`. mode "world": the layered bones keep their world orientation
+    from `over` (turned to the base's heading), e.g. a bent-over torso put on kneeling legs; "local":
+    they keep their rotation relative to their parent (an arm motion on any torso).
+    """
+    sel = _subtree(base["parents"], bones)
+    bf, of = base["frames"], over["frames"]
+    n = len(of) if base_frame is not None else len(bf)
+    b_rest = {k: _rot(v) for k, v in base["rest"].items()}
+    o_rest_inv = {k: _rot(v).inverted() for k, v in over["rest"].items()}
+    frames = []
+    for i in range(n):
+        B = bf[base_frame] if base_frame is not None else bf[i % len(bf)]
+        O = of[i % len(of)]
+        fr = dict(B)
+        Rz = Matrix.Rotation(_heading(B) - _heading(O), 3, "Z")
+        for b in sel:
+            if b not in O or b not in b_rest:
+                continue
+            delta = _rot(O[b]) @ o_rest_inv[b]                    # rotation away from the over clip's rest
+            if mode == "world":
+                R = Rz @ delta @ b_rest[b]
+            else:
+                p = base["parents"][b]
+                dp = _rot(O[p]) @ o_rest_inv[p]
+                R = (_rot(fr[p]) @ b_rest[p].inverted()) @ (dp.inverted() @ delta) @ b_rest[b]
+            fr[b] = Matrix.Translation(B[b].translation) @ R.to_4x4()
+        frames.append(fr)
+    return {**{k: v for k, v in base.items() if k != "cycle"}, "frames": frames,
+            "name": name or f"{base['name']}+{over['name']}"}
+
+
+def aim(clip, dirs, ref="Spine1", name=None):
+    """`clip` with some bones held in a fixed pose relative to bone `ref` (e.g. the chest).
+
+    dirs: {bone: (forward, left, up)} direction each bone points to, in the performer's own frame at
+    rest; bones below an aimed bone keep their rest pose relative to it (open hand)."""
+    rest = clip["rest"]
+    R0 = {k: _rot(v) for k, v in rest.items()}
+    left = _left_xy({k: v.translation for k, v in rest.items()}).to_3d()
+    up = Vector((0, 0, 1))
+    fwd = left.cross(up)
+    aimed = {}
+    for b, (f, l, u) in dirs.items():
+        want = (fwd * f + left * l + up * u).normalized()
+        aimed[b] = R0[b].col[1].normalized().rotation_difference(want).to_matrix() @ R0[b]
+    below = [b for b in _subtree(clip["parents"], list(dirs)) if b not in dirs]
+    ref_inv = R0[ref].inverted()
+    frames = []
+    for fr in clip["frames"]:
+        out = dict(fr)
+        D = _rot(fr[ref]) @ ref_inv
+        for b, R in aimed.items():
+            out[b] = Matrix.Translation(fr[b].translation) @ (D @ R).to_4x4()
+        for b in below:
+            p = clip["parents"][b]
+            out[b] = Matrix.Translation(fr[b].translation) @ (_rot(out[p]) @ R0[p].inverted() @ R0[b]).to_4x4()
+        frames.append(out)
+    return {**{k: v for k, v in clip.items() if k != "cycle"}, "frames": frames,
+            "name": name or f"{clip['name']}+aim"}
+
+
+# ---------------------------------------------------------------- reading and trimming baked actions
+def _channels(action):
+    ch = {}
+    for fc in action.fcurves:
+        ch[(fc.data_path, fc.array_index)] = fc
+    return ch
+
+
+def pose_track(rig, action, frames, bones):
+    """Armature-space pose matrices of `bones` at each of `frames`, evaluated from the fcurves of
+    `action` with forward kinematics (no depsgraph, no frame_set: fast with thousands of objects).
+    Returns [{bone: Matrix}] (ancestors of the asked bones are included)."""
+    db = rig.data.bones
+    need = set()
+    for b in bones:
+        bb = db[b]
+        while bb:
+            need.add(bb.name)
+            bb = bb.parent
+    order = [b for b in _ordered({b.name: (b.parent.name if b.parent else None) for b in db}) if b in need]
+    ch = _channels(action)
+    rest = {b: db[b].matrix_local for b in order}
+    rel = {b: (rest[db[b].parent.name].inverted() @ rest[b]) if db[b].parent else rest[b] for b in order}
+    static = {b: (rig.pose.bones[b].rotation_quaternion.copy(), rig.pose.bones[b].location.copy()) for b in order}
+    out = []
+    for f in frames:
+        M = {}
+        for b in order:
+            q0, l0 = static[b]
+            q = Quaternion([ch[(f'pose.bones["{b}"].rotation_quaternion', i)].evaluate(f)
+                            if (f'pose.bones["{b}"].rotation_quaternion', i) in ch else q0[i] for i in range(4)])
+            loc = Vector([ch[(f'pose.bones["{b}"].location', i)].evaluate(f)
+                          if (f'pose.bones["{b}"].location', i) in ch else l0[i] for i in range(3)])
+            basis = Matrix.Translation(loc) @ q.normalized().to_matrix().to_4x4()
+            p = db[b].parent
+            M[b] = (M[p.name] @ rel[b] if p else rest[b]) @ basis
+        out.append(M)
+    return out
+
+
+def prune_constant(rig, action, eps=1e-5):
+    """Remove fcurves that never change (CMU finger channels, unused hip joints...) and store their value
+    on `rig`'s pose instead. Copies of `rig` made afterwards carry the value. Returns removed count."""
+    gone = 0
+    for fc in list(action.fcurves):
+        n = len(fc.keyframe_points)
+        if n < 2:
+            continue
+        co = [0.0] * (2 * n)
+        fc.keyframe_points.foreach_get("co", co)
+        vals = co[1::2]
+        if max(vals) - min(vals) > eps:
+            continue
+        path = fc.data_path
+        if path.startswith("pose.bones["):
+            name = path.split('"')[1]
+            prop = path.rsplit(".", 1)[1]
+            pb = rig.pose.bones.get(name)
+            if pb is not None:
+                getattr(pb, prop)[fc.array_index] = vals[0]
+        action.fcurves.remove(fc)
+        gone += 1
+    return gone
+
+
+# ---------------------------------------------------------------- baked secondary motion (skirts, kilts, robes)
+# A skirt is a ring of hanging bones under the hips; a tiny position-based simulation (spring to the rigid
+# pose + damping + leg collisions + inextensible panels + hem links) runs once over a clip's cycle and is
+# keyed into the same action, so the cloth sways and is pushed by the legs at zero render cost.
+
+def add_skirt_bones(rig, root, heads, tails, prefix="skirt"):
+    """Add one bone per (head, tail) pair (armature space), parented to `root`. Returns their names.
+    The armature must be visible and in the view layer (edit mode)."""
+    vl = bpy.context.view_layer
+    prev = vl.objects.active
+    vl.objects.active = rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = rig.data.edit_bones
+    names = []
+    for i, (h, t) in enumerate(zip(heads, tails)):
+        b = eb.new(f"{prefix}{i:02d}")
+        b.head, b.tail = Vector(h), Vector(t)
+        b.roll = 0.0
+        b.parent = eb[root]
+        b.use_deform = True
+        names.append(b.name)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    vl.objects.active = prev
+    for n in names:
+        rig.pose.bones[n].rotation_mode = "QUATERNION"
+    return names
+
+
+def _closest_on_segment(p, a, b):
+    ab = b - a
+    t = max(0.0, min(1.0, (p - a).dot(ab) / max(ab.length_squared, 1e-12)))
+    return a + ab * t
+
+
+def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90.0, damping=6.0,
+               wind=(0.0, 0.0, 0.0), gravity=0.35, inward=0.03, laps=3, substeps=4, stretch=1.15, iterations=3):
+    """Simulate the skirt `bones` (children of `root`, see add_skirt_bones) over `frames` of `action`
+    (one loop of a cycle) and key their rotations into `action`, looping seamlessly.
+
+    colliders: [(bone_a, bone_b, radius)] capsules from the head of bone_a to the head of bone_b (thigh:
+    ("LeftUpLeg", "LeftLeg", 0.09)). wind: constant acceleration in armature space (m/s², e.g. the drag
+    of walking forward). gravity: share of g pulling the hem toward the ground when the hips tilt away
+    from their rest orientation (bending over). inward: how far (m) a hem point may swing inside its rest
+    position. The skeleton is interpolated between frames (substeps) so fast legs do not pass through.
+    Returns stats: hem displacement from the rigid pose ("max_swing", "mean_swing", m) and the deepest
+    remaining leg penetration ("max_depth", m)."""
+    db = rig.data.bones
+    track = pose_track(rig, action, frames, [root] + [c[0] for c in colliders] + [c[1] for c in colliders])
+    r_rest_inv = db[root].matrix_local.inverted()
+    loc = {b: r_rest_inv @ db[b].matrix_local for b in bones}           # skirt bone rest, in root space
+    tail0 = {b: r_rest_inv @ db[b].tail_local for b in bones}
+    head0 = {b: r_rest_inv @ db[b].head_local for b in bones}
+    length = {b: db[b].length for b in bones}
+    out_n = {}
+    for b in bones:                                                       # horizontal outward direction at rest
+        v = (db[b].tail_local - db[b].head_local)
+        v.z = 0
+        out_n[b] = r_rest_inv.to_3x3() @ (v.normalized() if v.length > 1e-6 else Vector((0, -1, 0)))
+    links = [(bones[i], bones[(i + 1) % len(bones)]) for i in range(len(bones))]
+    rest_d = {(a, c): (db[a].tail_local - db[c].tail_local).length for a, c in links}
+    wind = Vector(wind)
+    G = Vector((0.0, 0.0, -9.81))
+    g_rest = db[root].matrix_local.to_3x3().inverted() @ G               # gravity seen from the hips at rest
+    n, dt = len(frames), 1.0 / fps
+    h = dt / substeps
+    M0 = track[0][root]
+    p = {b: M0 @ tail0[b] for b in bones}
+    v = {b: Vector((0, 0, 0)) for b in bones}
+    rec = []
+    depth = 0.0
+    for lap in range(laps):
+        for i in range(n + (1 if lap == laps - 1 else 0)):
+            A, T = track[(i - 1) % n], track[i % n]
+            for s in range(substeps):
+                f = (s + 1) / substeps
+                Mr = A[root].lerp(T[root], f)
+                R3 = Mr.to_3x3()
+                caps = [(A[a].translation.lerp(T[a].translation, f), A[c].translation.lerp(T[c].translation, f), r)
+                        for a, c, r in colliders]
+                g_acc = (G - R3 @ g_rest) * gravity
+                for b in bones:
+                    target = Mr @ tail0[b]
+                    acc = (target - p[b]) * stiffness - v[b] * damping + wind + g_acc
+                    v[b] = v[b] + acc * h
+                    p[b] = p[b] + v[b] * h
+                for _it in range(iterations):
+                    for a, c in links:                                   # the hem stays one piece
+                        d = p[a] - p[c]
+                        m = rest_d[(a, c)] * stretch
+                        if d.length > m:
+                            corr = d.normalized() * (d.length - m) * 0.5
+                            p[a], p[c] = p[a] - corr, p[c] + corr
+                    for b in bones:
+                        head = Mr @ head0[b]
+                        target = Mr @ tail0[b]
+                        q = p[b]
+                        o = (R3 @ out_n[b]).normalized()                 # never fold inside the body
+                        lim = (target - head).dot(o) - inward
+                        if (q - head).dot(o) < lim:
+                            q = q + o * (lim - (q - head).dot(o))
+                        q = head + (q - head).normalized() * length[b]   # panels do not stretch
+                        for ca, cb, r in caps:                           # pushed by the legs (last: wins)
+                            for u in (0.7, 1.0):                         # along the panel, not only its hem
+                                x = head + (q - head) * u
+                                sp = _closest_on_segment(x, ca, cb)
+                                d = x - sp
+                                if d.length < r:
+                                    nrm = d.normalized() if d.length > 1e-6 else o
+                                    q = q + nrm * min(0.05, (r - d.length) / u)
+                                    vn = v[b].dot(nrm)
+                                    if vn < 0:
+                                        v[b] = v[b] - nrm * vn
+                        p[b] = q
+                    for a, c in links:                                   # a leg cannot slip between panels
+                        m = (p[a] + p[c]) * 0.5
+                        for ca, cb, r in caps:
+                            sp = _closest_on_segment(m, ca, cb)
+                            d = m - sp
+                            if d.length < r:
+                                corr = (d.normalized() if d.length > 1e-6 else Vector((0, -1, 0))) * (r - d.length)
+                                p[a], p[c] = p[a] + corr, p[c] + corr
+            if lap == laps - 1:
+                Mr = T[root]
+                for ca, cb, r in ((T[a].translation, T[c].translation, r) for a, c, r in colliders):
+                    for b in bones:
+                        depth = max(depth, r - (p[b] - _closest_on_segment(p[b], ca, cb)).length)
+                    for a, c in links:
+                        m = (p[a] + p[c]) * 0.5
+                        depth = max(depth, r - (m - _closest_on_segment(m, ca, cb)).length)
+                rec.append({b: Mr.inverted() @ p[b] for b in bones})    # root space: loops cleanly
+    # close the loop: spread the small gap between the end of the lap and its start over the lap
+    first, nxt = rec[0], rec[n]
+    rec = rec[:n]
+    swings = []
+    keys = {b: [] for b in bones}
+    for i, fr in enumerate(rec):
+        T = track[i]
+        Mr = T[root]
+        for b in bones:
+            pl = fr[b] + (first[b] - nxt[b]) * (i / n)
+            head = head0[b]
+            d = (pl - head).normalized()
+            swings.append((pl - tail0[b]).length)
+            # basis rotation: rest bone frame (in root space) swung so its Y axis points along d
+            R = loc[b].to_3x3()
+            q = R.col[1].normalized().rotation_difference(d)
+            basis = (R.inverted() @ q.to_matrix() @ R).to_quaternion()
+            keys[b].append(basis)
+    for b in bones:
+        prev = None
+        qs = keys[b]
+        for q in qs:
+            if prev is not None and q.dot(prev) < 0:
+                q.negate()
+            prev = q
+        for idx in range(4):
+            path = f'pose.bones["{b}"].rotation_quaternion'
+            old = action.fcurves.find(path, index=idx)                  # apply_clip keyed the rest pose here
+            if old is not None:
+                action.fcurves.remove(old)
+            fc = _fcurve(action, path, idx, b)
+            fc.keyframe_points.add(n + 1)
+            co = []
+            for i in range(n + 1):
+                co += [frames[0] + i * (frames[1] - frames[0] if n > 1 else 1), qs[i % n][idx]]
+            fc.keyframe_points.foreach_set("co", co)
+            for kp in fc.keyframe_points:
+                kp.interpolation = "LINEAR"
+            fc.update()
+    return {"max_swing": max(swings), "mean_swing": sum(swings) / len(swings), "max_depth": depth}

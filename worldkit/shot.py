@@ -1,0 +1,127 @@
+"""One shot build, the same order for every video: a project only says what is in each shot.
+
+A scene module given to render.py / job.py does:
+
+    from worldkit import shot
+    import my_project as P                  # or this very module
+    def build(quality, args):
+        return shot.run(P, quality, args)   # picks the shot from "--seg X" (or "--shot X")
+
+The project (a module or any object) provides:
+    FPS = 30
+    SPANS = {"A": (0.0, 4.0), ...}                      # seconds, in reel time (overlaps = in-camera transitions)
+    SHOTS = {"A": fn, ...}                              # fn() builds the world, returns camera keys or (keys, exposure keys)
+    CONFIG = {"A": dict(sky="golden_hour", handheld=0.25, clip_start=0.1, scatter=..., dust=[...], ...), ...}
+and optional hooks, each called as hook(ctx) when present (ctx.seg, ctx.quality, ctx.cfg, ctx.keys, ctx.scene):
+    setup            libraries, kits, crowds (before the shot function)
+    after_shot       dressing that needs the whole shot (camps, flocks, fixes)
+    camera           replaces the default camera stage (camera.rig if none, camera.animate, exposure)
+    after_camera     hero focus and screen tracks (worldkit.hero), anything that needs the animated camera
+    ground           terrain, ground planes, moving things onto it
+    water            river surfaces, wakes, boats (worldkit.water)
+    detail           bevels, subdivision on hero bodies...
+    scatter          rocks and debris (called when cfg has "scatter")
+    dust(ctx, name)  one dust source per name in cfg["dust"]
+    preset           after finish.render_preset: per-project render settings (tessellation bounds...)
+    atmosphere       aerial perspective, shafts, mist (worldkit.atmosphere)
+The stages run in this order; sky (cfg["sky"] -> worldkit.sky.apply) runs after after_shot, handheld
+(cfg["handheld"] -> finish.handheld) after dust, then the render preset. Decorative stages (sky, handheld)
+degrade to a "skipped" log line instead of failing the build.
+"""
+import time
+
+import bpy
+
+from . import camera, finish
+
+
+class Ctx:
+    def __init__(self, project, seg, quality, args):
+        self.project, self.seg, self.quality, self.args = project, seg, quality, args
+        self.cfg = dict(getattr(project, "CONFIG", {}).get(seg, {}))
+        self.fps = getattr(project, "FPS", 30)
+        self.span = project.SPANS[seg]
+        self.keys, self.expo = None, None
+        self.t0 = time.time()
+
+    @property
+    def scene(self):
+        return bpy.context.scene
+
+    def log(self, *a):
+        print("SHOT", f"{time.time() - self.t0:6.1f}s", self.seg, *a, flush=True)
+
+
+def _hook(ctx, name, *a):
+    fn = getattr(ctx.project, name, None)
+    if fn is None:
+        return None
+    return fn(ctx, *a)
+
+
+def seg_from(args, default=None):
+    for flag in ("--seg", "--shot"):
+        if flag in args:
+            return args[args.index(flag) + 1]
+    return default
+
+
+def default_camera(ctx):
+    sc = ctx.scene
+    cfg = ctx.cfg
+    if sc.camera is None:
+        camera.rig(lens=cfg.get("lens", 24), fstop=cfg.get("fstop", 8), clip=(0.1, cfg.get("clip_end", 45000.0)))
+    sc.camera.data.clip_end = cfg.get("clip_end", 45000.0)
+    sc.camera.data.clip_start = cfg.get("clip_start", 0.5)
+    camera.animate(ctx.keys, ctx.span, fps=ctx.fps)
+    if ctx.expo:
+        sc.view_settings.exposure = ctx.expo[0][1]
+
+
+def run(project, quality, args):
+    seg = seg_from(args, next(iter(project.SPANS)))
+    ctx = Ctx(project, seg, quality, args)
+    ctx.log(f"build ({quality})")
+    _hook(ctx, "setup")
+    out = project.SHOTS[seg]()
+    if isinstance(out, tuple) and len(out) == 2:            # (camera keys, exposure keys); keys alone are a list
+        ctx.keys, ctx.expo = out
+    else:
+        ctx.keys = out
+    _hook(ctx, "after_shot")
+    if ctx.cfg.get("sky"):                                  # a photographed sky lights the shot
+        try:
+            from . import sky
+            info = sky.apply(ctx.scene, mood=ctx.cfg["sky"])
+            ctx.log(f"sky {info['asset']} (sun {info['sun_az']:.0f} deg az, {info['sun_el']:.0f} deg el)")
+        except Exception as e:
+            ctx.log(f"sky skipped ({type(e).__name__}: {e})")
+    if getattr(project, "camera", None):
+        _hook(ctx, "camera")
+    else:
+        default_camera(ctx)
+    _hook(ctx, "after_camera")
+    ctx.log("shot built")
+    _hook(ctx, "ground")
+    _hook(ctx, "water")
+    _hook(ctx, "detail")
+    if ctx.cfg.get("scatter"):
+        _hook(ctx, "scatter")
+    for name in ctx.cfg.get("dust", []):
+        _hook(ctx, "dust", name)
+    if ctx.cfg.get("handheld"):
+        try:
+            finish.handheld(ctx.scene.camera, ctx.cfg.get("handheld_kind", "INVESTIGATION"), influence=ctx.cfg["handheld"],
+                            scale=ctx.cfg.get("handheld_scale", 0.6), speed=ctx.cfg.get("handheld_speed", 0.8))
+            ctx.log(f"handheld camera {ctx.cfg['handheld']}")
+        except Exception as e:
+            ctx.log(f"handheld skipped ({type(e).__name__}: {e})")
+    sc = ctx.scene
+    look, exposure = sc.view_settings.look, sc.view_settings.exposure    # each shot keeps its own look
+    finish.render_preset(sc, quality, motion_blur=ctx.cfg.get("motion_blur", True),
+                         displacement=ctx.cfg.get("displacement", True))
+    sc.view_settings.look, sc.view_settings.exposure = look, exposure
+    _hook(ctx, "preset")
+    _hook(ctx, "atmosphere")
+    ctx.log(f"ready: frames {sc.frame_start}-{sc.frame_end}")
+    return sc

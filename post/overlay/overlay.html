@@ -1,0 +1,306 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- Reel text layer: a component library configured by the spec's "overlay" section (see overlay.mjs, docs/pipeline.md).
+     overlay.mjs calls window.setup(cfg) once, then window.renderFrame(i) per frame and screenshots a transparent page. -->
+<style>
+  :root { --ink: #f7f2e6; --accent: #ffcf5a; --dim: rgba(247, 242, 230, .7); --accent2: #6fd3ff; --warm: #ff8a3d;
+          --font: Inter, sans-serif; --shadow: 0 2px 18px rgba(0,0,0,.9), 0 0 3px rgba(0,0,0,.95); }
+  html, body { margin: 0; background: transparent; overflow: hidden; }
+  body { font-family: var(--font); color: var(--ink); position: relative; }
+  .shadow { text-shadow: var(--shadow); }
+  .c { position: absolute; opacity: 0; }
+  .hook { top: 250px; left: 70px; right: 70px; text-align: center; }
+  .hook .k { font-weight: 600; font-size: 28px; letter-spacing: 8px; color: var(--accent); }
+  .hook .t { font-weight: 800; font-size: 100px; line-height: 1.02; letter-spacing: -2px; margin-top: 14px; }
+  .shot_title { top: 235px; left: 70px; right: 70px; text-align: center; }
+  .shot_title .t { font-weight: 800; font-size: 56px; letter-spacing: 1px; line-height: 1.12; }
+  .shot_title .t b { color: var(--accent); }
+  .big_text { top: 230px; left: 0; right: 0; text-align: center; font-weight: 800; font-size: 150px; letter-spacing: 6px; color: var(--accent); }
+  .captions { top: 1395px; left: 80px; right: 80px; text-align: center; font-size: 40px; line-height: 1.32; font-weight: 600; }
+  .label { top: 1575px; left: 0; right: 0; text-align: center; font-size: 25px; font-weight: 600; letter-spacing: 3px; color: var(--ink); text-transform: uppercase; }
+  .counter { left: 70px; top: 420px; background: rgba(10,8,5,.45); border: 1px solid rgba(255,207,90,.45); border-radius: 14px; padding: 14px 22px; }
+  .counter .k { font-weight: 600; font-size: 20px; letter-spacing: 5px; color: var(--dim); }
+  .counter .v { font-weight: 800; font-size: 54px; color: var(--accent); font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .counter .y { font-weight: 600; font-size: 24px; letter-spacing: 4px; color: var(--ink); margin-top: 2px; }
+  .inset { right: 60px; top: 430px; width: 420px; height: 242px; overflow: hidden; border-radius: 6px; box-shadow: 0 10px 40px rgba(0,0,0,.6); }
+  .inset img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .gauge { left: 70px; top: 420px; width: 560px; background: rgba(10,8,5,.5); border-radius: 14px; padding: 18px 22px; border: 1px solid rgba(111,211,255,.5); }
+  .gauge .k { font-weight: 600; font-size: 22px; letter-spacing: 5px; color: var(--dim); }
+  .gauge .bar { height: 34px; background: rgba(255,255,255,.12); border-radius: 17px; margin-top: 12px; overflow: hidden; }
+  .gauge .fill { height: 100%; width: 100%; background: linear-gradient(90deg, var(--accent), var(--warm)); border-radius: 17px; }
+  .gauge .v { font-weight: 800; font-size: 44px; margin-top: 10px; }
+  .gauge .v span { color: var(--accent2); }
+  .end_card { top: 300px; left: 70px; right: 70px; text-align: center; }
+  .end_card .t { font-weight: 800; font-size: 90px; letter-spacing: -2px; line-height: 1.04; }
+  .end_card .t span { color: var(--accent); }
+  .end_card .f { font-weight: 600; font-size: 32px; color: var(--dim); margin-top: 24px; letter-spacing: 2px; }
+  .ring { left: 0; top: 0; overflow: visible; }
+  .ring circle { fill: none; stroke: var(--accent); stroke-width: 5; filter: drop-shadow(0 0 8px rgba(0,0,0,.8)); }
+  .ring text { fill: var(--accent); font-family: var(--font); font-weight: 800; font-size: 30px; letter-spacing: 4px; paint-order: stroke; stroke: rgba(0,0,0,.75); stroke-width: 6px; }
+  .route { right: 56px; top: 1120px; width: 300px; height: 230px; }
+  .route text { fill: var(--dim); font-family: var(--font); font-weight: 600; font-size: 17px; letter-spacing: 3px; paint-order: stroke; stroke: rgba(0,0,0,.7); stroke-width: 4px; }
+</style></head>
+<body>
+<script>
+'use strict';
+const NS = 'http://www.w3.org/2000/svg';
+const clamp = (x) => Math.max(0, Math.min(1, x));
+const smooth = (x) => { x = clamp(x); return x * x * (3 - 2 * x); };
+const EASE = { linear: clamp, smooth };
+let CFG, TL, W, H, COMPS = [];
+
+// ---------------------------------------------------------------- time expressions (same grammar as reelspec.py)
+function when(x) {
+  if (typeof x === 'number') return x;
+  const m = /^\s*([A-Za-z_]\w*)(\.end)?((?:\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))*)\s*$/.exec(String(x));
+  if (!m) throw new Error(`bad time expression ${x}`);
+  let base;
+  if (m[1] === 'end') base = TL.total;
+  else if (m[1] === 'start') base = 0;
+  else if (m[1] in TL.starts) base = TL.starts[m[1]] + (m[2] ? TL.durs[m[1]] : 0);
+  else throw new Error(`time expression ${x}: no shot ${m[1]}`);
+  for (const o of (m[3] || '').matchAll(/([+-])\s*(\d+(?:\.\d*)?|\.\d+)/g)) base = o[1] === '+' ? base + Number(o[2]) : base - Number(o[2]);
+  return base;
+}
+// per-shot value: a number, or {"<shot>": v, "*": default}
+const per = (v, sh, d) => (v === undefined || v === null) ? d : (typeof v === 'object' ? (sh in v ? v[sh] : ('*' in v ? v['*'] : d)) : v);
+// fade in over fi, out over fo (0 = hard edge)
+function win(x, a, b, fi, fo) {
+  const i = fi > 0 ? clamp((x - a) / fi) : (x >= a ? 1 : 0);
+  const o = fo > 0 ? clamp((b - x) / fo) : (x < b ? 1 : 0);
+  return i * o;
+}
+// "show": {shots?, exclude?, from?, to?, in?, out?, fade?, fade_in?, fade_out?, opacity?}
+//   from/to (time expressions) -> a window on the reel clock; otherwise a window in each listed shot: [in, dur - out]
+// is the frame's shot one this component appears on (shots list or every shot, minus exclude)?
+function onShot(s, fr, defShots) {
+  s = s || {}; const shots = s.shots || defShots || null;
+  return !((shots && !shots.includes(fr.shot)) || (s.exclude || []).includes(fr.shot));
+}
+function makeShow(s, defShots) {
+  s = s || {};
+  const abs = s.from !== undefined || s.to !== undefined;
+  const a = abs ? when(s.from ?? 0) : 0, b = abs ? when(s.to ?? 'end') : 0;
+  return (fr, d) => {
+    const sh = fr.shot;
+    if (!onShot(s, fr, defShots)) return 0;
+    const f = s.fade ?? d.fade, fi = per(s.fade_in, sh, f), fo = per(s.fade_out, sh, f), op = per(s.opacity, sh, 1);
+    if (abs) return win(fr.t, a, b, fi, fo) * op;
+    return win(fr.lt, per(s.in, sh, d.in), fr.dur - per(s.out, sh, d.out), fi, fo) * op;
+  };
+}
+// keyframes [[time, value], ...]: before the first -> first value, after the last -> last value
+function keyed(keys, ease, local) {
+  const k = keys.map(([t, v]) => [local ? Number(t) : when(t), v]), e = EASE[ease || 'linear'];
+  return (t) => {
+    if (t <= k[0][0]) return k[0][1];
+    for (let i = 0; i < k.length - 1; i++) if (t < k[i + 1][0]) return k[i][1] + (k[i + 1][1] - k[i][1]) * e((t - k[i][0]) / (k[i + 1][0] - k[i][0]));
+    return k[k.length - 1][1];
+  };
+}
+const fill = (tpl, v) => String(tpl).replace(/\{v\}/g, v);
+function el(tag, cls, parent, html) {
+  const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html;
+  (parent || document.body).appendChild(e); return e;
+}
+function svg(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs || {}) if (k !== 'tag' && k !== 'text') e.setAttribute(k, attrs[k]);
+  if (attrs && attrs.text !== undefined) e.textContent = attrs.text;
+  if (parent) parent.appendChild(e); return e;
+}
+function root(c, tag = 'div') {
+  const e = tag === 'svg' ? svg('svg', {}) : document.createElement('div');
+  e.setAttribute('class', `c ${c.type}${c.shadow === false || tag === 'svg' ? '' : ' shadow'}${c.class ? ' ' + c.class : ''}`);
+  for (const [k, v] of Object.entries(c.style || {})) e.style.setProperty(k, typeof v === 'number' ? v + 'px' : v);
+  document.body.appendChild(e); return e;
+}
+const textOf = (c, fr) => (c.texts && fr.shot in c.texts) ? c.texts[fr.shot] : (fr[c.field || 'text'] || '');
+
+// ---------------------------------------------------------------- stylised papyrus (fibres + rows of black and red brush marks)
+function papyrus(s, o) {
+  const w = 520, h = 300; s.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  const add = (tag, a) => svg(tag, a, s), ink = o.ink || '#1d140b', red = o.red || '#9c2b1a';
+  add('rect', { x: 0, y: 0, width: w, height: h, fill: o.paper || '#d9c28f' });
+  let seed = o.seed ?? 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 70; i++) add('line', { x1: 0, y1: rnd() * 300, x2: 520, y2: rnd() * 300, stroke: '#c8ad74', 'stroke-width': 0.6 + rnd(), opacity: 0.6 });
+  for (let i = 0; i < 40; i++) { const x = rnd() * 520; add('line', { x1: x, y1: 0, x2: x + (rnd() - .5) * 20, y2: 300, stroke: '#cfb57d', 'stroke-width': 1, opacity: 0.5 }); }
+  for (let r = 0; r < (o.rows ?? 9); r++) {                            // rows of marks, written right to left
+    let x = 490; const y = 34 + r * 29;
+    while (x > 40) {
+      const wd = 6 + rnd() * 16, isRed = (r === 0 || rnd() < 0.05), c = isRed ? red : ink;
+      const shape = rnd();
+      if (shape < 0.4) add('path', { d: `M${x} ${y} q ${-wd / 2} ${-12 * rnd()} ${-wd} 0`, stroke: c, fill: 'none', 'stroke-width': 3, 'stroke-linecap': 'round' });
+      else if (shape < 0.7) add('line', { x1: x, y1: y - 10, x2: x - 2, y2: y + 6, stroke: c, 'stroke-width': 3, 'stroke-linecap': 'round' });
+      else add('circle', { cx: x - wd / 2, cy: y - 2, r: 2 + rnd() * 3, fill: 'none', stroke: c, 'stroke-width': 2.5 });
+      x -= wd + 4;
+    }
+  }
+}
+// smooth path through points (Catmull-Rom -> cubic Bezier)
+function through(p) {
+  let d = `M ${p[0][0]} ${p[0][1]}`;
+  for (let i = 0; i < p.length - 1; i++) {
+    const a = p[Math.max(0, i - 1)], b = p[i], c = p[i + 1], e = p[Math.min(p.length - 1, i + 2)];
+    d += ` C ${b[0] + (c[0] - a[0]) / 6} ${b[1] + (c[1] - a[1]) / 6}, ${c[0] - (e[0] - b[0]) / 6} ${c[1] - (e[1] - b[1]) / 6}, ${c[0]} ${c[1]}`;
+  }
+  return d;
+}
+
+// ---------------------------------------------------------------- components: build(c) -> (frame, i) => void
+const LIB = {
+  hook(c) {
+    const e = root(c); el('div', 'k', e, c.kicker || ''); el('div', 't', e, c.title || '');
+    const show = makeShow(c.show);
+    return (fr) => { e.style.opacity = show(fr, { fade: 0.2, in: 0, out: 0 }); };
+  },
+  shot_title(c) {
+    const e = root(c), t = el('div', 't', e), acc = c.accent_chars ?? '·';
+    const show = makeShow(c.show);
+    return (fr) => {
+      const txt = textOf(c, fr), on = txt && onShot(c.show, fr);
+      e.style.opacity = on ? show(fr, { fade: 0.3, in: 0.35, out: 0.25 }) : 0;
+      if (on) { let h = txt; for (const ch of acc) h = h.split(ch).join(`<b>${ch}</b>`); t.innerHTML = h; }
+    };
+  },
+  big_text(c) {
+    const e = root(c), show = makeShow(c.show);
+    return (fr) => {
+      e.style.opacity = show(fr, { fade: 0.25, in: 0.3, out: 0.2 });
+      if (onShot(c.show, fr)) e.textContent = textOf(c, fr);
+    };
+  },
+  captions(c) {
+    const e = root(c);
+    const re = new RegExp(c.split || '[^.?!;:]+[.?!;:]+', 'g'), lead = c.lead ?? 0.05, tail = c.tail ?? 0.3, fade = c.fade ?? 0.12;
+    const V = [];
+    TL.voice.forEach((v, i) => {                                          // each line split in phrases, timed by characters
+      const s0 = v[0], d = CFG.voice_lines ? CFG.voice_lines[i][1] : v[1] - v[0], parts = v[2].match(re) || [v[2]];
+      const tot = parts.reduce((a, p) => a + p.length, 0); let acc = 0;
+      parts.forEach((p, k) => { const a = s0 + d * acc / tot; acc += p.length;
+        V.push({ start: a, end: k === parts.length - 1 ? s0 + d + tail : s0 + d * acc / tot, text: p.trim() }); });
+    });
+    return (fr) => {
+      const t = fr.t, v = V.find((x) => t >= x.start - lead && t < x.end);
+      e.style.opacity = v && onShot(c.show, fr) ? win(t, v.start - lead, v.end, fade, fade) : 0;
+      if (v) e.textContent = v.text;
+    };
+  },
+  label(c) {
+    const e = root(c), show = makeShow({ opacity: 0.9, ...(c.show || {}) });
+    return (fr) => { const txt = textOf({ field: 'label', ...c }, fr); e.textContent = txt; e.style.opacity = txt ? show(fr, { fade: 0.4, in: 0.4, out: 0.2 }) : 0; };
+  },
+  counter(c) {
+    const e = root(c); el('div', 'k', e, c.title || ''); const v = el('div', 'v', e, '0'), y = c.sub ? el('div', 'y', e) : null;
+    const val = keyed(c.keys, c.ease, c.local), show = makeShow(c.show), loc = c.format || 'en-US', S = c.sub || {};
+    const rnd = { ceil: Math.ceil, floor: Math.floor, round: Math.round }[S.round || 'round'];
+    return (fr) => {
+      const b = val(c.local ? fr.lt : fr.t);
+      e.style.opacity = show(fr, { fade: 0.4, in: 0, out: 0 });
+      v.textContent = fill(c.template || '{v}', Math.round(b).toLocaleString(loc));
+      if (y) {
+        const [f0, f1] = S.from || [0, 1], [t0, t1] = S.to || [0, 1], [lo, hi] = S.clamp || [-Infinity, Infinity];
+        y.textContent = fill(S.template || '{v}', Math.max(lo, Math.min(hi, rnd(t0 + (b - f0) / (f1 - f0) * (t1 - t0)))));
+      }
+    };
+  },
+  gauge(c) {
+    const e = root(c); el('div', 'k', e, c.title || ''); const bar = el('div', 'bar', e), f = el('div', 'fill', bar), v = el('div', 'v', e);
+    const val = keyed(c.keys, c.ease, c.local ?? true), show = makeShow(c.show), sc = c.scale ?? 100;
+    return (fr) => {
+      const g = val((c.local ?? true) ? fr.lt : fr.t), x = (c.local ?? true) ? fr.lt : fr.t;
+      e.style.opacity = show(fr, { fade: 0.3, in: 0.4, out: 0.3 });
+      f.style.width = (100 * g).toFixed(1) + '%';
+      const st = (c.states || [{ html: '{v}%' }]).find((s) => s.until === undefined || x < s.until);
+      v.innerHTML = fill(st.html, Math.round(sc * g));
+    };
+  },
+  inset(c) {
+    const e = root(c, c.src ? 'div' : 'svg');
+    if (c.src) { const im = el('img', '', e); im.src = CFG.images[c.src]; } else papyrus(e, c.papyrus || {});
+    const show = makeShow(c.show), R = c.reveal;
+    return (fr) => {
+      e.style.opacity = show(fr, { fade: 0.3, in: 0.5, out: 0.3 });
+      if (R) {
+        const x = 100 - 100 * smooth(((R.local ?? true ? fr.lt : fr.t) - R.start) / R.dur);
+        e.style.clipPath = { rtl: `inset(0 0 0 ${x}%)`, ltr: `inset(0 ${x}% 0 0)`, ttb: `inset(0 0 ${x}% 0)`, btt: `inset(${x}% 0 0 0)` }[R.dir || 'rtl'];
+      }
+    };
+  },
+  end_card(c) {
+    const e = root(c); el('div', 't', e, c.title || ''); if (c.sub) el('div', 'f', e, c.sub);
+    const show = makeShow(c.show);
+    return (fr) => { e.style.opacity = show(fr, { fade: 0.5, in: 0, out: 0 }); };
+  },
+  ring(c) {
+    const s = root(c, 'svg'); s.setAttribute('viewBox', `0 0 ${W} ${H}`); s.style.width = W + 'px'; s.style.height = H + 'px';
+    const c1 = svg('circle', { cx: 0, cy: 0, r: 40 }, s), c2 = svg('circle', { cx: 0, cy: 0, r: 40, opacity: '.35' }, s);
+    const tx = svg('text', { x: 0, y: 0, text: per(c.labels, '*', '') }, s);
+    const wins = Object.entries(c.windows || {}).map(([seg, w]) => [seg, when(w[0]), when(w[1])]);
+    const names = c.tracks || ['block', 'spot'], [rmin, rmax] = c.radius || [34, 160], rs = c.radius_scale ?? 1.9;
+    const P = { amp: 0.12, rate: 6.0, scale: 1.35, ...(c.pulse || {}) }, flip = c.flip_x ?? W * 760 / 1080, gap = c.label_gap ?? 16, fade = c.fade ?? 0.3;
+    return (fr, i) => {
+      let on = 0; const t = fr.t;
+      for (const [seg, a, b] of wins) {
+        const tr = CFG.tracks[seg]; if (!tr || t < a || t > b) continue;
+        const name = names.find((n) => tr.tracks[n]), v = name && tr.tracks[name].frames[String(i)];
+        if (!v || v[0] === null || !v[4]) continue;
+        const x = v[0] * W, y = v[1] * H, r = Math.max(rmin, Math.min(rmax, v[3] * rs));
+        const pulse = 1 + P.amp * Math.sin(t * P.rate);
+        for (const ci of [c1, c2]) { ci.setAttribute('cx', x); ci.setAttribute('cy', y); }
+        c1.setAttribute('r', r); c2.setAttribute('r', r * P.scale * pulse);
+        tx.setAttribute('x', x + r + gap); tx.setAttribute('y', y + 10);
+        tx.setAttribute('text-anchor', x > flip ? 'end' : 'start');
+        if (x > flip) tx.setAttribute('x', x - r - gap);
+        tx.textContent = per(c.labels, fr.shot, '');
+        on = win(t, a, b, fade, fade);
+      }
+      s.style.opacity = on;
+    };
+  },
+  route(c) {
+    const s = root(c, 'svg'), [vw, vh] = c.viewBox || [300, 230]; s.setAttribute('viewBox', `0 0 ${vw} ${vh}`);
+    for (const a of c.under || []) svg(a.tag, a, s);
+    const p = svg('path', { d: c.path || through(c.points), stroke: 'rgba(111,211,255,.85)', 'stroke-width': 5, fill: 'none', 'stroke-linecap': 'round', ...(c.path_style || {}) }, s);
+    for (const a of c.over || []) svg(a.tag, a, s);
+    for (const [txt, x, y] of c.labels || []) svg('text', { x, y, text: txt }, s);
+    const start = p.getPointAtLength(0);
+    const warm = ((CFG.theme || {}).colors || {}).warm || '#ff8a3d';
+    const dot = svg('circle', { cx: start.x, cy: start.y, r: 10, fill: warm, stroke: '#fff', 'stroke-width': 2, ...(c.dot || {}) }, s);
+    const show = makeShow(c.show, Object.keys(c.progress || {})), L = p.getTotalLength();
+    return (fr) => {
+      s.style.opacity = show(fr, { fade: 0.25, in: 0.2, out: 0.1 });
+      const rv = (c.progress || {})[fr.shot];
+      if (rv !== undefined) {
+        const u = Array.isArray(rv) ? rv[0] + (rv[1] - rv[0]) * smooth(fr.lt / fr.dur) : rv;
+        const q = p.getPointAtLength(L * Math.min(1, u)); dot.setAttribute('cx', q.x); dot.setAttribute('cy', q.y);
+      }
+    };
+  },
+};
+
+// ---------------------------------------------------------------- entry points used by overlay.mjs
+window.setup = async (cfg) => {
+  CFG = cfg; TL = cfg.timeline; [W, H] = cfg.size;
+  TL.durs = Object.fromEntries((TL.shots || []).map((s) => [s.id, s.dur]));
+  document.documentElement.style.width = document.body.style.width = W + 'px';
+  document.documentElement.style.height = document.body.style.height = H + 'px';
+  const th = cfg.theme || {}, rs = document.documentElement.style;
+  for (const [k, v] of Object.entries(th.colors || {})) rs.setProperty('--' + k, v);
+  if (th.font) rs.setProperty('--font', th.font);
+  if (th.shadow) rs.setProperty('--shadow', th.shadow);
+  const faces = cfg.fonts.map((f) => new FontFace(f.family, `url(${f.url})`, { weight: String(f.weight), style: f.style || 'normal' }));
+  for (const f of faces) { await f.load(); document.fonts.add(f); }
+  if (th.css) el('style', '', document.head, th.css);
+  COMPS = cfg.components.map((c) => {
+    if (!LIB[c.type]) throw new Error(`unknown overlay component ${c.type} (known: ${Object.keys(LIB).join(', ')})`);
+    return LIB[c.type](c);
+  });
+  await document.fonts.ready;
+  return COMPS.length;
+};
+window.renderFrame = (i) => {
+  const fr = TL.frames[Math.min(i, TL.frames.length - 1)];
+  for (const f of COMPS) f(fr, i);
+};
+</script></body></html>

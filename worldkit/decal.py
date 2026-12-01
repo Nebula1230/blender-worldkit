@@ -1,0 +1,173 @@
+"""Painted marks on objects: brush strokes drawn procedurally into an image (dry brush, streaks, stroke order),
+shown as a thin decal on one face of an object, optionally revealed stroke by stroke over time.
+
+    from worldkit import decal
+    strokes = [([(112, 112), (116, 250), (110, 402)], 13), ...]   # polylines in image pixels (y down), width px
+    img = decal.image("crew_mark", strokes, size=(1024, 512))      # R = paint coverage, G = when painted (0..1)
+    m = decal.material("ochre", img, colour=((0.30, 0.065, 0.03), (0.52, 0.12, 0.05)), reveal=(4.0, 5.7))
+    d = decal.on_face(obj, "-Y", size=(1.3, 1.0, 0.85), material=m)   # obj: origin bottom centre, faces +-X / +-Y
+
+Helpers: `line(pts, w)`, `arc(cx, cy, rx, ry, a0, a1, n, w)` and `rounded_rect(...)` build stroke lists.
+Image and material are cached by name; the image is packed into the .blend (render jobs need no files).
+"""
+import math
+
+import bpy
+
+FPS = 30
+
+
+def line(pts, w=11.0):
+    return ([(float(x), float(y)) for x, y in pts], float(w))
+
+
+def arc(cx, cy, rx, ry, a0=0.0, a1=2 * math.pi, n=36, w=11.0):
+    return line([(cx + rx * math.cos(a0 + (a1 - a0) * i / n), cy + ry * math.sin(a0 + (a1 - a0) * i / n)) for i in range(n + 1)], w)
+
+
+def rounded_rect(x0, x1, y0, y1, r, w=11.0, n=10):
+    pts = []
+    for cx, cy, a0 in ((x1 - r, y0 + r, -0.5 * math.pi), (x1 - r, y1 - r, 0.0), (x0 + r, y1 - r, 0.5 * math.pi),
+                       (x0 + r, y0 + r, math.pi)):
+        pts += [(cx + r * math.cos(a0 + 0.5 * math.pi * i / n), cy + r * math.sin(a0 + 0.5 * math.pi * i / n)) for i in range(n + 1)]
+    pts.append(pts[0])
+    return line(pts, w)
+
+
+def image(name, strokes, size=(1024, 512), seed=4, dry=0.45):
+    """Paint `strokes` (in order) into a packed image: R = coverage with dry-brush streaks, G = paint time 0..1."""
+    import numpy as np
+    img = bpy.data.images.get(name)
+    if img is not None:
+        return img
+    W, H = size
+    rng = np.random.default_rng(seed)
+    cov = np.zeros((H, W), np.float32)
+    order = np.ones((H, W), np.float32)
+    low = rng.random((H // 16 + 2, W // 16 + 2)).astype(np.float32)
+    blot = np.kron(low, np.ones((16, 16), np.float32))[:H, :W]
+    streak = np.repeat(rng.random((H, W // 6 + 1)).astype(np.float32), 6, axis=1)[:, :W]
+    k = np.ones(9, np.float32) / 9
+    streak = np.apply_along_axis(lambda r: np.convolve(r, k, "same"), 1, streak)
+    n = len(strokes)
+    for si, (pts, w) in enumerate(strokes):
+        lens = [math.dist(a, b) for a, b in zip(pts[:-1], pts[1:])]
+        total = sum(lens) or 1.0
+        acc = 0.0
+        for (a, b), L in zip(zip(pts[:-1], pts[1:]), lens):
+            pad = w * 1.6 + 3
+            xa, xb = int(max(0, min(a[0], b[0]) - pad)), int(min(W, max(a[0], b[0]) + pad + 1))
+            ya, yb = int(max(0, min(a[1], b[1]) - pad)), int(min(H, max(a[1], b[1]) + pad + 1))
+            if xb <= xa or yb <= ya:
+                acc += L
+                continue
+            yy, xx = np.mgrid[ya:yb, xa:xb].astype(np.float32)
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            l2 = dx * dx + dy * dy or 1e-6
+            t = np.clip(((xx - a[0]) * dx + (yy - a[1]) * dy) / l2, 0.0, 1.0)
+            d = np.hypot(xx - (a[0] + t * dx), yy - (a[1] + t * dy))
+            wj = w * (0.85 + 0.3 * blot[ya:yb, xa:xb])
+            alpha = np.clip((wj - d) / 2.0, 0.0, 1.0)
+            alpha *= (1 - dry) + dry * np.clip(streak[ya:yb, xa:xb] * 1.3, 0, 1)
+            when = (si + (acc + t * L) / total) / n
+            sub = cov[ya:yb, xa:xb]
+            painted = alpha > 0.02
+            o = order[ya:yb, xa:xb]
+            o[painted] = np.minimum(o[painted], when[painted])
+            np.maximum(sub, alpha, out=sub)
+            acc += L
+    rgba = np.zeros((H, W, 4), np.float32)
+    rgba[..., 0] = cov
+    rgba[..., 1] = order
+    rgba[..., 3] = 1.0
+    img = bpy.data.images.new(name, W, H, alpha=True, float_buffer=False)
+    img.colorspace_settings.name = "Non-Color"
+    img.pixels.foreach_set(np.flipud(rgba).ravel())
+    img.pack()
+    print(f"[decal] {name}: {n} strokes, {float((cov > 0.3).mean()) * 100:.1f}% painted", flush=True)
+    return img
+
+
+def material(name, img, colour=((0.30, 0.065, 0.03), (0.52, 0.12, 0.05)), roughness=0.88, opacity=0.93,
+             reveal=None, fps=FPS):
+    """Paint material from a decal image. colour = (dark, light) pigment, varied by noise. reveal = (t0, t1):
+    strokes appear in painting order between those times (seconds)."""
+    key = name + ("_anim" if reveal else "")
+    m = bpy.data.materials.get(key)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(key)
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    uv = nt.nodes.new("ShaderNodeTexCoord")
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = img
+    nt.links.new(uv.outputs["UV"], tex.inputs["Vector"])
+    sep = nt.nodes.new("ShaderNodeSeparateColor")
+    nt.links.new(tex.outputs["Color"], sep.inputs["Color"])
+    rv = nt.nodes.new("ShaderNodeValue")
+    rv.name = rv.label = "reveal"
+    rv.outputs[0].default_value = 1.1
+    lt = nt.nodes.new("ShaderNodeMath")
+    lt.operation = "LESS_THAN"
+    nt.links.new(sep.outputs["Green"], lt.inputs[0])
+    nt.links.new(rv.outputs[0], lt.inputs[1])
+    mul = nt.nodes.new("ShaderNodeMath")
+    mul.operation = "MULTIPLY"
+    nt.links.new(sep.outputs["Red"], mul.inputs[0])
+    nt.links.new(lt.outputs[0], mul.inputs[1])
+    a = nt.nodes.new("ShaderNodeMath")
+    a.operation = "MULTIPLY"
+    a.inputs[1].default_value = opacity
+    nt.links.new(mul.outputs[0], a.inputs[0])
+    nt.links.new(a.outputs[0], b.inputs["Alpha"])
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 60.0
+    nz.inputs["Detail"].default_value = 4.0
+    nt.links.new(uv.outputs["UV"], nz.inputs["Vector"])
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].color = (*colour[0], 1)
+    ramp.color_ramp.elements[1].color = (*colour[1], 1)
+    nt.links.new(nz.outputs["Fac"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], b.inputs["Base Color"])
+    b.inputs["Roughness"].default_value = roughness
+    if reveal:
+        t0, t1 = reveal
+        rv.outputs[0].default_value = 0.0
+        rv.outputs[0].keyframe_insert("default_value", frame=round(t0 * fps))
+        rv.outputs[0].default_value = 1.02
+        rv.outputs[0].keyframe_insert("default_value", frame=round(t1 * fps))
+        for fc in nt.animation_data.action.fcurves:
+            for kp in fc.keyframe_points:
+                kp.interpolation = "LINEAR"
+    return m
+
+
+def on_face(obj, face, size, material, name=None, fill=0.86, aspect=2.0, height=0.52, offset=0.003):
+    """A decal quad 3 mm off one face of a box-like object (origin bottom centre; size = (x, y, z) extents),
+    UVs reading left to right for a viewer facing that face. Parented to obj; casts no shadow."""
+    L, Dp, H = size
+    span = Dp if face in ("+X", "-X") else L
+    w = min(span * fill, H * 0.84 * aspect)
+    h = w / aspect
+    zc = H * height
+    corners = []
+    for u, v in ((0, 0), (1, 0), (1, 1), (0, 1)):
+        s = (u - 0.5) * w
+        z = zc + (v - 0.5) * h
+        p = {"-Y": (s, -Dp / 2 - offset, z), "+Y": (-s, Dp / 2 + offset, z),
+             "-X": (-L / 2 - offset, -s, z), "+X": (L / 2 + offset, s, z)}[face]
+        corners.append((p, (u, v)))
+    me = bpy.data.meshes.new(name or obj.name + "_decal")
+    me.from_pydata([c[0] for c in corners], [], [(0, 1, 2, 3)])
+    uvl = me.uv_layers.new(name="UVMap")
+    for li, loop in enumerate(me.loops):
+        uvl.data[li].uv = corners[loop.vertex_index][1]
+    me.materials.append(material)
+    ob = bpy.data.objects.new(me.name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    ob.parent = obj
+    ob.visible_shadow = False
+    ob["detailed"] = 1
+    return ob

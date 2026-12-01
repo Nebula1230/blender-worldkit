@@ -11,6 +11,7 @@
                                                 # override the manifest: every 2nd frame (fill the gaps with
                                                 # RIFE: post/reelpost.py --step 2), a quality preset, a fixed
                                                 # number of parallel renders (skips the tuning probe)
+    python3 scripts/job.py --no-prebuild        # don't build the next shot on the CPU while one renders
 
 Detection order (the first that exists wins):
   1. the manifest path given on the command line
@@ -96,6 +97,16 @@ def frames_count(rng):
     return b - a + 1
 
 
+def _mem_available_gb():
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1024 ** 2
+    except OSError:
+        pass
+    return 0.0
+
+
 def main():
     args = sys.argv[1:]
     if "--list" in args:
@@ -147,9 +158,38 @@ def main():
 
     t0 = time.time()
     results = []
-    for sid, q, cmd in cmds:
+    # pipeline: while shot i renders on the GPU, shot i+1's scene builds on the CPU (render_scene.sh --build-only),
+    # so the GPU never waits for a build except the first. --no-prebuild turns it off.
+    prebuild = "--no-prebuild" not in args
+    pending = {}                                             # shot id -> Popen of its background build
+
+    def start_build(i):
+        if not prebuild or i >= len(cmds):
+            return
+        sid, _, cmd = cmds[i]
+        sh_out = cmd[cmd.index("--out") + 1]
+        if os.path.exists(os.path.join(sh_out, "scene.blend")) or sid in pending:
+            return
+        need = float(os.environ.get("WORLDKIT_PREBUILD_MIN_GB", "16"))
+        if _mem_available_gb() < need:
+            print(f"   prebuild of {sid} skipped: less than {need:.0f} GB of RAM free", flush=True)
+            return
+        os.makedirs(os.path.join(sh_out, "logs"), exist_ok=True)
+        bcmd = cmd[:cmd.index("--") if "--" in cmd else len(cmd)] + ["--build-only"] + (cmd[cmd.index("--"):] if "--" in cmd else [])
+        log = open(os.path.join(sh_out, "logs", "prebuild.log"), "w")
+        pending[sid] = subprocess.Popen(bcmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+        print(f"   building shot {sid} in the background (CPU) while the GPU renders", flush=True)
+
+    for i, (sid, q, cmd) in enumerate(cmds):
+        if sid in pending:
+            p = pending.pop(sid)
+            if p.poll() is None:
+                print(f"\n   waiting for shot {sid}'s background build...", flush=True)
+            if p.wait() != 0:
+                print(f"   background build of {sid} failed (see its logs/prebuild.log); building it now", flush=True)
         print(f"\n######## shot {sid} ({q})", flush=True)
         t = time.time()
+        start_build(i + 1)
         rc = subprocess.call(cmd, env=env)
         results.append((sid, q, rc, time.time() - t))
         if rc != 0:

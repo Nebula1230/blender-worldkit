@@ -5,6 +5,12 @@
     volumes.dust_plume("sledge_dust", (12, 3, 0), radius=4, height=3)
     volumes.shaft_box("quarry_air", (-30, 30, -30, 30, 0, 25), density=0.01)   # sun shafts appear
                                                                                # where geometry shadows it
+Soft, homogeneous ellipsoids (cheap on the GPU: no ray marching, invisible edges):
+    volumes.mist_layer("river_mist", (x0, x1, y0, y1, z_water), density=0.012, height=3)
+    volumes.sun_shafts("pit_air", (x0, x1, y0, y1, z0, z1), sun_dir, density=0.015, texture=True)
+    volumes.soft_volume("blob", center, radii, density)
+worldkit.atmosphere.apply() places these per shot, with the compositor's aerial perspective.
+
 Never use a *world* volume outdoors: its infinite extent attenuates everything (a known black-frame
 failure). Keep boxes just larger than what the camera sees through. Volumes need
 `scene.cycles.volume_bounces >= 1` (the gpu_* presets) to scatter sunlight; on CPU/Eevee previews
@@ -129,4 +135,144 @@ def river_mist(name, bounds, density=0.02, color=(0.85, 0.9, 0.95)):
     """Low mist over water at dawn (a slab a few metres thick)."""
     ob = _box(name, bounds)
     ob.data.materials.append(_material(name, density, color, 0.5, 0.05, 0.7, falloff_height=2.0))
+    return ob
+
+
+# ---------------------------------------------------------------- soft, homogeneous volumes (cheap on the GPU)
+# A box with a constant density shows its straight edges, and a box with a texture or a height falloff is
+# ray-marched: Cycles steps procedural volumes at 1/10 of the object's average size (270 m for a 4 km haze box,
+# far too coarse) or, with a step rate fixed for it, thousands of shader evaluations per pixel. A flattened
+# ellipsoid of *constant* density avoids both: Cycles integrates homogeneous media analytically (no steps), and
+# the optical depth through an ellipsoid tapers to zero at its rim, so its edge is invisible. Overlapping
+# ellipsoids add up, which gives height falloff (nested tiers) and patchiness (scattered patches) for free.
+
+def _ellipsoid(name, center, radii, rotation=None, segments=32, rings=16):
+    """A UV-sphere mesh object scaled to `radii` (local axes), rotated by `rotation` (a 3x3 Matrix)."""
+    from mathutils import Matrix, Vector
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=segments, v_segments=rings, radius=1.0)
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    R = Matrix.Identity(3) if rotation is None else Matrix(rotation)
+    ob.matrix_world = Matrix.Translation(Vector(center)) @ R.to_4x4() @ Matrix.Diagonal((*radii, 1.0))
+    ob.visible_shadow = False                # thin haze casts no shadow: cheaper, and never a dark slab
+    ob["worldkit_atmos"] = True
+    return ob
+
+
+def _homogeneous(name, density, color, anisotropy):
+    """Principled Volume with a constant density: integrated analytically by Cycles (no ray marching)."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.remove(nt.nodes["Principled BSDF"])
+    pv = nt.nodes.new("ShaderNodeVolumePrincipled")
+    pv.inputs["Color"].default_value = (*color, 1.0)
+    pv.inputs["Anisotropy"].default_value = anisotropy
+    pv.inputs["Density"].default_value = density * _SCALE["density"]
+    nt.links.new(pv.outputs[0], nt.nodes["Material Output"].inputs["Volume"])
+    m["worldkit_volume"] = density                       # set_quality() scales it like the other volumes
+    if hasattr(m, "cycles"):
+        m.cycles.homogeneous_volume = True
+    return m
+
+
+def _dusty(name, density, color, anisotropy, noise_scale, amount):
+    """Principled Volume whose density is broken by a world-space noise (metres): ray-marched, keep it small."""
+    m = _homogeneous(name, density, color, anisotropy)
+    nt = m.node_tree
+    pv = nt.nodes["Principled Volume"]
+    geo = nt.nodes.new("ShaderNodeNewGeometry")
+    nz = nt.nodes.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = noise_scale
+    nz.inputs["Detail"].default_value = 2.0                 # two octaves: dust, not cauliflower, and cheap
+    nt.links.new(geo.outputs["Position"], nz.inputs["Vector"])
+    mr = nt.nodes.new("ShaderNodeMapRange")
+    mr.inputs["From Min"].default_value = 0.35
+    mr.inputs["From Max"].default_value = 0.7
+    mr.inputs["To Min"].default_value = 1.0 - amount
+    mr.inputs["To Max"].default_value = 1.0 + amount
+    nt.links.new(nz.outputs["Fac"], mr.inputs["Value"])
+    sc = nt.nodes.new("ShaderNodeMath")
+    sc.operation = "MULTIPLY"
+    sc.inputs[1].default_value = density * _SCALE["density"]
+    sc["worldkit_density_node"] = True                      # set_quality() finds it
+    nt.links.new(mr.outputs["Result"], sc.inputs[0])
+    nt.links.new(sc.outputs[0], pv.inputs["Density"])
+    if hasattr(m, "cycles"):
+        m.cycles.homogeneous_volume = False
+    return m
+
+
+def soft_volume(name, center, radii, density, color=(0.9, 0.88, 0.85), anisotropy=0.5, rotation=None,
+                segments=32, rings=16):
+    """One homogeneous ellipsoid of haze: soft edges, no ray marching. density per metre at its centre line."""
+    ob = _ellipsoid(name, center, radii, rotation, segments, rings)
+    ob.data.materials.append(_homogeneous(name, density, color, anisotropy))
+    return ob
+
+
+def mist_layer(name, bounds, density=0.012, height=3.0, color=(0.86, 0.9, 0.95), anisotropy=0.5, tiers=3,
+               patches=6, seed=0, segments=32, rings=16):
+    """Low mist (or a dust layer) lying on the ground over bounds (x0, x1, y0, y1, z0[, z1]), z0 = ground/water.
+
+    `tiers` nested flattened ellipsoids centred on the ground (only their upper half shows) build a density that
+    falls with height: `density` at the ground, about a quarter of it near `height`. `patches` smaller blobs
+    scattered over the area break the layer into banks. Everything is homogeneous: cost does not grow with the
+    area. Returns the objects."""
+    import random
+    x0, x1, y0, y1, z0 = bounds[:5]
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    hx, hy = (x1 - x0) / 2 * 1.35, (y1 - y0) / 2 * 1.35     # the ellipse covers most of the rectangle's corners
+    obs = []
+    weights = {1: [1.0], 2: [0.35, 0.65], 3: [0.25, 0.3, 0.45]}.get(tiers, [1.0 / tiers] * tiers)
+    for i, w in enumerate(weights):
+        k = 1.0 - 0.18 * i                                     # inner tiers are also a little smaller
+        obs.append(soft_volume(f"{name}_t{i}", (cx, cy, z0), (hx * k, hy * k, height * 0.5 ** i), density * w,
+                               color, anisotropy, segments=segments, rings=rings))
+    rnd = random.Random(seed)
+    for j in range(patches):
+        px, py = rnd.uniform(x0, x1), rnd.uniform(y0, y1)
+        rx, ry = rnd.uniform(0.08, 0.22) * (x1 - x0), rnd.uniform(0.08, 0.22) * (y1 - y0)
+        from mathutils import Matrix
+        obs.append(soft_volume(f"{name}_p{j}", (px, py, z0), (rx, ry, height * rnd.uniform(0.5, 1.1)),
+                               density * rnd.uniform(0.35, 0.8), color, anisotropy,
+                               rotation=Matrix.Rotation(rnd.uniform(0, 3.1416), 3, "Z"), segments=24, rings=12))
+    return obs
+
+
+def sun_shafts(name, bounds, sun_dir, density=0.012, color=(1.0, 0.93, 0.82), anisotropy=0.75, max_lean=2.5,
+               texture=False, step=0.8, noise_scale=0.08, segments=32, rings=16):
+    """Dusty air where sunlight is broken by geometry (a pit rim, a palm canopy, a crowd): the shadows draw shafts.
+
+    An ellipsoid filling bounds (x0, x1, y0, y1, z0, z1), sheared along the sun's rays (`sun_dir`: unit vector
+    towards the sun) so each horizontal slice sits under the light that reaches it: the top leans towards the
+    sun, the bottom away (at most `max_lean` m sideways per m of height, for a low sun). It never grows above z1,
+    so a camera rising out of the region is not veiled. texture=True adds dust (a ray-marched world-space
+    noise, `step` metres per step): keep it for regions < ~120 m."""
+    from mathutils import Matrix, Vector
+    x0, x1, y0, y1, z0, z1 = bounds
+    c = Vector(((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2))
+    radii = ((x1 - x0) / 2 * 1.2, (y1 - y0) / 2 * 1.2, (z1 - z0) / 2 * 1.1)
+    s = Vector(sun_dir).normalized()
+    lean = Vector((s.x, s.y)) / max(s.z, 1e-3)
+    if lean.length > max_lean:
+        lean *= max_lean / lean.length
+    shear = Matrix(((1, 0, lean.x), (0, 1, lean.y), (0, 0, 1)))     # x += lean.x * z: rays stay inside
+    ob = _ellipsoid(name, c, (1, 1, 1), None, segments, rings)
+    M = shear @ Matrix.Diagonal(radii)
+    for v in ob.data.vertices:
+        v.co = M @ v.co
+    ob.data.update()
+    if texture:
+        m = _dusty(name, density, color, anisotropy, noise_scale, 0.7)
+        if hasattr(m, "cycles"):                          # Cycles steps 1/10 of the mean size, times this rate
+            dims = ob.dimensions
+            m.cycles.volume_step_rate = max(0.01, step / (0.1 * (dims.x + dims.y + dims.z) / 3.0))
+    else:
+        m = _homogeneous(name, density, color, anisotropy)
+    ob.data.materials.append(m)
     return ob

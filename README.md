@@ -23,6 +23,8 @@ docs/              how it works, CPU pipeline, GPU guide, assets & licences, pit
 claude-skill/      SKILL.md to drop into a Claude Code project (.claude/skills/populated-worlds)
 ```
 
+**Where this is going:** [docs/VISION.md](docs/VISION.md) (what a finished video should be, the studio rubric, the layers, the roadmap).
+
 ## Quick start
 
 One command does everything (installs, renders the test scene on the GPU if there is one, otherwise on the CPU, finishes it to mp4 and writes `out/REPORT.md` with the timings):
