@@ -11,9 +11,13 @@ command -v nvidia-smi >/dev/null || { echo "autorig: skipped (no NVIDIA GPU here
 FORCE=0; NAMES=()
 for a in "$@"; do [ "$a" = "--force" ] && FORCE=1 || NAMES+=("$a"); done
 [ ${#NAMES[@]} -gt 0 ] || NAMES=($(ls "$G"))
-source "$(conda info --base)/etc/profile.d/conda.sh"
+source "$REPO/scripts/lib/pyenv.sh" && wk_conda_init     # conda even when not on PATH (Miniforge from the setup)
 conda activate unirig
 cd "$TOOLS/UniRig"
+# UniRig needs FlashAttention-2 (no fallback in its skin model), which needs compute capability >= 8.0 (not T4)
+CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d .)
+[ -z "$CC" ] || [ "$CC" -ge 80 ] || { echo "autorig: skipped (this GPU is sm_$CC; UniRig's flash attention needs sm_80+: A10/L4/A100/H100). cast() auto-rigs on the CPU"; exit 0; }
+python -c "import flash_attn" 2>/dev/null || { echo "autorig: skipped (flash_attn missing in env unirig: see scripts/autorig_setup.sh). cast() auto-rigs on the CPU"; exit 0; }
 for n in "${NAMES[@]}"; do
   d="$G/$n"; [ -f "$d/model.glb" ] || continue
   [ -f "$d/rigged.glb" ] && [ $FORCE = 0 ] && { echo "AUTORIG $n: exists"; continue; }

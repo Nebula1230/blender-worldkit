@@ -46,8 +46,10 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     a = ap.parse_args()
 
-    py = os.path.join(MMAUDIO, ".venv", "bin", "python")
-    if not os.path.exists(py):
+    sys.path.insert(0, REPO)
+    from worldkit import toolenv
+    py = toolenv.python(MMAUDIO)          # tools/MMAudio/PYTHON (venv or conda env), see scripts/lib/pyenv.sh
+    if not py:
         sys.exit("MMAudio not installed: scripts/gpu_cloud_setup.sh --with-mmaudio")
     total = duration(a.video)
     work = tempfile.mkdtemp(prefix="foley_", dir=os.path.dirname(os.path.abspath(a.out)))

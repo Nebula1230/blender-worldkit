@@ -6,22 +6,25 @@
 #
 #   (no flag)        system libs, Blender 4.5 LTS, extensions, MakeHuman packs, CMU clips,
 #                    RIFE, ffmpeg, Cycles GPU check                                (~1 GB)
-#   --with-comfyui   ComfyUI + ComfyUI-Manager in tools/ComfyUI/.venv              (~6 GB)
+#   --with-comfyui   ComfyUI + ComfyUI-Manager, own Python env (scripts/lib/pyenv.sh)  (~6 GB)
 #   --with-wan       + Wan 2.1 VACE 1.3B, umt5-xxl fp8 text encoder, Wan VAE        (~10 GB)
 #   --with-wan-14b   + Wan 2.1 VACE 14B fp16 (needs a 40 GB+ GPU, or offloading)   (~35 GB)
 #   --with-wan-14b-fp8  + Wan 2.1 VACE 14B for 24 GB cards (L4, 4090): loaded as fp8 (UNETLoader
 #                    weight_dtype fp8_e4m3fn, ~14 GB of weights); WAN14_FP8_URL=<url> fetches a
 #                    pre-quantised file instead of the fp16 one                     (~35 GB / ~18 GB)
 #                    post/realism.py runs the automated pass (docs/gpu.md "AI realism pass")
-#   --with-mmaudio   MMAudio (video-to-audio foley, ~6 GB VRAM) in tools/MMAudio/.venv
+#   --with-mmaudio   MMAudio (video-to-audio foley, ~6 GB VRAM), own Python env
 #   --with-trellis   TRELLIS.2 image-to-3D (needs >= 24 GB VRAM, conda, CUDA toolkit 12.4)
 #   --all            comfyui + wan + mmaudio (+ trellis when the GPU has >= 24 GB)
 #
-# Re-runnable: finished steps are skipped. The realism pass is automated (post/realism.py); the other
+# Python envs: a venv per tool, or a conda-forge env "wk-<tool>" where venvs are refused (WORLDKIT_ENV=conda forces
+# it); the interpreter is recorded in tools/<tool>/PYTHON. Re-runnable: finished steps are skipped. The realism pass is automated (post/realism.py); the other
 # AI tools are installed only: docs/gpu.md explains how to use each. Not yet run end-to-end on a rented GPU.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
+# shellcheck source=lib/pyenv.sh
+source "$REPO/scripts/lib/pyenv.sh"
 COMFY=0; WAN=0; WAN14=0; WAN14FP8=0; MMAUDIO=0; TRELLIS=0; SKIP_APT=0
 for a in "$@"; do
   case "$a" in
@@ -98,15 +101,14 @@ if [[ $COMFY == 1 ]]; then
     git clone --depth 1 https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite "$C/custom_nodes/ComfyUI-VideoHelperSuite"
   [[ -d "$C/custom_nodes/comfyui_controlnet_aux" ]] || \
     git clone --depth 1 https://github.com/Fannovel16/comfyui_controlnet_aux "$C/custom_nodes/comfyui_controlnet_aux"
-  if [[ ! -x "$C/.venv/bin/python" ]]; then
-    python3 -m venv "$C/.venv"
-    "$C/.venv/bin/pip" install -q --upgrade pip
-    "$C/.venv/bin/pip" install -q torch torchvision torchaudio --index-url "$(torch_index)"
-    "$C/.venv/bin/pip" install -q -r "$C/requirements.txt"
-    "$C/.venv/bin/pip" install -q -r "$C/custom_nodes/ComfyUI-VideoHelperSuite/requirements.txt" || true
+  make_env ComfyUI 3.10-3.12 torch torchvision torchaudio --index-url "$(torch_index)"
+  if [[ $WK_ENV_FRESH == 1 ]]; then
+    env_pip ComfyUI -r "$C/requirements.txt"
+    env_pip ComfyUI -r "$C/custom_nodes/ComfyUI-VideoHelperSuite/requirements.txt" || true
+    env_done ComfyUI
   fi
   [[ -f "$C/custom_nodes/comfyui_controlnet_aux/.wk_deps" ]] || {   # DWPose for the depth_pose realism workflow
-    "$C/.venv/bin/pip" install -q -r "$C/custom_nodes/comfyui_controlnet_aux/requirements.txt" \
+    env_pip ComfyUI -r "$C/custom_nodes/comfyui_controlnet_aux/requirements.txt" \
       && touch "$C/custom_nodes/comfyui_controlnet_aux/.wk_deps" || echo "comfyui_controlnet_aux deps failed (depth_pose only)"; }
   if [[ $WAN == 1 ]]; then
     say "Wan 2.1 VACE models (Comfy-Org repackaged, Apache-2.0)"
@@ -125,7 +127,7 @@ if [[ $COMFY == 1 ]]; then
   fi
   cat <<EOF
 ComfyUI: $C
-  start   $C/.venv/bin/python $C/main.py --listen 127.0.0.1 --port 8188
+  start   $(env_python ComfyUI) $C/main.py --listen 127.0.0.1 --port 8188
   open    ssh -L 8188:127.0.0.1:8188 <host>   then http://127.0.0.1:8188 (never a public port)
   auto    python3 post/realism.py serve && python3 post/realism.py run OUT --spec reel.json
           (render with worldkit.passes.enable for the depth / people control passes). See docs/gpu.md.
@@ -138,11 +140,10 @@ if [[ $MMAUDIO == 1 ]]; then
   say "MMAudio (video-to-audio foley, MIT)"
   M="$TOOLS/MMAudio"
   [[ -d "$M" ]] || git clone --depth 1 https://github.com/hkchengrex/MMAudio "$M"
-  if [[ ! -x "$M/.venv/bin/python" ]]; then
-    python3 -m venv "$M/.venv"
-    "$M/.venv/bin/pip" install -q --upgrade pip
-    "$M/.venv/bin/pip" install -q torch torchvision torchaudio --index-url "$(torch_index)"
-    "$M/.venv/bin/pip" install -q -e "$M"
+  make_env MMAudio 3.10-3.12 torch torchvision torchaudio --index-url "$(torch_index)"
+  if [[ $WK_ENV_FRESH == 1 ]]; then
+    env_pip MMAudio -e "$M"
+    env_done MMAudio
   fi
   echo "MMAudio: $M  (weights download on first run; post/foley.sh wraps it)"
 fi
@@ -151,19 +152,14 @@ fi
 if [[ $TRELLIS == 1 ]]; then
   say "TRELLIS.2 (image-to-3D, MIT; >= 24 GB VRAM, conda, CUDA toolkit 12.4)"
   T="$TOOLS/TRELLIS.2"
-  if ! command -v conda >/dev/null; then
-    fetch "https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh" "$TOOLS/downloads/miniconda.sh"
-    bash "$TOOLS/downloads/miniconda.sh" -b -p "$TOOLS/miniconda" >/dev/null
-    export PATH="$TOOLS/miniconda/bin:$PATH"
-    conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main >/dev/null 2>&1 || true
-    conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r >/dev/null 2>&1 || true
-  fi
+  wk_conda_init                               # existing conda, else Miniforge (conda-forge: no terms to accept)
+  export PATH="$(dirname "$WK_CONDA"):$PATH"
   if ! command -v nvcc >/dev/null && [[ ! -d /usr/local/cuda-12.4 ]]; then
     echo "WARN no CUDA toolkit (nvcc) found: TRELLIS.2 compiles CUDA extensions. Use a CUDA 12.4"
     echo "     'devel' image (e.g. nvidia/cuda:12.4.1-devel-ubuntu22.04) or install the toolkit first."
   fi
   [[ -d "$T" ]] || git clone -b main --recursive https://github.com/microsoft/TRELLIS.2.git "$T"
-  ( cd "$T" && eval "$(conda shell.bash hook)" && \
+  ( cd "$T" && set +u && eval "$("$WK_CONDA" shell.bash hook)" && \
     . ./setup.sh --new-env --basic --flash-attn --nvdiffrast --nvdiffrec --cumesh --o-voxel --flexgemm ) \
     || echo "WARN TRELLIS.2 setup failed: see its README (CUDA toolkit / flash-attn are the usual causes)"
   echo "TRELLIS.2: $T  (conda activate trellis2; python example.py — exports GLB)"

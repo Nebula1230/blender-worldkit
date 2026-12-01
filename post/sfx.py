@@ -518,7 +518,10 @@ def cmd_foley(S, film, force):
         print("foley: skipped (off by default; set sound.foley.enabled or pass --force on the GPU machine)")
         return 0
     tools = os.environ.get("WORLDKIT_TOOLS", os.path.join(REPO, "tools"))
-    if not os.path.exists(os.path.join(tools, "MMAudio", ".venv", "bin", "python")):
+    if REPO not in sys.path:
+        sys.path.insert(0, REPO)
+    from worldkit import toolenv
+    if not toolenv.python(os.path.join(tools, "MMAudio")):
         print(f"foley: skipped, MMAudio not installed under {tools} (scripts/gpu_cloud_setup.sh --with-mmaudio on the GPU machine)")
         return 0
     if not os.path.exists(film):

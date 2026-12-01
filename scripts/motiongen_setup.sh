@@ -19,14 +19,20 @@ if [ "$B" != kimodo ] && [ "${WORLDKIT_ALLOW_NONCOMMERCIAL:-0}" != 1 ]; then
   echo "motiongen_setup: $B is non-commercial (AMASS/HumanML3D weights, SMPL); set WORLDKIT_ALLOW_NONCOMMERCIAL=1 for a"
   echo "personal / non-commercial project, or use the commercial-safe default: kimodo"; exit 2
 fi
-source "$(conda info --base)/etc/profile.d/conda.sh"
+source "$REPO/scripts/lib/pyenv.sh" && wk_conda_init     # conda even when not on PATH (Miniforge from the setup)
 case "$B" in
 kimodo)
-  conda env list | grep -q "^kimodo " || conda create -y -n kimodo python=3.10
+  wk_conda_create kimodo 3.10
   conda activate kimodo
   pip install torch --index-url https://download.pytorch.org/whl/cu121
   pip install "git+https://github.com/nv-tlabs/kimodo.git" huggingface_hub
-  [ -s "$HOME/.cache/huggingface/token" ] || echo "!! log in first: hf auth login  (after accepting meta-llama/Meta-Llama-3-8B-Instruct on huggingface.co)"
+  LLAMA=meta-llama/Meta-Llama-3-8B-Instruct                     # gated text encoder: licence accepted + token needed
+  TOK="${HF_TOKEN:-$(cat "${HF_HOME:-$HOME/.cache/huggingface}/token" 2>/dev/null || true)}"
+  if [ -z "$TOK" ]; then
+    echo "!! Hugging Face login: accept https://huggingface.co/$LLAMA, then run: hf auth login"
+  elif [ "$(curl -sL -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOK" "https://huggingface.co/$LLAMA/resolve/main/config.json")" != 200 ]; then
+    echo "!! gated model: accept the Meta Llama 3 licence at https://huggingface.co/$LLAMA (with the account of your token)"
+  fi
   command -v kimodo_gen >/dev/null && echo "kimodo_gen OK (checkpoints download on first use)";;
 mdm)
   D="$TOOLS/mdm"

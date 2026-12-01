@@ -12,6 +12,8 @@ TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
 TRELLIS="$TOOLS/TRELLIS"
 TRELLIS_REV="${TRELLIS_REV:-main}"
 mkdir -p "$TOOLS"
+# shellcheck source=lib/pyenv.sh
+source "$REPO/scripts/lib/pyenv.sh"
 say() { echo -e "\n== $*"; }
 
 if [ "${WORLDKIT_PREFETCH:-0}" = 1 ]; then
@@ -23,21 +25,10 @@ else
   nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 fi
 
-CONDA_BASE="$(conda info --base 2>/dev/null || true)"
-if [ -z "$CONDA_BASE" ]; then
-  # Miniforge: conda with the community conda-forge channel by default (no Anaconda terms-of-service to accept)
-  say "installing miniforge (no conda found)"
-  curl -fsSL https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -o /tmp/miniforge.sh
-  bash /tmp/miniforge.sh -b -p "$HOME/miniforge3"
-  CONDA_BASE="$HOME/miniforge3"
-fi
-source "$CONDA_BASE/etc/profile.d/conda.sh"
-
-if ! conda env list | grep -q "^gen3d "; then
-  say "conda env gen3d (python 3.10)"
-  # conda-forge only: Anaconda's default channels now require accepting their terms of service
-  conda create -y -n gen3d --override-channels -c conda-forge python=3.10
-fi
+# existing conda, else Miniforge; the env comes from conda-forge only (Anaconda's default channels need their terms)
+wk_conda_init
+say "conda env gen3d (python 3.10)"
+wk_conda_create gen3d 3.10
 conda activate gen3d
 
 say "CUDA 12.1 toolkit (nvcc for TRELLIS's extensions) + PyTorch 2.4.0 cu121"
@@ -59,12 +50,19 @@ say "TRELLIS dependencies and CUDA extensions (this is the long part)"
 . ./setup.sh --basic --xformers --diffoctreerast --spconv --mipgaussian --kaolin --nvdiffrast
 pip install rembg onnxruntime-gpu >/dev/null 2>&1 || true      # background removal for photos with backgrounds
 
+say "system libraries the wheels expect (open3d: libusb, GL, OpenMP), from conda-forge when the machine lacks them"
+env_fix_libs gen3d open3d
+conda deactivate && conda activate gen3d                        # picks up the LD_LIBRARY_PATH hook
+export CUDA_HOME="$CONDA_PREFIX"
+
 say "smoke test (imports only)"
 ATTN_BACKEND=xformers SPCONV_ALGO=native python -c "
 import torch, sys
 sys.path.insert(0, '$TRELLIS')
+import open3d
 from trellis.pipelines import TrellisImageTo3DPipeline
-print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0))
+gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none here (prefetch machine)'
+print('torch', torch.__version__, 'open3d', open3d.__version__, 'GPU', gpu)
 print('TRELLIS import OK')"
 
 say "done. Generate:  bash $REPO/scripts/gen3d.sh IMAGES_DIR OUT_DIR"

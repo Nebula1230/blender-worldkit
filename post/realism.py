@@ -1026,7 +1026,10 @@ def cmd_check(a):
 
 def cmd_serve(a):
     comfy = os.path.abspath(a.comfy or _find_tool("ComfyUI") or os.path.join(REPO, "tools", "ComfyUI"))
-    py = os.path.join(comfy, ".venv", "bin", "python")
+    if REPO not in sys.path:
+        sys.path.insert(0, REPO)
+    from worldkit import toolenv
+    py = toolenv.python(comfy)           # comfy/PYTHON (venv or conda env, scripts/lib/pyenv.sh), else comfy/.venv
     if not os.path.exists(os.path.join(comfy, "main.py")):
         raise SystemExit(f"no ComfyUI in {comfy}: scripts/gpu_cloud_setup.sh --with-comfyui --with-wan")
     url = f"http://127.0.0.1:{a.port}"
@@ -1034,7 +1037,7 @@ def cmd_serve(a):
         log(f"ComfyUI already up at {url}")
         return 0
     logf = open(os.path.join(comfy, "realism_server.log"), "a")
-    cmd = [py if os.path.exists(py) else sys.executable, os.path.join(comfy, "main.py"), "--listen", "127.0.0.1",
+    cmd = [py or sys.executable, os.path.join(comfy, "main.py"), "--listen", "127.0.0.1",
            "--port", str(a.port), "--disable-auto-launch"] + (a.extra or [])
     p = subprocess.Popen(cmd, cwd=comfy, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
     t0 = time.time()

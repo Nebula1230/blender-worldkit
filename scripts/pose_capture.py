@@ -2,7 +2,7 @@
 """Video of a person -> a motion folder for worldkit.characters, with MediaPipe Pose Landmarker (BlazePose GHUM 3D;
 Apache-2.0 code and model, no SMPL: the commercial-safe video-to-motion path; CPU is enough).
 
-    tools/mediapipe-venv/bin/python scripts/pose_capture.py VIDEO.mp4 $WORLDKIT_MOTIONS/<name> [--every 1]
+    $(python3 -I worldkit/toolenv.py mediapipe mediapipe-venv/bin/python) scripts/pose_capture.py VIDEO.mp4 $WORLDKIT_MOTIONS/<name> [--every 1]
 
 Writes <dir>/motion.json ({"layout": "mediapipe33", "fps", "up": "z", "frames": [[33 x [x, y, z]] | null]}, metric
 world landmarks around the hips, turned to Blender's Z-up with the performer's left on +X when facing the camera)

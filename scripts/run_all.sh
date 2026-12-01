@@ -129,7 +129,7 @@ fi
 T_FOLEY=0
 if [[ -n "$FOLEY" ]]; then
   say "4/5 foley (MMAudio)"
-  if [[ -x "$REPO/tools/MMAudio/.venv/bin/python" ]]; then
+  if python3 -I "$REPO/worldkit/toolenv.py" MMAudio >/dev/null; then     # venv or conda env (scripts/lib/pyenv.sh)
     T=$(now)
     python3 "$REPO/post/foley.py" "$OUT/final.mp4" "$OUT/final_foley.mp4" --prompt "$FOLEY" || echo "WARN foley failed"
     T_FOLEY=$(( $(now) - T ))

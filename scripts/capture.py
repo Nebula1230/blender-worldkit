@@ -22,12 +22,12 @@ import tempfile
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 from worldkit import library as lib  # noqa: E402
-
-MP_PY = os.path.join(os.environ.get("WORLDKIT_TOOLS", os.path.join(REPO, "tools")), "mediapipe-venv", "bin", "python")
+from worldkit import toolenv  # noqa: E402
 
 
 def _py():
-    return MP_PY if os.path.exists(MP_PY) else sys.executable
+    # the mediapipe env of scripts/characters_setup.sh (tools/mediapipe/PYTHON; mediapipe-venv: older installs)
+    return toolenv.python("mediapipe", "mediapipe-venv/bin/python") or sys.executable
 
 
 def face(video, name, mirror=False, tags=(), keep_video=False):

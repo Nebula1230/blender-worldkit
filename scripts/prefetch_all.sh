@@ -5,6 +5,7 @@
 #   bash scripts/prefetch_all.sh              # everything below (re-runnable: finished steps are skipped)
 #   bash scripts/prefetch_all.sh --list       # what would run, and the disk it needs
 #   bash scripts/prefetch_all.sh --only comfyui,wan,trellis
+#   bash scripts/prefetch_all.sh --personal   # a personal, non-commercial project: also the non-commercial tools (mocap)
 #
 # Steps (approximate disk):
 #   core      Blender 4.5, extensions, MakeHuman packs, CMU clips, RIFE, ffmpeg      gpu_cloud_setup.sh      ~1 GB
@@ -15,22 +16,26 @@
 #   chars     MediaPipe, Quaternius CC0 packs, face units                           characters_setup.sh      ~2 GB
 #   autorig   UniRig auto-rigging                                                   autorig_setup.sh         ~5 GB
 #   motion    text-to-motion (Kimodo; MDM/MoMask behind the personal-use switch)    motiongen_setup.sh       ~8 GB
-#   mocap     GVHMR video-to-motion (personal use; SMPL files need your free account, see its messages)  ~6 GB
-# Gated downloads (a Hugging Face token in ~/.config/worldkit/hf_token, or SMPL registration) are reported, not failed.
+#   mocap     GVHMR video-to-motion (non-commercial: only with --personal; SMPL files need your free account)  ~6 GB
+# Python envs: venvs, or conda-forge envs "wk-<tool>" where venvs are refused (scripts/lib/pyenv.sh; WORLDKIT_ENV=conda).
+# Gated downloads (a Hugging Face token in ~/.config/worldkit/hf_token, or SMPL registration) are reported, not failed:
+# every "!!" line of the steps is gathered in a final list of manual actions.
 set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 ALL=(core comfyui wan mmaudio trellis chars autorig motion mocap)
-ONLY=""; LIST=0
+ONLY=""; LIST=0; PERSONAL=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --only) ONLY="$2"; shift 2;;
     --list) LIST=1; shift;;
-    -h|--help) sed -n 2,22p "$0"; exit 0;;
+    --personal) PERSONAL=1; shift;;
+    -h|--help) sed -n 2,25p "$0"; exit 0;;
     *) echo "unknown option $1"; exit 2;;
   esac
 done
 want() { [[ -z "$ONLY" || ",$ONLY," == *",$1,"* ]]; }
 export WORLDKIT_PREFETCH=1
+[[ $PERSONAL == 1 ]] && export WORLDKIT_ALLOW_NONCOMMERCIAL=1
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-7.5;8.0;8.6;8.9;9.0}"
 [ -f "$HOME/.config/worldkit/hf_token" ] && export HF_TOKEN="$(cat "$HOME/.config/worldkit/hf_token")"
 LOG="${WORLDKIT_PREFETCH_LOG:-$REPO/prefetch.log}"
@@ -67,15 +72,23 @@ fi
 (( free_gb < 20 )) && { echo "not enough disk (< 20 GB free): free some space or use --only"; exit 1; }
 
 declare -A RES
+TODO="$(mktemp)"; STEPLOG="$(mktemp)"
 for s in "${ALL[@]}"; do
   want "$s" || continue
   echo -e "\n######## $s  ($(date +%H:%M))" | tee -a "$LOG"
+  if [[ $s == mocap && $PERSONAL == 0 ]]; then
+    RES[$s]="skipped (non-commercial licence: add --personal for a personal project)"; echo "  $s: ${RES[$s]}"; continue
+  fi
   script="${CMD[$s]#bash }"; script="${script%% *}"
   [[ -f "$script" ]] || { echo "  missing $script: skipped" | tee -a "$LOG"; RES[$s]="missing"; continue; }
-  if ${CMD[$s]} >> "$LOG" 2>&1; then RES[$s]="ok"; else RES[$s]="FAILED (see $LOG)"; fi
+  if ${CMD[$s]} 2>&1 | tee -a "$LOG" > "$STEPLOG"; then RES[$s]="ok"; else RES[$s]="FAILED (see $LOG)"; fi
+  grep -E '^[[:space:]]*!!' "$STEPLOG" | sed -E "s/^[[:space:]]*!+[[:space:]]*/[$s] /" >> "$TODO" || true
   echo "  $s: ${RES[$s]}"
 done
 echo -e "\n== summary"
 for s in "${ALL[@]}"; do want "$s" && echo "  $s: ${RES[$s]:-skipped}"; done
 echo "  disk free now: $(df -BG --output=avail "$REPO" | tail -1 | tr -dc 0-9) GB"
-echo "Switch the machine back to a GPU to render; nothing here needs downloading again."
+echo -e "\n== manual actions"
+if [[ -s "$TODO" ]]; then awk '!seen[$0]++ { print "  " $0 }' "$TODO"; else echo "  none"; fi
+rm -f "$TODO" "$STEPLOG"
+echo -e "\nSwitch the machine back to a GPU to render; nothing here needs downloading again."

@@ -2,7 +2,7 @@
 """Phone video of a face -> per-frame ARKit blendshape weights + head rotation, with MediaPipe Face Landmarker
 (Apache-2.0 code and model; CPU is enough). Feed the JSON to worldkit.characters.face_keys(ch, json).
 
-    tools/mediapipe-venv/bin/python scripts/face_capture.py VIDEO.mp4 OUT.json [--mirror] [--every 1]
+    $(python3 -I worldkit/toolenv.py mediapipe mediapipe-venv/bin/python) scripts/face_capture.py VIDEO.mp4 OUT.json [--mirror] [--every 1]
 
 JSON: {"fps", "names": [52 ARKit names], "frames": [[weights] | null], "head": [[yaw, pitch, roll] deg | null],
 "source", "generator", "license"}. null = no face found in that frame (face_keys holds the previous pose).

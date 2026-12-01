@@ -1,10 +1,11 @@
 #!/bin/bash
-# One-time CPU setup for worldkit.characters (any machine, no GPU needed; ~20 MB of downloads + a Python venv):
+# One-time CPU setup for worldkit.characters (any machine, no GPU needed; ~20 MB of downloads + a Python env):
 #   bash scripts/characters_setup.sh
 # - CC0 rigged characters (Quaternius via poly.pizza, list in scripts/characters_assets.json) -> $WORLDKIT_CHARACTERS/quaternius
 # - MakeHuman faceunits01 (52 ARKit face units, CC0)                                         -> $WORLDKIT_CHARACTERS/packs
 # - MediaPipe face / pose landmarker models (Apache-2.0)                                     -> $WORLDKIT_CHARACTERS/mediapipe
-# - tools/mediapipe-venv: mediapipe + opencv (CPU) for scripts/face_capture.py and scripts/pose_capture.py
+# - env "mediapipe" (tools/mediapipe/PYTHON, scripts/lib/pyenv.sh: venv or conda-forge env): mediapipe + opencv (CPU)
+#   for scripts/face_capture.py and scripts/pose_capture.py (run through scripts/capture.py)
 # Everything lands in the engine data dir (gitignored), never in git. Re-running skips what exists.
 set -eo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -12,6 +13,8 @@ DATA="${WORLDKIT_DATA:-$REPO/data}"
 CH="${WORLDKIT_CHARACTERS:-$DATA/characters}"
 TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
 PY="${PYTHON:-python3}"
+# shellcheck source=lib/pyenv.sh
+source "$REPO/scripts/lib/pyenv.sh"
 mkdir -p "$CH/quaternius" "$CH/packs" "$CH/mediapipe" "$TOOLS"
 UA="worldkit/1.0"
 
@@ -36,7 +39,7 @@ for e in man["quaternius"]:
                     break
                 import time; time.sleep(3 * (attempt + 1))
         if data is None:
-            print(f"  not downloaded: {e['name']} (the site refused automated download: get it by hand from {e.get('url', 'poly.pizza')} and put it in {os.path.dirname(glb)})")
+            print(f"!! not downloaded: {e['name']} (the site refused automated download: get it by hand from {e.get('url', 'poly.pizza')} and put it in {os.path.dirname(glb)})")
             continue
         if data[:4] != b"glTF":
             print("  not a GLB, skipped:", e["name"]); continue
@@ -65,10 +68,12 @@ M=https://storage.googleapis.com/mediapipe-models
 [ -s "$CH/mediapipe/face_landmarker.task" ] || curl -fsSL -o "$CH/mediapipe/face_landmarker.task" "$M/face_landmarker/face_landmarker/float16/latest/face_landmarker.task"
 [ -s "$CH/mediapipe/pose_landmarker_full.task" ] || curl -fsSL -o "$CH/mediapipe/pose_landmarker_full.task" "$M/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task"
 
-echo "== tools/mediapipe-venv (CPU)"
-if [ ! -x "$TOOLS/mediapipe-venv/bin/python" ]; then
-  "$PY" -m venv "$TOOLS/mediapipe-venv"
-  "$TOOLS/mediapipe-venv/bin/pip" install -q "mediapipe==0.10.21" opencv-python-headless numpy
+echo "== mediapipe env (CPU)"
+if ! MP="$(env_python mediapipe mediapipe-venv/bin/python)"; then     # mediapipe-venv: installs before tools/<name>/PYTHON
+  make_env mediapipe 3.9-3.12 "mediapipe==0.10.21" opencv-python-headless numpy   # 0.10.21 wheels: Python 3.9-3.12
+  env_done mediapipe
+  MP="$WK_PY"
 fi
-"$TOOLS/mediapipe-venv/bin/python" -c "import mediapipe; print('  mediapipe', mediapipe.__version__)"
-echo "done. Face: scripts/face_capture.py VIDEO OUT.json   Pose: scripts/pose_capture.py VIDEO MOTION_DIR"
+"$MP" -c "import mediapipe; print('  mediapipe', mediapipe.__version__)"
+echo "done. Face: python3 scripts/capture.py face VIDEO NAME   Motion: python3 scripts/capture.py motion VIDEO NAME"
+echo "      (or directly: $MP scripts/face_capture.py VIDEO OUT.json / scripts/pose_capture.py VIDEO MOTION_DIR)"

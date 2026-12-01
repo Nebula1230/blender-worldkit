@@ -11,7 +11,7 @@ VIDEO="$(realpath "$1")"; NAME="$2"; shift 2 || { echo "usage: videomocap.sh VID
 S=""; [ "${1:-}" = "--static" ] && S="-s"
 command -v nvidia-smi >/dev/null || { echo "videomocap: skipped (no NVIDIA GPU here)"; exit 0; }
 [ "${WORLDKIT_ALLOW_NONCOMMERCIAL:-0}" = 1 ] || { echo "videomocap: GVHMR + SMPL are non-commercial; set WORLDKIT_ALLOW_NONCOMMERCIAL=1 or use scripts/pose_capture.py"; exit 2; }
-source "$(conda info --base)/etc/profile.d/conda.sh"
+source "$REPO/scripts/lib/pyenv.sh" && wk_conda_init     # conda even when not on PATH (Miniforge from the setup)
 conda activate gvhmr
 cd "$TOOLS/GVHMR"
 T=$(mktemp -d)

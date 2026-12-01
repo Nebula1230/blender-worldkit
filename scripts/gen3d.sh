@@ -8,7 +8,7 @@
 set -eo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 command -v nvidia-smi >/dev/null || { echo "gen3d: skipped (no NVIDIA GPU here; run it on the GPU machine)"; exit 0; }
-source "$(conda info --base)/etc/profile.d/conda.sh"
+source "$REPO/scripts/lib/pyenv.sh" && wk_conda_init     # conda even when not on PATH (Miniforge from the setup)
 conda activate gen3d
 export CUDA_HOME="$CONDA_PREFIX"
 exec python "$REPO/scripts/gen3d.py" "$@"

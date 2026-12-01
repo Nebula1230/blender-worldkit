@@ -12,10 +12,10 @@ TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
 G="$TOOLS/GVHMR"
 [ "${WORLDKIT_PREFETCH:-0}" = 1 ] || command -v nvidia-smi >/dev/null || { echo "videomocap_setup: skipped (no NVIDIA GPU here)"; exit 0; }
 [ "${WORLDKIT_ALLOW_NONCOMMERCIAL:-0}" = 1 ] || { echo "videomocap_setup: GVHMR + SMPL are non-commercial; set WORLDKIT_ALLOW_NONCOMMERCIAL=1 (personal project) or use scripts/pose_capture.py"; exit 2; }
-source "$(conda info --base)/etc/profile.d/conda.sh"
+source "$REPO/scripts/lib/pyenv.sh" && wk_conda_init     # conda even when not on PATH (Miniforge from the setup)
 [ -d "$G/.git" ] || git clone https://github.com/zju3dv/GVHMR.git "$G"
 cd "$G"
-conda env list | grep -q "^gvhmr " || conda create -y -n gvhmr python=3.10
+wk_conda_create gvhmr 3.10
 conda activate gvhmr
 pip install -r requirements.txt
 pip install -e .

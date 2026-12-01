@@ -392,11 +392,11 @@ print(CH.check(d, (1, 30, 60)))                                                 
 
 | Script | Where | What |
 |---|---|---|
-| `scripts/characters_setup.sh` | any machine, CPU | CC0 Quaternius set from `scripts/characters_assets.json` (poly.pizza, licence sidecars), faceunits01, MediaPipe models, `tools/mediapipe-venv` |
-| `scripts/face_capture.py VIDEO OUT.json` | CPU (mediapipe venv) | ARKit blendshape weights and head yaw/pitch/roll per frame; `--mirror` for selfie videos |
-| `scripts/pose_capture.py VIDEO MOTIONDIR` | CPU (mediapipe venv) | MediaPipe Pose world landmarks, a commercial-safe motion folder (in place) |
+| `scripts/characters_setup.sh` | any machine, CPU | CC0 Quaternius set from `scripts/characters_assets.json` (poly.pizza, licence sidecars), faceunits01, MediaPipe models, the `mediapipe` Python env (`tools/mediapipe/PYTHON`: venv or conda-forge env, see docs/gpu.md) |
+| `scripts/face_capture.py VIDEO OUT.json` | CPU (mediapipe env, via `scripts/capture.py`) | ARKit blendshape weights and head yaw/pitch/roll per frame; `--mirror` for selfie videos |
+| `scripts/pose_capture.py VIDEO MOTIONDIR` | CPU (mediapipe env, via `scripts/capture.py`) | MediaPipe Pose world landmarks, a commercial-safe motion folder (in place) |
 | `scripts/gen3d.sh [--text] SRC OUT [--export ...]` | GPU | TRELLIS image or text to 3D; licence-safe vertex-colour export unless the project is non-commercial |
-| `scripts/autorig_setup.sh`, `scripts/autorig.sh [NAMES]` | GPU (8 GB+) | UniRig skeleton, skin and merge into `rigged.glb` |
+| `scripts/autorig_setup.sh`, `scripts/autorig.sh [NAMES]` | GPU (8 GB+, Ampere or newer: UniRig needs FlashAttention-2, not on T4) | UniRig skeleton, skin and merge into `rigged.glb`; flash_attn comes as a prebuilt wheel, and without it (or on an older GPU) autorig.sh skips and `cast()` auto-rigs on the CPU |
 | `scripts/motiongen_setup.sh B`, `scripts/motiongen.sh PROMPT NAME --backend B` | GPU | `kimodo` (default, commercial-safe; SOMA BVH), `mdm` / `momask` (non-commercial, joints22) |
 | `scripts/videomocap_setup.sh`, `scripts/videomocap.sh VIDEO NAME [--static]` | GPU | GVHMR world-grounded capture (non-commercial), joints22 with travel |
 

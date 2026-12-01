@@ -18,7 +18,7 @@ if [ "$B" != kimodo ] && [ "${WORLDKIT_ALLOW_NONCOMMERCIAL:-0}" != 1 ]; then
   echo "motiongen: $B is non-commercial; set WORLDKIT_ALLOW_NONCOMMERCIAL=1 (personal project) or use --backend kimodo"; exit 2
 fi
 OUT="$OUTROOT/$NAME"; mkdir -p "$OUT"; T=$(mktemp -d)
-source "$(conda info --base)/etc/profile.d/conda.sh"
+source "$REPO/scripts/lib/pyenv.sh" && wk_conda_init     # conda even when not on PATH (Miniforge from the setup)
 case "$B" in
 kimodo)
   conda activate kimodo
