@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Render any worldkit scene at full GPU throughput: build once, render with N self-balancing jobs.
 #
-#   scripts/render_scene.sh SCENE.py [--out DIR] [--quality gpu_final|gpu_max|gpu_hero|gpu_preview|final|preview]
+#   scripts/render_scene.sh SCENE.py [--out DIR] [--quality gpu_final|gpu_fast|gpu_max|gpu_hero|gpu_preview|final|preview]
 #                           [--frames A-B] [--every N] [--jobs N|auto] [--scale PCT] [--rebuild] [--cpu] [-- scene args...]
 #
 # 1. build     SCENE.py's build(quality, args) runs ONCE → OUT/scene.blend (+ scene.json, build.log).

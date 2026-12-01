@@ -134,3 +134,15 @@ sc.frame_set(41); sc.render.filepath='/tmp/yard_gpu_041.png'; bpy.ops.render.ren
 ```
 
 Compare the `FRAME … s` lines and the stills, then update the table above with real numbers.
+
+## Faster finals
+
+`scripts/job.py` takes three overrides on top of the manifest:
+
+| Option | Effect | Cost on a phone screen |
+|---|---|---|
+| `--every 2` | renders every 2nd frame (half the time); fill the gaps with RIFE: `post/reelpost.py FRAMES OUT.mp4 --step 2` | slight ghosting on very fast hands only |
+| `--quality gpu_fast` | 1080x1920, up to 64 samples, noise threshold 0.05, OIDN (~60 % of `gpu_final`) | practically none |
+| `--jobs N` | fixed number of parallel renders per shot: skips the tuning probe (~5 min per shot) | none |
+
+Manifests can set the same as `"final_every"` and `"jobs"`. Take N from a previous run's `tune.txt`.
