@@ -468,6 +468,12 @@ def build(scene_path, out, quality, args):
             print("PASSES", pp, flush=True)
     except Exception as e:
         print(f"[render] passes.json not written ({type(e).__name__}: {e})", flush=True)
+    if os.environ.get("WORLDKIT_SCENEQA", "1") != "0":
+        try:                                            # dailies by numbers: floating people, placeholders, leaks
+            from worldkit import sceneqa
+            print("SCENEQA", sceneqa.write(out, sceneqa.run(sc, log=lambda m: print(m, flush=True))), flush=True)
+        except Exception as e:
+            print(f"[render] sceneqa skipped ({type(e).__name__}: {e})", flush=True)
     if os.environ.get("WORLDKIT_FINGERPRINT") == "1":
         from worldkit import fingerprint                # compare builds without rendering (refactors)
         print("FINGERPRINT", fingerprint.write(out, sc), flush=True)

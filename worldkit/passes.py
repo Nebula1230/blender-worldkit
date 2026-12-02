@@ -541,6 +541,7 @@ def _build(sc, cfg, log):
         if classes:
             count = assign_classes(sc, cfg["class_rules"], cfg["class_names"],
                                    cfg["people"] if cfg["people_mask"] else (), log)
+            sc["wk_class_names"] = list(cfg["class_names"])  # pass_index -> class, for scene checks (sceneqa)
             lab = _math(nt, "MULTIPLY", rl.outputs["IndexOB"], cfg["class_scale"] / 255.0, clamp=True)
             fo = _file_out(nt, base, "classes", "BW", "8")
             nt.links.new(lab, fo.inputs[0])
