@@ -438,7 +438,24 @@ def build(scene_path, out, quality, args):
     t0 = time.time()
     os.makedirs(out, exist_ok=True)
     mod = _load(scene_path)
-    sc = mod.build(quality, args)
+    if os.environ.get("WORLDKIT_PROFILE") == "1":           # where a slow build spends its time: OUT/build_profile.txt
+        import cProfile
+        import pstats
+        prof = cProfile.Profile()
+        sc = prof.runcall(mod.build, quality, args)
+        try:
+            os.makedirs(out, exist_ok=True)
+            with open(os.path.join(out, "build_profile.txt"), "w") as fh:
+                st = pstats.Stats(prof, stream=fh).sort_stats("cumulative")
+                fh.write("# cumulative time (s) per function, top 80\n")
+                st.print_stats(80)
+                fh.write("\n# own time (s) per function, top 40\n")
+                st.sort_stats("tottime").print_stats(40)
+            print("PROFILE", os.path.join(out, "build_profile.txt"), flush=True)
+        except OSError as e:
+            print(f"[render] build profile not written ({e})", flush=True)
+    else:
+        sc = mod.build(quality, args)
     if sc is None:
         sc = bpy.context.scene
     if quality.startswith("gpu") and os.environ.get("WORLDKIT_FREEZE", "1") != "0":
