@@ -7,7 +7,8 @@
     # or one hero: worldkit.characters.cast("human", FAM.spec("woman", 7), costume=FAM)
 
 A costume plugin with the same hooks as worldkit.kits.egypt_ok.costume (skin, prepare, head, dress, bake,
-prop_mesh); men's kilts, heads and tools are delegated to it, so the two mix in one library.
+prop_mesh); men's kilts, heads and tools are delegated to it, so the two mix in one library. The garments are
+worldkit.garments patterns with this kit's values (dress_params, the base costume's kilt_params).
 Body spec keys read here (on top of the base costume's tone / head):
     kind      a worldkit.characters PRESETS kind (woman, girl, boy, child, toddler, elder_man, elder_woman...)
     garment   "dress" (women's linen sheath), "kilt", "short_kilt" (children), "none"; default from kind/age
@@ -26,6 +27,7 @@ import bpy
 from mathutils import Vector
 
 from worldkit import agents as AG
+from worldkit import garments as G
 from worldkit.kits.egypt_ok import costume as BASE
 
 N_DRESS = 12                                             # skirt bones around the dress below the hips
@@ -103,21 +105,8 @@ def prepare(body):
 
 # ---------------------------------------------------------------- hair
 def grey_material(m, amount):
-    """A copy of hair material `m` greyed by `amount` (0..1)."""
-    if not amount or m is None:
-        return m
-    name = f"{m.name}_grey{int(round(amount * 10))}"
-    g = bpy.data.materials.get(name)
-    if g:
-        return g
-    g = m.copy()
-    g.name = name
-    b = g.node_tree.nodes.get("Principled BSDF")
-    if b is not None:
-        c = b.inputs["Base Color"].default_value
-        b.inputs["Base Color"].default_value = tuple(c[i] + (GREY[i] - c[i]) * amount for i in range(3)) + (1.0,)
-        b.inputs["Roughness"].default_value = min(0.75, b.inputs["Roughness"].default_value + 0.12 * amount)
-    return g
+    """A copy of hair material `m` greyed by `amount` (0..1) (garments.grey_material)."""
+    return G.grey_material(m, amount, GREY)
 
 
 def _join(target, others):
@@ -172,7 +161,7 @@ def long_wig(body):
     mesh, rig = body["mesh"], body["rig"]
     c, ez = body["center"], body["eye_z"]
     cap = BASE.head_shell(mesh, rig, "wig", c, ez, body["hv"], body["kd"], body["gname"], body["name"])
-    sh = rig.data.bones[AG.bone_name(rig, "LeftArm")].head_local
+    sh = rig.data.bones[AG.bone_name(rig, "LeftArm")].head_local.copy()
     hw = max(abs(v.x - c.x) for v in body["hv"]) + 0.012                # head half-width (cap sits outside it)
     bm = bmesh.new()
     rnd = random.Random(body["seed"])
@@ -252,173 +241,38 @@ def head(body):
     return ob
 
 
-# ---------------------------------------------------------------- garments
+# ---------------------------------------------------------------- garments (worldkit.garments, Egypt values)
+DRESS_BAKE = dict(stiffness=150.0, damping=9.0, margin=0.02, hang=0.8, wind=0.8)   # long skirts: stiffer than a kilt
+
+
 def _leg_colliders(body, pad=0.012, q=0.9):
     """Leg capsules (bone_a, bone_b, radius) from the body flesh around each leg bone (cloth collisions)."""
-    rig, me, dom = body["rig"], body["mesh"], body["dom"]
-    out = []
-    for side in ("Left", "Right"):
-        for a, b in (("UpLeg", "Leg"), ("Leg", "Foot")):
-            ba, bb = AG.bone_name(rig, side + a), AG.bone_name(rig, side + b)
-            A, Bp = rig.data.bones[ba].head_local, rig.data.bones[bb].head_local
-            ab = Bp - A
-            ds = sorted((v.co - (A + ab * ((v.co - A).dot(ab) / ab.length_squared))).length
-                        for v, g in zip(me.data.vertices, dom)
-                        if g == ba and 0.45 < (v.co - A).dot(ab) / ab.length_squared < 0.95)
-            out.append((ba, bb, (ds[int(len(ds) * q)] if ds else 0.06) + pad))
-    return out
+    return G.leg_colliders(G.fit(body), pad=pad, q=q)
 
 
-def _torso_bone(n):
-    n = n.lower()
-    return not any(k in n for k in ("arm", "hand", "finger", "thumb"))
+def dress_params(sp, i):
+    """The garments "dress" parameters of a linen sheath dress: from the armpits (dress_top "armpit") or under the
+    bust ("bust") to mid-calf (hem "calf") or the ankles ("ankle"), two shoulder straps, linen i."""
+    return dict(top="bust" if _opt(sp, "dress_top") == "bust" else "armpit",
+                hem="ankle" if _opt(sp, "hem") == "ankle" else "calf", flare=0.03, ease=(0.012, 0.014),
+                bones=N_DRESS, variant=i, material=BASE.linen_spec(i), **DRESS_BAKE)
 
 
 def sheath_dress(body, i):
-    """Linen sheath dress from the armpits (or under the bust) to mid-calf (or the ankles) with two shoulder
-    straps. Above the hips it follows the body; below, it hangs from N_DRESS skirt bones (sway and leg collisions
-    baked by the base costume's bake hook). Returns (object, skirt bones, colliders)."""
-    from worldkit import mocap
-    rig, me, dom = body["rig"], body["mesh"], body["dom"]
-    sp = body["spec"]
-    B = rig.data.bones
-    hips_b = AG.bone(rig, "Hips", "mixamorig:Hips")
-    hips = hips_b.head_local
-    sh = B[AG.bone_name(rig, "LeftArm")].head_local
-    knee = B[AG.bone_name(rig, "LeftLeg")].head_local
-    ankle = B[AG.bone_name(rig, "LeftFoot")].head_local
-    top = sh.z - (0.085 if _opt(sp, "dress_top") != "bust" else 0.16) * (sh.z / 1.4)
-    hem = (ankle.z + 0.07) if _opt(sp, "hem") == "ankle" else (knee.z + ankle.z) / 2
-    cloth = [v.co.copy() for v, g in zip(me.data.vertices, dom) if g and _torso_bone(g)]
-    RINGS, SEGS = 22, 72
-
-    def ring(z, below):
-        band = [co for co in cloth if abs(co.z - z) < 0.03 and abs(co.x - hips.x) < 0.3]
-        cx = sum(co.x for co in band) / len(band) if band else hips.x
-        cy = sum(co.y for co in band) / len(band) if band else hips.y
-        rx = max((abs(co.x - cx) for co in band), default=0.15) + 0.012 + 0.03 * below
-        ry = max((abs(co.y - cy) for co in band), default=0.11) + 0.014 + 0.03 * below
-        return cx, cy, rx, ry
-
-    zs = [top + (hem - top) * r / (RINGS - 1) for r in range(RINGS)]
-    meas = [ring(z, max(0.0, (hips.z - z) / max(hips.z - hem, 1e-3))) for z in zs]
-    for r in range(1, RINGS):                                            # below the hips the cloth falls straight
-        if zs[r] < hips.z:
-            cx, cy, rx, ry = meas[r]
-            meas[r] = (cx, cy, max(rx, meas[r - 1][2]), max(ry, meas[r - 1][3]))
-    r_hip = min(range(RINGS), key=lambda r: abs(zs[r] - (hips.z - 0.05)))
-    heads, tails = [], []
-    for j in range(N_DRESS):
-        a = 2 * math.pi * j / N_DRESS - math.pi / 2
-        cx, cy, rx, ry = meas[r_hip]
-        heads.append((cx + rx * math.cos(a), cy + ry * math.sin(a), zs[r_hip]))
-        cx, cy, rx, ry = meas[-1]
-        tails.append((cx + rx * math.cos(a), cy + ry * math.sin(a), hem))
-    skirt = mocap.add_skirt_bones(rig, hips_b.name, heads, tails, prefix="dress")
-    bm = bmesh.new()
-    uvl = bm.loops.layers.uv.new("UVMap")
-    hem_l = bm.verts.layers.float.new("ag_hem")
-    ang_l = bm.verts.layers.float.new("ag_ang")
-    rnd = random.Random(i * 17 + 3)
-    grid = []
-    for r, z in enumerate(zs):
-        cx, cy, rx, ry = meas[r]
-        t = r / (RINGS - 1)
-        row = []
-        for s in range(SEGS):
-            a = 2 * math.pi * s / SEGS - math.pi
-            d = 0.004 * t * math.sin(6 * a + rnd.random()) + 0.003 * t * math.sin(11 * a + i)    # soft vertical folds
-            v = bm.verts.new((cx + (rx + d) * math.cos(a), cy + (ry + d) * math.sin(a), z))
-            v[hem_l] = t
-            v[ang_l] = a
-            row.append(v)
-        grid.append(row)
-    for r in range(RINGS - 1):
-        for s in range(SEGS):
-            bm.faces.new((grid[r][s], grid[r][(s + 1) % SEGS], grid[r + 1][(s + 1) % SEGS], grid[r + 1][s]))
-    # straps: from the front top edge over each shoulder to the back top edge
-    cx, cy, rx, ry = meas[0]
-    for sgn in (1, -1):
-        x = cx + sgn * min(rx * 0.45, abs(sh.x - cx) * 0.55)
-        over = Vector((x, sh.y, sh.z + 0.03))
-        pf, pb = Vector((x, cy - ry, top)), Vector((x, cy + ry, top))
-        path = [pf.lerp(over, t / 5) for t in range(5)] + [over.lerp(pb, t / 5) for t in range(6)]
-        rows = []
-        for p in path:
-            co, idx, _ = body["kd"].find(p)
-            n = me.data.vertices[idx].normal
-            q = co + n * 0.007 if (p - co).length < 0.08 else p
-            row = [bm.verts.new(q + Vector((sgn * k * 0.018, 0, 0))) for k in (-1, 1)]
-            for v in row:
-                v[hem_l] = -0.1
-                v[ang_l] = 0.0
-            rows.append(row)
-        for a_, b_ in zip(rows[:-1], rows[1:]):
-            bm.faces.new((a_[0], a_[1], b_[1], b_[0]))
-    for f in bm.faces:
-        f.smooth = True
-        for lp in f.loops:
-            co = lp.vert.co
-            lp[uvl].uv = (math.atan2(co.y - hips.y, co.x - hips.x) * 0.2, co.z)
-    mesh = bpy.data.meshes.new(f"dress_{rig.name}")
-    bm.to_mesh(mesh)
-    bm.free()
-    ob = bpy.data.objects.new(mesh.name, mesh)
-    for cl in me.users_collection:
-        cl.objects.link(ob)
-    mesh.materials.append(BASE.linen_material(i))
-    AG.copy_weights(mesh, ob, me, rig, body["kd"], body["gname"], k=6, only=_torso_bone)
-    hem_a = [x.value for x in mesh.attributes["ag_hem"].data]
-    ang_a = [x.value for x in mesh.attributes["ag_ang"].data]
-    groups = [ob.vertex_groups.new(name=n) for n in skirt]
-    t_hip = (top - zs[r_hip]) / max(top - hem, 1e-3)
-    for v in mesh.vertices:
-        t = hem_a[v.index]
-        wp = AG.smoothstep((t - t_hip) / 0.2) if t >= 0 else 0.0
-        if wp <= 0.0:
-            continue
-        for g in v.groups:
-            g.weight *= (1.0 - wp)
-        x = ((ang_a[v.index] + math.pi / 2) % (2 * math.pi)) / (2 * math.pi) * N_DRESS
-        j0, f = int(x) % N_DRESS, x - int(x)
-        groups[j0].add([v.index], wp * (1 - f), "REPLACE")
-        groups[(j0 + 1) % N_DRESS].add([v.index], wp * f, "REPLACE")
-    mesh.attributes.remove(mesh.attributes["ag_ang"])
-    ob.parent = rig
-    ob.modifiers.new("arm", "ARMATURE").object = rig
-    safe_solidify(ob.modifiers.new("cloth", "SOLIDIFY"), 0.003)
-    return ob, skirt, _leg_colliders(body)
+    """Linen sheath dress (garments "dress"; library unit garment/egypt_dress_<hash>). Above the hips it follows
+    the body; below, it hangs from N_DRESS skirt bones (sway and leg collisions baked by bake()).
+    Returns (object, skirt bones, colliders)."""
+    g = G.make("dress", body, prefix="egypt_dress", **dress_params(body["spec"], i))
+    return g["objects"][0], g["sway"]["bones"], g["sway"]["colliders"]
 
 
-def safe_solidify(sol, thickness):
-    """Cloth thickness without spikes: even-thickness solidify shoots vertices metres away where swaying cloth folds
-    sharply (measured: 28 m on one frame of a baked dress), so no even offset and a clamped offset."""
-    sol.thickness, sol.offset = thickness, 1.0
-    sol.use_even_offset = False
-    sol.thickness_clamp = 1.0
-    return sol
+safe_solidify = G.safe_solidify
 
 
 def shorten(ob, rig, skirt, top, bottom, new_bottom, keep=0.04):
-    """Shorten a hanging garment (kilt) built for hem `bottom`: vertices below `top - keep` and the skirt-bone tails
-    are pulled toward the waist so the hem ends at `new_bottom`."""
-    z0 = top - keep
-    k = max(0.2, (z0 - new_bottom) / max(z0 - bottom, 1e-3))
-    for v in ob.data.vertices:
-        if v.co.z < z0:
-            v.co.z = z0 - (z0 - v.co.z) * k
-    vl = bpy.context.view_layer
-    prev = vl.objects.active
-    vl.objects.active = rig
-    bpy.ops.object.mode_set(mode="EDIT")
-    for n in skirt:
-        eb = rig.data.edit_bones[n]
-        eb.tail.z = z0 - (z0 - eb.tail.z) * k
-        if eb.head.z < z0:
-            eb.head.z = z0 - (z0 - eb.head.z) * k
-    bpy.ops.object.mode_set(mode="OBJECT")
-    vl.objects.active = prev
-    return k
+    """Shorten a hanging garment (kilt) built for hem `bottom` (garments.shorten): the hem ends at `new_bottom`."""
+    g = dict(objects=[ob], sway=dict(bones=skirt), top_z=top, hem_z=bottom)
+    return G.shorten(g, new_bottom, rig=rig, keep=keep)
 
 
 def dress(body):
@@ -429,18 +283,16 @@ def dress(body):
     if garment == "none":
         return {}
     if garment == "dress":
-        ob, skirt, col = sheath_dress(body, i)
-        return dict(skirt=skirt, colliders=col, clothes=[ob], dress=ob)
+        g = G.make("dress", body, prefix="egypt_dress", **dress_params(sp, i))
+        return dict(G.result([g]), dress=g["objects"][0])
     out = BASE.dress(dict(body, spec=dict(sp, tone=i)))
-    if garment == "short_kilt":
+    if garment == "short_kilt":                          # children: the kilt pulled up to mid-thigh
         rig = body["rig"]
-        hips = AG.bone(rig, "Hips", "mixamorig:Hips").head_local
-        knee = rig.data.bones[AG.bone_name(rig, "LeftLeg")].head_local
-        top, bottom = hips.z + 0.07, out.get("hem_z", hips.z - 0.44)
-        shorten(out["kilt"], rig, out["skirt"], top, bottom, max(bottom, knee.z + 0.3 * (hips.z - knee.z)))
-        sol = out["kilt"].modifiers.get("cloth")
-        if sol is not None:
-            safe_solidify(sol, sol.thickness)
+        hips = AG.bone(rig, "Hips", "mixamorig:Hips").head_local.copy()
+        knee = rig.data.bones[AG.bone_name(rig, "LeftLeg")].head_local.copy()
+        g = out["kilt_garment"]
+        G.shorten(g, max(g["hem_z"], knee.z + 0.3 * (hips.z - knee.z)), rig=rig)
+        out["hem_z"] = g["hem_z"]
     return out
 
 
@@ -451,18 +303,10 @@ def signature(spec, seed=0):
     return BASE.signature(sp, seed) if g == "kilt" else f"{BASE.signature(sp, seed)}:{g}"
 
 
-DRESS_BAKE = dict(stiffness=150.0, damping=9.0, margin=0.02, project=True, hang=0.8)   # long skirts: stiffer than a kilt
-
-
 def bake(body, rig, act, frames, walker):
-    """Kilts: the base costume's bake. Dresses: the same solver, stiffer (their skirt bones are twice a kilt's
-    length, so the base settings let the hem swing ~0.5 m)."""
-    if not body.get("dress"):
-        return BASE.bake(body, rig, act, frames, walker)
-    from worldkit import mocap
-    wind = (0.0, 0.8, 0.0) if walker else (0.0, 0.0, 0.0)
-    return mocap.bake_skirt(rig, act, body["skirt"], AG.bone_name(rig, "Hips"), body["colliders"], frames, wind=wind,
-                            **DRESS_BAKE)
+    """Every garment's sway (garments.bake): kilts with the base costume's settings, dresses stiffer (DRESS_BAKE:
+    their skirt bones are twice a kilt's length, so the kilt settings let the hem swing ~0.5 m)."""
+    return G.bake(body, rig, act, frames, walker)
 
 
 # ---------------------------------------------------------------- props

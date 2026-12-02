@@ -17,9 +17,16 @@ sampled at the first, middle and last frame (or `frames`). Checks (each issue: k
   crowding     two people whose torso or thigh capsules interpenetrate by more than `crowd_tol` m
   rope_hands   a rope role (col["rope"], or "haul" in its kind) whose two grips are farther than `rope_tol` m
                from every rope ("rope" in the object name): miming a pull with empty hands
-  kilt_tilt    a skirt (mesh with the "ag_hem" attribute) whose belt-to-hem axis leans more than `kilt_deg`
-               off vertical: cloth stuck to a bent pelvis like a bucket instead of hanging
-Every check is pure measurement (no scene change); frame_set is restored.
+  kilt_tilt    a hanging garment (skirt, dress, robe, cloak, loincloth: worldkit.garments wk_hang, or any mesh with
+               the "ag_hem" attribute) whose top-to-hem axis leans more than `kilt_deg` off vertical: cloth stuck
+               to a bent pelvis like a bucket instead of hanging
+  garment_clip a garment whose vertices sink more than `clip_tol` m into its wearer's body on more than
+               `clip_share` of the sampled vertices, at any sampled frame (worldkit.garments offsets and bakes)
+  garment_drift a garment whose anchor (belt, yoke, crown: wk_anchor, stored at build in its anchor bone's space)
+               moved more than `drift_m` m from that bone: the garment does not follow the pose (bad skinning,
+               unparented cloth)
+Every check is pure measurement (no scene change); frame_set is restored. garment_state(col, dg) gives the
+per-garment numbers (depth, share, tilt, drift) of one agent at the current frame, for tests and reports.
 """
 import math
 
@@ -195,29 +202,104 @@ class _Solids:
         return None
 
 
+def _hang_tilt(o, me, M):
+    """Tilt (deg) of a hanging garment's top-to-hem axis: tagged garments (worldkit.garments) from where the
+    hanging cloth starts (ag_hem 0..0.1), older skirts from their belt (ag_hem < 0); None if not hanging."""
+    a = me.attributes.get("ag_hem")
+    if a is None or (o.get("wk_garment") is not None and not o.get("wk_hang")):
+        return None
+    hv = [h.value for h in a.data]
+    hem = [v.co for v, h in zip(me.vertices, hv) if h > 0.9]
+    if o.get("wk_garment") is not None:
+        top = [v.co for v, h in zip(me.vertices, hv) if 0.0 <= h <= 0.1]
+    else:
+        top = [v.co for v, h in zip(me.vertices, hv) if h < 0]
+    if not hem or not top:
+        return None
+    from .garments import tilt_deg
+    return tilt_deg(M @ (sum(top, Vector()) / len(top)), M @ (sum(hem, Vector()) / len(hem)))
+
+
 def kilt_tilt(col, dg):
-    """Degrees between the belt-to-hem axis of the skirts in agent `col` and the vertical, at the current frame
-    (None: no skirt)."""
+    """Degrees between the top-to-hem axis of the hanging garments in agent `col` and the vertical, at the current
+    frame (None: no hanging garment)."""
     out = None
     for o in col.all_objects:
         if o.type != "MESH" or "ag_hem" not in o.data.attributes:
             continue
         ev = o.evaluated_get(dg)
         me = ev.to_mesh()
-        a = me.attributes.get("ag_hem")
-        if a is None:
-            ev.to_mesh_clear()
+        ang = _hang_tilt(o, me, ev.matrix_world)
+        if ang is not None:
+            out = ang if out is None else max(out, ang)
+        ev.to_mesh_clear()
+    return out
+
+
+def _wearer(col):
+    """(body mesh, [garment meshes]) of an agent / character collection: garments are tagged by worldkit.garments
+    (wk_garment) or carry the "ag_hem" attribute; the body is the agbody_ mesh (or the skin-masked one)."""
+    body, gs = None, []
+    for o in col.all_objects:
+        if o.type != "MESH" or o.data is None:
             continue
-        hem = [v.co for v, h in zip(me.vertices, a.data) if h.value > 0.9]
-        belt = [v.co for v, h in zip(me.vertices, a.data) if h.value < 0]
-        if hem and belt:
-            M = ev.matrix_world
-            c_h = M @ (sum(hem, Vector()) / len(hem))
-            c_b = M @ (sum(belt, Vector()) / len(belt))
-            ax = c_b - c_h
-            if ax.length > 1e-4:
-                ang = math.degrees(ax.angle(Vector((0, 0, 1))))
-                out = ang if out is None else max(out, ang)
+        if o.get("wk_garment") is not None or "ag_hem" in o.data.attributes:
+            gs.append(o)
+        elif body is None and (o.name.startswith("agbody_") or o.data.attributes.get("ag_dust") is not None):
+            body = o
+    return body, gs
+
+
+def garment_state(col, dg, sample=2, tol=0.012, max_depth=0.15):
+    """Per garment of agent `col` at the current frame: dict(object, kind, depth (deepest vertex inside the body,
+    m; a point farther than `max_depth` from the surface is never counted inside: past half a torso the nearest
+    face's side is meaningless), share (of sampled vertices deeper than `tol`), tilt (deg, hanging garments, else None), drift (m from its
+    anchor bone, tagged garments, else None)). The collection's objects must be evaluated (in the scene, or
+    instanced by a visible empty)."""
+    from mathutils.bvhtree import BVHTree
+    body, gs = _wearer(col)
+    rig = _rig(col)
+    if body is None or not gs:
+        return []
+    evb = body.evaluated_get(dg)
+    meb = evb.to_mesh()
+    Mb = evb.matrix_world.copy()
+    bvh = BVHTree.FromPolygons([Mb @ v.co for v in meb.vertices], [list(p.vertices) for p in meb.polygons])
+    evb.to_mesh_clear()
+    evr = rig.evaluated_get(dg) if rig is not None else None
+    out = []
+    for o in gs:
+        ev = o.evaluated_get(dg)
+        me = ev.to_mesh()
+        M = ev.matrix_world.copy()
+        deep, n_in, n = 0.0, 0, 0
+        for k in range(0, len(me.vertices), max(1, sample)):
+            p = M @ me.vertices[k].co
+            loc, nrm, _i, d = bvh.find_nearest(p)
+            if loc is None:
+                continue
+            n += 1
+            if (p - loc).dot(nrm) < 0 and d < max_depth:
+                deep = max(deep, d)
+                n_in += d > tol
+        dr = None
+        bone = o.get("wk_anchor_bone")
+        if bone and evr is not None and bone in evr.pose.bones and o.get("wk_anchor") is not None:
+            idx = list(o.get("wk_anchor_idx") or ())
+            if idx:                                     # the anchor vertices (solidify keeps the originals first)
+                pts = [me.vertices[k].co for k in idx if k < len(me.vertices)]
+            else:
+                a = me.attributes.get("ag_hem")
+                t = float(o.get("wk_anchor_t", 0.0))
+                pts = [v.co for k, v in enumerate(me.vertices) if a is None or a.data[k].value <= t]
+            if pts:
+                c = M @ (sum(pts, Vector()) / len(pts))
+                arm = evr.matrix_world.inverted() @ c
+                local = evr.pose.bones[bone].matrix.inverted() @ arm
+                from .garments import drift
+                dr = drift(tuple(o["wk_anchor"]), tuple(local)) * evr.matrix_world.to_scale()[0]
+        out.append(dict(object=o.name, kind=str(o.get("wk_garment", "skirt")), depth=deep, share=n_in / max(n, 1),
+                        tilt=_hang_tilt(o, me, M), drift=dr))
         ev.to_mesh_clear()
     return out
 
@@ -305,7 +387,8 @@ def _sig(col):
 
 
 def run(scene=None, frames=None, twin_m=3.0, look_m=1.5, near_m=30.0, gesture_share=0.25, stretch=1.15, inside_m=2.5,
-        crowd_tol=0.04, rope_tol=0.12, kilt_deg=30.0, max_rows=80, log=print):
+        crowd_tol=0.04, rope_tol=0.12, kilt_deg=30.0, clip_tol=0.012, clip_share=0.03, drift_m=0.05, garment_max=24,
+        max_rows=80, log=print):
     sc = scene or bpy.context.scene
     cam = sc.camera
     try:
@@ -327,6 +410,7 @@ def run(scene=None, frames=None, twin_m=3.0, look_m=1.5, near_m=30.0, gesture_sh
     keep = sc.frame_current
     ropes = [o for o in sc.objects if "rope" in o.name.lower() and o.type in ("CURVE", "MESH") and not o.hide_render]
     seen_twin, seen_pose, seen_in, seen_crowd, seen_rope, seen_kilt = set(), set(), set(), set(), set(), set()
+    seen_clip, seen_drift, checked = set(), set(), {}
     gest = {}                                            # agent collection -> (frames above head, spread, n)
     for f in frames:
         sc.frame_set(f)
@@ -446,6 +530,25 @@ def run(scene=None, frames=None, twin_m=3.0, look_m=1.5, near_m=30.0, gesture_sh
                 if t is not None and t > kilt_deg:
                     add("kilt_tilt", n, f, f"{kind} skirt {t:.0f} deg off vertical", "skirt rigid on the pelvis: "
                         "bake it hanging (mocap.bake_skirt hang=)")
+            # garments: in the body, or not following the pose (every sampled frame, one agent once per frame)
+            key = (col.name, f)
+            if vis.get(n, False) and key not in checked and (col.name in checked.values() or
+                                                             len(set(checked.values())) < garment_max):
+                checked[key] = col.name
+                try:
+                    rows = garment_state(col, dg, tol=clip_tol)
+                except Exception:                    # noqa: BLE001
+                    rows = []
+                for r in rows:
+                    if r["share"] > clip_share and (col.name, r["object"]) not in seen_clip:
+                        seen_clip.add((col.name, r["object"]))
+                        add("garment_clip", n, f, f"{kind} {r['kind']} {r['share']:.0%} of it in the body "
+                            f"(deepest {r['depth'] * 100:.1f} cm)", "garment through the body: more offset / "
+                            "ease, colliders on the sway (worldkit.garments)")
+                    if r["drift"] is not None and r["drift"] > drift_m and (col.name, r["object"]) not in seen_drift:
+                        seen_drift.add((col.name, r["object"]))
+                        add("garment_drift", n, f, f"{kind} {r['kind']} {r['drift'] * 100:.0f} cm off its anchor bone",
+                            "garment does not follow the pose: skin it like the body / parent it to the rig")
     for name, (up, spread, nfr, who, kind) in gest.items():
         col = bpy.data.collections.get(name)
         allowed = (col is not None and col.get("gesture")) or any(w in kind for w in GESTURE_WORDS)

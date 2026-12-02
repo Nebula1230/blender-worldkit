@@ -661,7 +661,7 @@ def _leg_gap(x, a, b, r, skip=0.15):
 
 def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90.0, damping=6.0,
                wind=(0.0, 0.0, 0.0), gravity=0.35, inward=0.03, laps=3, substeps=4, stretch=1.15, iterations=3,
-               margin=0.0, project=False, hang=0.0):
+               margin=0.0, project=False, hang=0.0, closed=True):
     """Simulate the skirt `bones` (children of `root`, see add_skirt_bones) over `frames` of `action`
     (one loop of a cycle) and key their rotations into `action`, looping seamlessly.
 
@@ -678,6 +678,8 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
     hips rigidly (0: rigid on the pelvis, the old behaviour; 1: hangs plumb with its rest flare). Cloth hangs:
     when the wearer bends over, a rigid skirt sticks out behind like a bucket; 0.8 makes it fall from the
     belt as linen does.
+    closed: the bones go all around (a skirt: the last one is linked to the first); False for an open arc (a
+    cloak, a loincloth flap): no link, no collision check, between its two ends.
     Returns stats: hem displacement from the rigid pose ("max_swing", "mean_swing", m) and the deepest
     remaining leg penetration of the keyed cloth: lower panels (70 % down and the hem) and the hem chords
     between bones, against the leg capsules without their hip-joint end ("max_depth", and "p95_depth" over
@@ -694,7 +696,7 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
         v = (db[b].tail_local - db[b].head_local)
         v.z = 0
         out_n[b] = r_rest_inv.to_3x3() @ (v.normalized() if v.length > 1e-6 else Vector((0, -1, 0)))
-    links = [(bones[i], bones[(i + 1) % len(bones)]) for i in range(len(bones))]
+    links = [(bones[i], bones[(i + 1) % len(bones)]) for i in range(len(bones) if closed else len(bones) - 1)]
     rest_d = {(a, c): (db[a].tail_local - db[c].tail_local).length for a, c in links}
     wind = Vector(wind)
     G = Vector((0.0, 0.0, -9.81))
