@@ -134,6 +134,8 @@ class Pipeline:
         # re-measured when the segment list changes (measure keeps hand edits); otherwise kept
         return (("measured:" + ",".join(self.segs())) if os.path.exists(g) else "missing", [g],
                 lambda: (self.check_frames(), self.reelpost("measure", self.frames, "--json", g, "--shots", ",".join(self.segs()),
+                                                            *(["--continuity", json.dumps(self.S.d["continuity"])]
+                                                              if self.S.d.get("continuity") else []),
                                                             *self.G.get("measure", []))))
 
     def render_fps(self):

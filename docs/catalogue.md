@@ -1058,6 +1058,8 @@ kind `step`, stage `atmosphere`, cost `cpu-build`, licence `procedural`; `worldk
 | `depth_method` | str | `"rays"` | rays, bounds |  |
 | `people` | list | `null` |  | collection name patterns (default AG_*, characters, Crowd*...) |
 | `people_index` | int | `17` | 1..32767 |  |
+| `classes` | bool | `false` |  | class mask (sky, ground, monument, people, water, vegetation, props, hero) for colour continuity (worldkit.continuity) |
+| `class_rules` | list | `null` |  | [[class, [name globs]], ...] before the generic defaults |
 
 ```yaml
 steps:

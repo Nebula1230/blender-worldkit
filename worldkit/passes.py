@@ -6,6 +6,7 @@ mask and optional Cryptomatte, written by File Output nodes next to the beauty f
     # renders write <OUT>/passes/{depth,normal,lineart,people}/f_####.png (same numbers as OUT/frames/f_####.png)
     passes.write(out_dir, scene)                  # OUT/passes/passes.json: the depth range and what was enabled
     passes.reapply(scene)                         # after anything that clears the compositor (finish.look)
+    passes.enable(scene, classes=True, class_rules=[("monument", ["*temple*"])])   # + OUT/passes/classes/f_####.png
 
 The nodes only branch off the Render Layers node into File Output nodes: the image chain (atmosphere haze,
 camera.streak, bloom) and the Composite output are never relinked. Every node is tagged, so enable() is
@@ -16,7 +17,11 @@ inverse depth by default (what monocular depth models and Wan VACE were trained 
 whole shot, measured by ray casts from the animated camera (track.camera_at, no frame_set) over sampled frames,
 or from the scene bounds: a range that is too wide or that changes per frame makes video models invent stripes.
 People: objects in the agent collections get an object index and an anti-aliased ID mask (instanced collections
-included: the instanced objects carry the index). GPU cost: a few compositor nodes and three float passes
+included: the instanced objects carry the index).
+Classes: every object gets pass_index = its class id (custom property "wk_class", else name / collection rules,
+instances inherit their instancer's class) and the IndexOB pass is written as an 8-bit label PNG (pixel = id * scale,
+OUT/passes/classes/class_ids.json maps id -> name); the people mask is then "class == people", read from the same
+index pass (see enable()). GPU cost: a few compositor nodes and three float passes
 (~40 MB of film at 1080x1920); Cryptomatte adds a multilayer EXR per frame (~20 MB on disk), so it is off by default.
 """
 import fnmatch
@@ -30,7 +35,32 @@ from mathutils import Vector
 TAG = "worldkit_passes"
 PEOPLE = ("AG_*", "characters", "Crowd*", "people*", "Agents*")    # worldkit.agents / characters / crowd defaults
 PEOPLE_INDEX = 17
-KINDS = ("depth", "normal", "lineart", "people", "crypto")
+KINDS = ("depth", "normal", "lineart", "people", "classes", "crypto")
+
+# ------------------------------------------------------------------ classes (labels per pixel for colour continuity)
+# id = position in the tuple; 0 is what the camera sees when no object is hit (the world) plus sky objects.
+CLASSES = ("sky", "ground", "monument", "people", "water", "vegetation", "props", "hero", "other")
+# (class, [fnmatch patterns]) tested in order, lower case, against the object name, then its collections (nearest
+# first). Generic words only: a project adds its own rules (or sets ob["wk_class"]) for its subjects.
+DEFAULT_CLASS_RULES = (
+    ("hero", ("hero*", "*_hero", "*_hero_*", "*.hero*")),
+    ("people", ("ag_*", "agbody_*", "person_*", "characters*", "crowd*", "people*", "agents*", "*person*",
+                "*character*", "kilt_*", "head_*")),
+    ("sky", ("sky*", "*_sky*", "*skydome*", "*cloud*")),
+    ("ground", ("*bank*", "*shore*")),                          # river banks are ground, not water
+    ("water", ("*water*", "*river*", "*ocean*", "sea", "sea_*", "*_sea", "*lake*", "*wake*", "*pond*", "*canal*",
+               "*pool*")),
+    ("vegetation", ("*palm*", "*tree*", "*grass*", "*bush*", "*shrub*", "*papyrus*", "*reed*", "*crop*", "*plant*",
+                    "*foliage*", "*grove*", "*leaf*", "*leaves*", "*vegetation*", "*biome*", "*forest*")),
+    ("monument", ("*monument*", "*temple*", "*tower*", "*building*", "*castle*", "*obelisk*", "*statue*", "*ruin*",
+                  "*church*", "*mosque*", "*palace*", "*tomb*", "*fortress*", "*wall*", "*house*")),
+    ("ground", ("*terrain*", "*ground*", "plateau*", "dem", "dem_*", "*_dem", "*_dem_*", "*dune*", "*floor*",
+                "*road*", "*sand*", "*soil*", "*field*", "*landform*", "*quarry*", "*desert*")),
+    ("props", ("*prop*", "*clutter*", "*crate*", "*jar*", "*basket*", "*barrel*", "*tool*", "*boat*", "*cart*",
+               "*sledge*", "*camp*", "*tent*")),
+)
+RENDERABLE = ("MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD", "VOLUME", "GPENCIL", "GREASEPENCIL")
+CLASS_SCALE = 16                    # PNG value = id * scale: survives dithering, readable by eye in a viewer
 
 
 # ------------------------------------------------------------------ depth range
@@ -134,6 +164,160 @@ def mark_people(scene, patterns=PEOPLE, index=PEOPLE_INDEX):
     return n
 
 
+# ------------------------------------------------------------------ classes
+def _match(name, rules):
+    n = name.lower()
+    for cls, pats in rules:
+        if any(fnmatch.fnmatchcase(n, p.lower()) for p in pats):
+            return cls
+    return None
+
+
+def _instanced(ob):
+    """Objects that `ob` instances: a collection instance, particle systems, geometry-node Collection/Object Info
+    inputs (node defaults and modifier inputs) and vertex/face instancing children."""
+    out = []
+
+    def add_col(c):
+        if c is not None:
+            out.extend(c.all_objects)
+    if getattr(ob, "instance_type", "NONE") == "COLLECTION":
+        add_col(getattr(ob, "instance_collection", None))
+    elif getattr(ob, "instance_type", "NONE") in ("VERTS", "FACES"):
+        out.extend(ob.children)
+    for ps in getattr(ob, "particle_systems", ()):
+        st = ps.settings
+        if st.render_type == "OBJECT" and st.instance_object is not None:
+            out.append(st.instance_object)
+        elif st.render_type == "COLLECTION":
+            add_col(st.instance_collection)
+    seen = set()
+
+    def walk(ng):
+        if ng is None or ng.name in seen:
+            return
+        seen.add(ng.name)
+        for nd in ng.nodes:
+            if nd.bl_idname == "GeometryNodeCollectionInfo":
+                add_col(getattr(nd.inputs.get("Collection"), "default_value", None))
+            elif nd.bl_idname == "GeometryNodeObjectInfo":
+                o = getattr(nd.inputs.get("Object"), "default_value", None)
+                if o is not None:
+                    out.append(o)
+            elif nd.bl_idname == "GeometryNodeGroup":
+                walk(nd.node_tree)
+    for md in getattr(ob, "modifiers", ()):
+        if md.type != "NODES":
+            continue
+        walk(md.node_group)
+        for k in md.keys():
+            v = md[k]
+            if isinstance(v, bpy.types.Collection):
+                add_col(v)
+            elif isinstance(v, bpy.types.Object):
+                out.append(v)
+    return [o for o in out if o is not None and o != ob]
+
+
+def class_of(ob, rules=DEFAULT_CLASS_RULES, names=CLASSES, parents=None):
+    """The object's own class: ob["wk_class"], else the first rule matching its name, else its collections
+    (nearest first, then their parents). None when nothing says."""
+    v = ob.get("wk_class") if hasattr(ob, "get") else None
+    if isinstance(v, str) and v:
+        return v if v in names else "other"
+    cls = _match(ob.name, rules)
+    if cls:
+        return cls
+    if parents is None:
+        parents = _collection_parents()
+    level = sorted(ob.users_collection, key=lambda c: c.name)
+    seen = set()
+    while level:
+        for c in level:
+            cls = _match(c.name, rules)
+            if cls:
+                return cls
+        seen.update(c.name for c in level)
+        level = sorted({p for c in level for p in parents.get(c.name, ()) if p.name not in seen}, key=lambda c: c.name)
+    return None
+
+
+def _collection_parents():
+    par = {}
+    for c in bpy.data.collections:
+        for ch in c.children:
+            par.setdefault(ch.name, []).append(c)
+    return par
+
+
+def assign_classes(scene=None, rules=DEFAULT_CLASS_RULES, names=CLASSES, people=PEOPLE, log=print):
+    """Set pass_index = class id on every scene object and on every object they instance. Own class first
+    (class_of()), then instances inherit their instancer's class, an unclassified instancer takes the class most of
+    its sources share, the rest is "other". The `people` collection patterns join the people rule.
+    Returns {class: number of objects}. Deterministic (sorted by name)."""
+    sc = scene or bpy.context.scene
+    names = tuple(names)
+    rules = [(c, tuple(p)) for c, p in rules]
+    if "people" in names and people:                         # the people-mask collections are people too
+        if any(c == "people" for c, _ in rules):
+            rules = [(c, p + tuple(people) if c == "people" else p) for c, p in rules]
+        else:
+            rules.append(("people", tuple(people)))
+    bad = sorted({c for c, _ in rules if c not in names})
+    if bad:
+        log(f"[passes] class rules name unknown classes {bad}: ignored (classes: {', '.join(names)})")
+        rules = [(c, p) for c, p in rules if c in names]
+    parents = _collection_parents()
+    objs, inst = {}, {}
+    todo = sorted(sc.objects, key=lambda o: o.name)
+    while todo:                                              # scene objects + everything they instance (nested)
+        nxt = []
+        for ob in todo:
+            if ob.name in objs:
+                continue
+            objs[ob.name] = ob
+            src = sorted({o.name: o for o in _instanced(ob)}.values(), key=lambda o: o.name)
+            if src:
+                inst[ob.name] = src
+                nxt += [o for o in src if o.name not in objs]
+        todo = sorted({o.name: o for o in nxt}.values(), key=lambda o: o.name)
+    own = {n: class_of(o, rules, names, parents) for n, o in objs.items()}
+    cls = dict(own)
+    for _ in range(4):                                       # nested instancing settles in a few rounds
+        changed = False
+        for n in sorted(inst):
+            if cls.get(n) is None:                           # unclassified instancer: its sources' majority
+                votes = {}
+                for o in inst[n]:
+                    if cls.get(o.name):
+                        votes[cls[o.name]] = votes.get(cls[o.name], 0) + 1
+                if votes:
+                    cls[n] = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+                    changed = True
+            if cls.get(n) is not None:
+                for o in inst[n]:
+                    if cls.get(o.name) is None:
+                        cls[o.name] = cls[n]
+                        changed = True
+        if not changed:
+            break
+    count, failed = {}, 0
+    ids = {c: i for i, c in enumerate(names)}
+    for n, ob in objs.items():
+        if ob.type not in RENDERABLE and n not in inst:          # cameras, lights, plain empties: nothing to label
+            continue
+        c = cls.get(n) or ("other" if "other" in ids else names[-1])
+        count[c] = count.get(c, 0) + 1
+        try:
+            if ob.pass_index != ids[c]:
+                ob.pass_index = ids[c]
+        except (AttributeError, RuntimeError):               # linked library data is read-only
+            failed += 1
+    log("[passes] classes: " + ", ".join(f"{c} {count[c]}" for c in names if c in count)
+        + (f" ({failed} read-only objects kept their index)" if failed else ""))
+    return count
+
+
 # ------------------------------------------------------------------ compositor
 def _new(nt, idname, **props):
     n = nt.nodes.new(idname)
@@ -172,6 +356,21 @@ def _file_out(nt, base, kind, color_mode="BW", depth="8", fmt="PNG"):
         else:                                                   # Blender 5: file_output_items
             fo.file_output_items[0].name = "f_"
     return fo
+
+
+def _raw(fo, log=print):
+    """Write the values as they are (no view transform, no display encoding): labels must survive the file."""
+    f = fo.format
+    try:
+        f.color_management = "OVERRIDE"
+        f.view_settings.view_transform = "Raw"
+        f.view_settings.look = "None"
+        f.view_settings.exposure, f.view_settings.gamma = 0.0, 1.0
+        f.view_settings.use_curve_mapping = False
+        return "raw"
+    except (AttributeError, TypeError, ValueError, RuntimeError) as e:     # older Blender: the scene's transform
+        log(f"[passes] classes: no colour-management override ({type(e).__name__}): values are display-encoded")
+        return "scene"
 
 
 def _render_layers(nt, scene):
@@ -228,15 +427,33 @@ def remove(scene):
 
 def enable(scene=None, depth=True, normal=True, lineart=True, people_mask=True, cryptomatte=False, out=None,
            depth_range_m=None, depth_mode="inverse", depth_method="rays", people=PEOPLE, people_index=PEOPLE_INDEX,
-           line_threshold=0.08, line_gain=6.0, log=print):
+           line_threshold=0.08, line_gain=6.0, classes=False, class_rules=None, class_defaults=True,
+           class_names=CLASSES, log=print):
     """Add the view-layer passes and File Output nodes. out: base folder (default "//passes", i.e. next to
     scene.blend = OUT/passes). depth_range_m: (near, far) metres, None = depth_range(). depth_mode "inverse"
-    (near/z, scaled so far = 0) or "linear". Returns {kind: File Output node}."""
+    (near/z, scaled so far = 0) or "linear". Returns {kind: File Output node}.
+
+    classes=True: a label pass OUT/passes/classes/f_####.png (8-bit gray, value = class id * CLASS_SCALE) for
+    worldkit.continuity. Each object's pass_index becomes its class id (assign_classes): ob["wk_class"], else
+    class_rules [(class, [patterns])] (tested first), then DEFAULT_CLASS_RULES unless class_defaults=False.
+    The object index pass holds one number per pixel, so the people mask cannot keep its own index next to the
+    classes: with classes on it is the ID mask of the "people" class (people collections join that class), same
+    anti-aliased mask, same file. A shader AOV would need a node in every material and Cryptomatte a 20 MB EXR per
+    frame plus a hash decoder; the index pass costs nothing (Cycles only, not anti-aliased: one label per pixel)."""
     sc = scene or bpy.context.scene
+    rules = [[c, list(p)] for c, p in (class_rules or ())] + \
+            ([[c, list(p)] for c, p in DEFAULT_CLASS_RULES] if class_defaults else [])
     cfg = {"depth": bool(depth), "normal": bool(normal), "lineart": bool(lineart), "people_mask": bool(people_mask),
            "cryptomatte": bool(cryptomatte), "out": out or "//passes", "depth_mode": depth_mode,
            "depth_method": depth_method, "people": list(people), "people_index": int(people_index),
            "line_threshold": line_threshold, "line_gain": line_gain}
+    if classes:                                                 # only then: older passes.json stay byte-identical
+        names = list(class_names)
+        if len(names) * CLASS_SCALE > 256:
+            raise ValueError(f"passes.enable: at most {256 // CLASS_SCALE} classes ({len(names)} given)")
+        cfg.update(classes=True, class_names=names, class_rules=rules, class_scale=CLASS_SCALE)
+        if people_mask and "people" in names:
+            cfg["people_index"] = names.index("people")
     if (depth or lineart) and depth_range_m is None:
         old = json.loads(sc.get(TAG, "{}"))
         depth_range_m = old.get("depth_range_m") if old.get("depth_method") == depth_method and old.get("depth_range_m") \
@@ -314,19 +531,32 @@ def _build(sc, cfg, log):
         fo = _file_out(nt, base, "lineart", "BW", "8")
         nt.links.new(line, fo.inputs[0])
         made["lineart"] = fo
-    if cfg["people_mask"]:
+    classes = cfg.get("classes")
+    if cfg["people_mask"] or classes:
         vl.use_pass_object_index = True
-    if cfg["people_mask"] and "IndexOB" not in rl.outputs:
-        log(f"[passes] people mask skipped: no object index pass with {sc.render.engine} (Cycles only)")
-    elif cfg["people_mask"]:
-        vl.use_pass_object_index = True
-        n = mark_people(sc, cfg["people"], cfg["people_index"])
-        idm = _new(nt, "CompositorNodeIDMask", index=cfg["people_index"], use_antialiasing=True)
-        nt.links.new(rl.outputs["IndexOB"], idm.inputs[0])
-        fo = _file_out(nt, base, "people", "BW", "8")
-        nt.links.new(idm.outputs[0], fo.inputs[0])
-        made["people"] = fo
-        log(f"[passes] people mask: {n} objects with index {cfg['people_index']}")
+    if (cfg["people_mask"] or classes) and "IndexOB" not in rl.outputs:
+        log(f"[passes] {'people mask' if cfg['people_mask'] else ''}{' / ' if cfg['people_mask'] and classes else ''}"
+            f"{'classes' if classes else ''} skipped: no object index pass with {sc.render.engine} (Cycles only)")
+    else:
+        if classes:
+            count = assign_classes(sc, cfg["class_rules"], cfg["class_names"],
+                                   cfg["people"] if cfg["people_mask"] else (), log)
+            lab = _math(nt, "MULTIPLY", rl.outputs["IndexOB"], cfg["class_scale"] / 255.0, clamp=True)
+            fo = _file_out(nt, base, "classes", "BW", "8")
+            nt.links.new(lab, fo.inputs[0])
+            made["classes"] = fo
+            cfg["class_counts"], cfg["class_encoding"] = count, _raw(fo, log)
+            sc[TAG] = json.dumps(cfg)
+        if cfg["people_mask"] and classes and "people" not in cfg["class_names"]:
+            log("[passes] people mask skipped: the class list has no 'people' class")
+        elif cfg["people_mask"]:
+            n = cfg["class_counts"].get("people", 0) if classes else mark_people(sc, cfg["people"], cfg["people_index"])
+            idm = _new(nt, "CompositorNodeIDMask", index=cfg["people_index"], use_antialiasing=True)
+            nt.links.new(rl.outputs["IndexOB"], idm.inputs[0])
+            fo = _file_out(nt, base, "people", "BW", "8")
+            nt.links.new(idm.outputs[0], fo.inputs[0])
+            made["people"] = fo
+            log(f"[passes] people mask: {n} objects with index {cfg['people_index']}")
     if cfg["cryptomatte"]:
         vl.use_pass_cryptomatte_object = True
         fo = _file_out(nt, base, "crypto", fmt="OPEN_EXR_MULTILAYER")
@@ -355,6 +585,19 @@ def write(out_dir, scene=None):
     with open(p, "w") as fh:
         json.dump({**cfg, "fps": sc.render.fps, "res": [sc.render.resolution_x, sc.render.resolution_y],
                    "frame_start": sc.frame_start, "frame_end": sc.frame_end}, fh, indent=1)
+    if cfg.get("classes"):
+        write_class_ids(os.path.join(d, "classes"), cfg)
+    return p
+
+
+def write_class_ids(folder, cfg):
+    """<folder>/class_ids.json: {"classes": {id: name}, "scale", "encoding", "counts"} for worldkit.continuity."""
+    os.makedirs(folder, exist_ok=True)
+    p = os.path.join(folder, "class_ids.json")
+    with open(p, "w") as fh:
+        json.dump({"classes": {str(i): n for i, n in enumerate(cfg["class_names"])},
+                   "scale": cfg.get("class_scale", CLASS_SCALE), "encoding": cfg.get("class_encoding", "raw"),
+                   "background": cfg["class_names"][0], "counts": cfg.get("class_counts", {})}, fh, indent=1)
     return p
 
 
@@ -377,4 +620,11 @@ def check(scene=None):
             out["outputs"][n["passes_kind"]] = {"base_path": n.base_path, "format": n.format.file_format,
                                                 "depth": n.format.color_depth,
                                                 "linked": all(i.is_linked for i in n.inputs)}
+            if n["passes_kind"] == "classes":
+                f = n.format
+                out["outputs"]["classes"]["view"] = (f.view_settings.view_transform
+                                                     if getattr(f, "color_management", "") == "OVERRIDE" else "scene")
+    cfg = json.loads(sc.get(TAG, "{}"))
+    if cfg.get("classes"):
+        out["classes"] = cfg.get("class_counts", {})
     return out

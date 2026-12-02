@@ -30,12 +30,17 @@ def _realism():
                   "depth_mode": P("str", "inverse", choices=("inverse", "linear")),
                   "depth_method": P("str", "rays", choices=("rays", "bounds")),
                   "people": P("list", None, items="str", doc="collection name patterns (default AG_*, characters, Crowd*...)"),
-                  "people_index": P("int", 17, range=(1, 32767))},
+                  "people_index": P("int", 17, range=(1, 32767)),
+                  "classes": P("bool", False, doc="class mask (sky, ground, monument, people, water, vegetation, "
+                                                  "props, hero) for colour continuity (worldkit.continuity)"),
+                  "class_rules": P("list", None, doc="[[class, [name globs]], ...] before the generic defaults")},
           example={"people_mask": True, "depth_mode": "inverse"})
 def passes_enable(ctx, depth, normal, lineart, people_mask, cryptomatte, out, depth_range_m, depth_mode, depth_method,
-                  people, people_index):
+                  people, people_index, classes=False, class_rules=None):
     from worldkit import passes
     kw = {"people": tuple(people)} if people else {}
+    if classes:
+        kw.update(classes=True, class_rules=[(c, list(g)) for c, g in (class_rules or [])])
     return passes.enable(ctx.scene, depth=depth, normal=normal, lineart=lineart, people_mask=people_mask,
                          cryptomatte=cryptomatte, out=out, depth_range_m=depth_range_m, depth_mode=depth_mode,
                          depth_method=depth_method, people_index=people_index, log=ctx.log, **kw)

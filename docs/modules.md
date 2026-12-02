@@ -135,6 +135,22 @@ python3 post/reelpost.py FRAMES_DIR OUT.mp4 [--step 2] [--fps 24] [--size 1080x1
 
 For GPU renders at full frame rate use `--step 1` (no interpolation).
 
+**Shot matching** (`reelpost.py measure ROOT --json grade.json`): each shot's exposure, white balance, contrast and
+saturation are pulled toward the median (or `--ref`) and baked into its LUT. **Class-aware continuity**
+(`--continuity reel.json`, the spec's `continuity` section; absent = exactly the old behaviour):
+```json
+"continuity": {"reference": "A", "classes": {"ground": 1.0, "monument": 0.7}, "max_gain_stops": 0.5,
+               "max_sat": 0.15, "sequences": [["A","Q","B","C","D","E"], ["F"], ["G","H"], ["I","J"]],
+               "fallback": null, "samples": 4, "step": 2}
+```
+`worldkit.continuity` measures every shot (classes pass, else bands) and solves, per sequence, gains + saturation
+that bring each shot's ground and monument to the reference. In `grade.json` a matched shot gets
+`continuity: {ref, gains, sat, ev, temp, tint, regions, dE_before, dE_after}`, takes its reference's `auto`
+correction and pivot (`match_key`; its own is kept in `auto_own`), so the whole sequence shares one look; the gains
+run first in its LUT (linear light, before the match). Each sequence keeps its own look. Locked shots are left
+alone; per-frame keys of a matched shot are dropped. `reelpost.py` finds `worldkit/continuity.py` in
+`$WORLDKIT_ENGINE`, the engine next to it, or its own folder.
+
 ## post kit: one reel spec → finished reel
 
 Everything after the frames (text layer, voice, music, edit, mix) is driven by one `reel.json`; no shot id appears in the code. Full reference (spec schema, components, steps): [pipeline.md](pipeline.md#post-production-the-reel-spec-and-the-post-kit).
@@ -334,6 +350,37 @@ dz = terrain.curvature_drop(d, refraction=0.13, d0=4500)                 # earth
 - **Blending.** Keep the procedural `Terrain` (keep-flat zones, landforms) where things are built and let the DEM take over beyond: `box_weight` gives 0 within `inner` m of the boxes and 1 beyond `outer` m, `blend_heights` mixes two height functions (each is evaluated only where its weight is non-zero). A compressed layout can read the DEM through a smooth warp (sample at `warp(x, y)`; keep its gradient well below 1 so it never folds) so real features meet the built ones at the seam. `curvature_drop` sinks distant ground by d^2 / 2R_eff (standard refraction): ~15 m at 15 km, which matters for horizons; `d0` keeps a built near field flat.
 - **Cost.** A 50 km square at 30 m is 1669^2 floats (11 MB); a 90 km one 3001^2 (36 MB, ~1 GB peak while it is resampled and cleaned, ~30 s once). Cache the cleaned grid (`save` / `load`, compressed .npz) and ship that instead of the tiles. Per-vertex sampling is plain Python (~1 us), so the meshes stay static and nothing is evaluated at render time.
 
+## continuity: colour continuity between shots
+`worldkit/continuity.py` (pure Python: its own PNG reader, no numpy, no Blender) measures, per shot and per object
+class, the colour of the rendered frames, compares consecutive shots and solves per-shot gains that make a sequence
+match. `scripts/continuity.py` writes the report; `post/reelpost.py measure --continuity` applies the gains.
+
+```python
+from worldkit import continuity as C
+a = C.shot_stats("OUT/preview/A", samples=4, step=2)   # frames/ + passes/classes/ (else bands)
+C.compare(a, C.shot_stats("OUT/preview/B"))           # {region: {dE, lum_ratio, hue_deg, dL, dC, frac}}
+md, data = C.report([a, b, c], thresholds=None, sequences=[["A", "B"], ["C"]])
+C.solve({"A": a, "B": b}, {"reference": "A", "classes": {"ground": 1.0, "monument": 0.7}})
+```
+```
+python3 scripts/continuity.py OUT/preview --order A,Q,B,C --sequences "A,Q,B;C" [--match] [--out CONTINUITY.md]
+```
+- **Stats:** a few evenly spaced frames per shot (`samples` 4), every `step`-th pixel. Per region: per-channel
+  median (exact, from 256-bin histograms of the encoded values, then sRGB-decoded to linear), Rec.709 luminance,
+  OKLab L/a/b, chroma, hue, fraction of the frame, and `lum_spread` (max/min of the per-frame luminance: flicker).
+- **Regions:** the classes of the label pass (`passes.enable(classes=True)`), else three horizontal bands
+  `top` (~sky), `middle`, `bottom` (~ground) for frames from older runs. Bands measure framing as well as grade
+  (sand in one shot, river in the next): read band jumps on `top` first.
+- **Report:** every consecutive cut, every region over 2 % of the frame in both shots: OKLab dE (0.02 ≈ just
+  noticeable), luminance ratio, hue shift; flagged when dE > 0.06 (ground, monument, bottom 0.04; middle 0.05) or the
+  luminance ratio is outside 0.85..1.18 (`DEFAULT_THRESHOLDS`, CLI `--dE --dE-class --lum --min-frac`). Cuts between
+  two `sequences` (deliberate time jumps) are listed, not flagged. `CONTINUITY.md` + `CONTINUITY.json`.
+- **Solver:** per sequence, the reference is `reference` when it belongs to it, else the sequence's first shot.
+  Every other shot gets channel gains (log2-weighted over the shared weighted classes; regions under 5 % of the
+  frame weigh less) and a saturation factor (OKLab chroma ratio), iterated, clamped at `max_gain_stops` (0.5) per
+  channel and `max_sat` (±0.15), scaled by `strength`. Band regions are matched only with `fallback`
+  (e.g. `{"bottom": 1.0}`), off by default.
+
 ## gpu and render: guard rails and the build-once pipeline
 
 - `gpu.require_gpu()` enables the best Cycles backend or raises; `gpu.nvidia_info()` returns card, VRAM and driver.
@@ -497,6 +544,23 @@ python3 post/realism.py accept OUT/<shot> --spec reel.json     # reference frame
 - **Normals:** camera space, through 9 camera-matrix drivers.
 - **Line art:** Sobel of normals + depth.
 - **People:** collections `AG_*`, `characters`, `Crowd*`, `people*`, `Agents*` (and their instancers) get `pass_index` 17 and an anti-aliased ID mask.
+- **Classes** (`enable(scene, classes=True, class_rules=[("monument", ["*temple*"])])`, off by default): a label pass
+  `OUT/passes/classes/f_####.png` (8-bit gray, value = class id × 16) and `OUT/passes/classes/class_ids.json`
+  (`{"classes": {id: name}, "scale": 16, "encoding": "raw", "counts"}`) for `worldkit.continuity`.
+  Classes `passes.CLASSES`: 0 sky (also every pixel with no object), 1 ground, 2 monument, 3 people, 4 water,
+  5 vegetation, 6 props, 7 hero, 8 other (`class_names=` for another list, at most 16).
+  Each object's class: custom property `ob["wk_class"]`, else the first `(class, [patterns])` rule matching its name,
+  then its collections (nearest first, then their parents); `class_rules` are tested before
+  `passes.DEFAULT_CLASS_RULES` (generic words: terrain, dune, river, palm, temple, crate...; `class_defaults=False`
+  drops them). Instances inherit their instancer's class (collection instances, particle systems, geometry-node
+  Collection/Object Info, vertex/face instancing); an unclassified instancer takes the class most of its sources
+  share; the rest is `other`. `assign_classes(scene)` sets `pass_index = class id`, deterministic.
+  Encoding: the object index pass, × 16 / 255 through one Math node into a File Output whose colour management is
+  overridden to Raw (labels survive dithering and the view transform). The index pass holds one number per pixel,
+  so with classes on the **people mask becomes the ID mask of the `people` class** (index 3 instead of 17, same
+  anti-aliased `passes/people/` file; the people collections join the people class). Rejected: a shader AOV needs a
+  node in every material; Cryptomatte costs a ~20 MB EXR per frame and a hash decoder. Cycles only, not
+  anti-aliased (one label per pixel), no per-frame CPU work.
 - **Spec** (reel.json `realism`, or video.yaml `post.realism`, plug-in `realism.pass`):
   `{model, workflow, defaults, shots: {A: {prompt, style, strength, people, preset, ref, ...}}, qa, server}`.
   Per shot, settings merge in this order: built-in < model < defaults < library preset < shot.

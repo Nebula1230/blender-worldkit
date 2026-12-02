@@ -5,10 +5,17 @@ Shots live in ROOT/<shot_id>/f_####.png (or ROOT/<shot_id>/frames/f_####.png, th
 Pure stdlib + ffmpeg (numpy is not needed), so it runs on the laptop and on the GPU box alike.
 
     reelpost.py measure ROOT [--json grade.json] [--ref A | --target median] [--match ev=0.8,temp=0.5,...]
-                             [--shots A,B,..] [--keyed F] [--samples 16]
+                             [--shots A,B,..] [--keyed F] [--samples 16] [--continuity reel.json|section.json|'{..}']
         Measure every shot (exposure, white balance, contrast, saturation) and solve per-shot corrections that
         pull them toward the reference shot / the median of all shots. Writes grade.json; re-running keeps the
         hand-edited parts ("user" offsets, "lock", "keyed", the "look" and "finish" blocks).
+        --continuity (the reel spec's "continuity" section): class-aware matching with worldkit/continuity.py.
+        Within each sequence, every shot gets channel gains + a small saturation (baked into its LUT, before
+        the match) that bring its ground / monument classes (weights) to the sequence's reference shot, and shares
+        the reference's match, so the whole sequence keeps one look; sequences (time jumps) keep their own.
+        {"reference": "A", "classes": {"ground": 1.0, "monument": 0.7}, "max_gain_stops": 0.5, "max_sat": 0.15,
+         "sequences": [["A", "B"], ["F"]], "fallback": null | {"bottom": 1.0}, "samples": 4, "step": 2}
+        Without the section, matching is exactly as before.
     reelpost.py contact ROOT OUTDIR [--json grade.json] [--per-shot 4]
         Before/after check: OUTDIR/<shot>.png (frames across the shot, before on top, after below, with numbers),
         OUTDIR/all.png (one before/after pair per shot), OUTDIR/contact.md + contact.json (numbers).
@@ -107,19 +114,28 @@ def wb_gains(temp, tint):
 
 
 class Match:
-    """Per-shot correction in linear light: white balance -> exposure -> contrast (log, around the key) -> saturation."""
+    """Per-shot correction in linear light: [continuity: channel gains -> saturation] -> white balance -> exposure
+    -> contrast (log, around the key) -> saturation. pre: {"gains": [r, g, b], "sat": s} (worldkit.continuity)."""
 
-    def __init__(self, c, key):
+    def __init__(self, c, key, pre=None):
         gr, gg, gb = wb_gains(c["temp"], c["tint"])
         e = 2 ** c["ev"]
         self.gr, self.gg, self.gb = gr * e, gg * e, gb * e
         self.pivot = max(1e-4, key * e)
         self.c, self.s = c["contrast"], c["sat"]
-        self.identity = all(abs(c[k] - NEUTRAL[k]) < 1e-9 for k in KEYS)
+        pg, ps = (pre or {}).get("gains") or (1.0, 1.0, 1.0), (pre or {}).get("sat", 1.0)
+        self.pre = None if all(abs(v - 1.0) < 1e-9 for v in (*pg, ps)) else (tuple(pg), ps)
+        self.identity = all(abs(c[k] - NEUTRAL[k]) < 1e-9 for k in KEYS) and self.pre is None
 
     def __call__(self, r, g, b):
         if self.identity:
             return r, g, b
+        if self.pre:
+            (pr, pg, pb), ps = self.pre
+            r, g, b = r * pr, g * pg, b * pb
+            if ps != 1.0:
+                y = lum(r, g, b)
+                r, g, b = max(y + ps * (r - y), 0.0), max(y + ps * (g - y), 0.0), max(y + ps * (b - y), 0.0)
         r, g, b = r * self.gr, g * self.gg, b * self.gb
         y = lum(r, g, b)
         if y > 1e-7:
@@ -474,6 +490,13 @@ def cmd_measure(a):
         if ent["keyed"] and len(per) > 1 and not ent["lock"]:
             ent["keys"] = solve_keys(frames, per, meas, auto, target, g["match"])
         g["shots"][sid] = ent
+    g.pop("continuity", None)
+    if getattr(a, "continuity", None):
+        cont = load_continuity(a.continuity)
+        if cont is None:
+            print("continuity: no section (or enabled: false): shot matching as before")
+        else:
+            apply_continuity(g, data, shots, cont)
     g["version"] = 1
     g["source"] = os.path.abspath(a.root)
     g["help"] = ("Per shot: correction = auto (+ user offsets: ev/temp/tint add, contrast/sat multiply). "
@@ -484,6 +507,71 @@ def cmd_measure(a):
     json.dump(g, open(a.json, "w"), indent=1)
     print_table(g)
     print("wrote", a.json)
+
+
+# ================================================================== class-aware continuity (worldkit/continuity.py)
+CONT_KEYS = ("reference", "classes", "fallback", "max_gain_stops", "max_sat", "saturation", "strength", "min_frac",
+             "sequences", "samples", "step", "enabled")
+
+
+def continuity_module():
+    """worldkit/continuity.py from $WORLDKIT_ENGINE, this repo, or next to this script (reel copies); None if absent."""
+    import importlib.util
+    eng = os.environ.get("WORLDKIT_ENGINE")
+    for p in ((os.path.join(eng, "worldkit", "continuity.py") if eng else None),
+              os.path.join(os.path.dirname(HERE), "worldkit", "continuity.py"), os.path.join(HERE, "continuity.py")):
+        if p and os.path.exists(p):
+            spec = importlib.util.spec_from_file_location("worldkit_continuity", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+def load_continuity(arg):
+    """--continuity: inline JSON, a JSON file holding the section, or a reel spec (its "continuity" key).
+    None when a spec has no such section or the section says enabled: false."""
+    d = json.loads(arg) if arg.lstrip().startswith("{") else json.load(open(arg))
+    if isinstance(d.get("continuity"), dict):
+        d = d["continuity"]
+    elif any(k not in CONT_KEYS for k in d):
+        return None                                   # a reel spec without the section
+    return None if d.get("enabled") is False else d
+
+
+def apply_continuity(g, data, shots, cont):
+    """Class stats of every shot -> continuity gains per sequence (worldkit.continuity.solve); every matched shot
+    shares its reference's auto correction and pivot, plus its own gains. Locked shots are left alone."""
+    C = continuity_module()
+    if C is None:
+        print("continuity: worldkit/continuity.py not found (set WORLDKIT_ENGINE): shot matching as before")
+        return
+    cfg = C.match_config({k: v for k, v in cont.items() if k not in ("samples", "step", "enabled")})
+    cst = {}
+    for sid, d in shots:
+        st = C.shot_stats(d, cont.get("samples", 4), cont.get("step", 2), shot_id=sid)
+        cst[sid] = st
+        print(f"continuity {sid}: {st['mode']}, {len(st['frames'])} frames, regions "
+              f"{', '.join(sorted(st['classes'])) or '-'}" + "".join(f"  [{n}]" for n in st["notes"][:1]))
+    sol = C.solve(cst, cfg, [sid for sid, _ in shots])
+    g["continuity"] = {**cfg, "samples": cont.get("samples", 4), "step": cont.get("step", 2)}
+    for sid, v in sol.items():
+        ent, ref = g["shots"][sid], v["ref"]
+        info = {"ref": ref, "mode": cst[sid]["mode"], "note": v["note"]}
+        if sid == ref or ent.get("lock"):
+            ent["continuity"] = {**info, "note": "reference" if sid == ref else "locked: not matched"}
+            continue
+        r = g["shots"][ref]
+        ent["auto_own"] = ent["auto"]
+        ent["auto"] = dict(r["auto"])                 # one look per sequence: the reference's match
+        ent["match_key"] = r.get("match_key", r["measured"]["key"])
+        ent["continuity"] = {**info, **{k: v[k] for k in ("gains", "sat", "ev", "temp", "tint", "regions",
+                                                         "dE_before", "dE_after", "clamped")}}
+        if ent.pop("keys", None) is not None:
+            ent["continuity"]["note"] += "; per-frame keys dropped (the shot follows its reference)"
+        frames, meas, masks = data[sid][0], data[sid][1], data[sid][2]
+        m = Match(ent["auto"], ent["match_key"], ent["continuity"])
+        ent["after_match"] = short(stats(apply_match([p for _, p in frames], m), masks))
 
 
 def solve_keys(frames, per, meas, auto, target, strength):
@@ -513,12 +601,28 @@ def print_table(g):
               f"{c['ev']:+6.2f} {c['temp']:+7.3f} {c['tint']:+7.3f} {c['contrast']:5.2f} {c['sat']:5.2f} | "
               f"{af['ev']:+6.2f} {af['temp']:+7.3f} {af['tint']:+7.3f} {af['contrast']:5.2f} {af['sat']:6.3f}"
               + ("  [locked]" if s.get("lock") else "") + ("  [keyed]" if s.get("keys") else ""))
+    cont = [(sid, s["continuity"]) for sid, s in g["shots"].items() if s.get("continuity")]
+    if cont:
+        print("\ncontinuity (class-aware, gains before the match; the shot shares its reference's match):")
+        for sid, c in cont:
+            if "gains" not in c:
+                print(f"{sid:6s} ref {c['ref']}: {c['note']}")
+                continue
+            de = ", ".join(f"{r} dE {c['dE_before'][r]:.3f}->{c['dE_after'][r]:.3f}" for r in c["regions"])
+            print(f"{sid:6s} ref {c['ref']}: gains {c['gains'][0]:.3f}/{c['gains'][1]:.3f}/{c['gains'][2]:.3f} "
+                  f"(ev {c['ev']:+.2f} temp {c['temp']:+.3f} tint {c['tint']:+.3f}) sat {c['sat']:.3f}  {de}"
+                  + ("  [clamped]" if c.get("clamped") else "") + (f"  {c['note']}" if "dropped" in c["note"] else ""))
 
 
 # ================================================================== grading graph
+def shot_match(s):
+    """The shot's Match: auto (+ user), its pivot key (a continuity shot uses its reference's) and continuity gains."""
+    return Match(combine(s["auto"], s["user"]), s.get("match_key", s["measured"]["key"]), s.get("continuity"))
+
+
 def shot_lut(g, sid, path, size=33):
     s = g["shots"].get(sid)
-    m = Match(combine(s["auto"], s["user"]), s["measured"]["key"]) if s else None
+    m = shot_match(s) if s else None
     lk = g["look"]
     look = Cube(lk["file"]) if lk.get("file") else Look(lk)
     return make_lut(path, m, look, lk["strength"], size, title=f"reelpost {sid or 'look'}")
@@ -886,6 +990,8 @@ def main():
     p.add_argument("--match", help="strengths, e.g. ev=0.8,temp=0.5,tint=0.8,contrast=0.5,sat=0.5")
     p.add_argument("--keyed", help="comma list of shots that get smooth per-frame exposure/WB keys")
     p.add_argument("--samples", type=int, default=16, help="frames measured per shot (evenly spaced)")
+    p.add_argument("--continuity", help="class-aware matching: the reel spec (its 'continuity' section), a JSON "
+                                        "file with the section, or inline JSON")
     p.set_defaults(fn=cmd_measure)
 
     p = sp.add_parser("render", help="grade + finish every shot -> OUTDIR/<shot>.mp4 or OUTDIR/<shot>/f_####.png")
