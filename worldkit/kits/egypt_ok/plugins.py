@@ -57,7 +57,8 @@ def sledge(ctx, name, location, facing, block_size, block_material):
     return EK.sledge(name, tuple(location), facing=facing, block_size=tuple(block_size), block_mat=_mat(block_material))
 
 
-@register("egypt_ok.block_piles", doc="Stockpiles of blocks: rows of 1-4, some stacked, some on log rollers, tools.",
+@register("egypt_ok.block_piles", doc="A stone yard: rows of piles of 2-5 blocks along one heading, a second course over "
+          "the joints, some on log rollers, tools in the aisles. Result: the plan (blocks, piles, logs, gear).",
           params={"n": P("int", 20, range=(1, 2000)), "region": P("area"), "seed": P("int", 0), "white": P("bool", False)},
           cost="cpu-build", licence=LIC, example={"n": 20, "region": [-40, 40, 20, 60]})
 def block_piles(ctx, n, region, seed, white):

@@ -206,8 +206,8 @@ def quay(name, x0, x1, y0, y1, z0, z1, water="+x", seed=31, stairs=3, posts=True
         mesh_obj(name + "_steps", bm, M_quay()).parent = core
     else:
         bm.free()
-    col, K = props()
     gear = []
+    col, K = props() if (posts or cargo) else (None, {})
     if posts and "post" in K:                                    # mooring posts along the face
         v = V0 + 3
         while v < V1 - 2:

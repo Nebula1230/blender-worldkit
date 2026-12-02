@@ -393,13 +393,9 @@ def decal_like(area, thick, flat_frac, shared_ratio, min_area=150.0, max_thick=0
 def ground_decals(scene, add, min_area=150.0, max_thick=0.3):
     """Flat open sheets on the ground with their own material: haul roads, mud patches, camp floors laid as mesh
     decals read as floor tiles or tarmac (hard edges, their own texture scale, no blend into the ground).
-    Skipped: water and what is parented to it, banks, wakes, fields, ground-class objects, objects tagged
-    wk_decal_ok."""
-    try:
-        from . import passes
-        cls = passes.class_of
-    except Exception:                                     # noqa: BLE001
-        cls = lambda o: None                              # noqa: E731
+    Skipped: water and what is parented to it, banks, wakes, fields, objects tagged wk_decal_ok, and pieces of the
+    ground itself (their material is shared by a surface over 4x larger). Not skipped by name: a road decal
+    called track_quarry is still a decal (the class rules call *road* and *quarry* ground)."""
     rows, users = [], {}
     for o in scene.objects:
         if o.type != "MESH" or not _visible(o) or not o.data.polygons:
@@ -414,8 +410,6 @@ def ground_decals(scene, add, min_area=150.0, max_thick=0.3):
         if area < min_area or o.get("wk_decal_ok") or o.get("wk_fields") is not None or _is_water(o):
             continue
         if any(fnmatch.fnmatch(o.name, p) for p in DECAL_SKIP) or (o.parent is not None and _is_water(o.parent)):
-            continue
-        if cls(o) == "ground":
             continue
         x0, x1, y0, y1, z0, z1 = _world_bounds(o)
         nz = [(o.matrix_world.to_3x3() @ p.normal).normalized().z for p in o.data.polygons]
