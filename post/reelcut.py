@@ -136,6 +136,15 @@ class Cut:
                 if start + dur <= end or speed >= s1:
                     break
                 speed = round(speed + ds, 2)
+            fill = o.get("fill", V.get("fill"))
+            if fill and dur < fill * (end - start) and speed > V.get("min_speed", 0.88):
+                # a short line leaves dead air until the next shot: read it a little more slowly to fill `fill` of
+                # its slot (never below min_speed: slower than that sounds dragged)
+                slow = max(V.get("min_speed", 0.88), round(speed * dur / (fill * (end - start)), 3))
+                if slow < speed - 0.01:
+                    a2, sr2 = synth(text, slow, o)
+                    if start + len(a2) / sr2 <= end:
+                        audio, sr, speed, dur = a2, sr2, slow, len(a2) / sr2
             p = os.path.join(vd, f"line_{i:02d}.wav")
             sf.write(p, audio, sr)
             lines.append((start, dur, p))
@@ -144,6 +153,23 @@ class Cut:
             ok = start + dur <= end
             bad += not ok
             print(f"{i:2d} {shot:12s} {dur:5.2f}s slot {end - start:5.2f}s speed {speed} {'OK' if ok else 'TOO LONG'}")
+        # flow: a narrator does not wait for the cut. Where the silence before a line exceeds max_gap, the line starts
+        # earlier, over the end of the previous shot (a J-cut), by at most `prelap` s: the voice runs on smoothly
+        mg, pre = V.get("max_gap"), V.get("prelap", 0.8)
+        if mg is not None:
+            for k in range(1, len(lines)):
+                st, du, pp = lines[k]
+                prev_end = lines[k - 1][0] + lines[k - 1][1]
+                if st - prev_end > mg:
+                    lines[k] = (round(max(prev_end + mg, st - pre), 3), du, pp)
+                    if phrases[k]:
+                        d0 = st - lines[k][0]
+                        phrases[k] = [[round(a - d0, 4), round(b - d0, 4), t] for a, b, t in phrases[k]]
+        gaps = [(k + 1, round(lines[k][0] - (lines[k - 1][0] + lines[k - 1][1]), 2)) for k in range(1, len(lines))]
+        long_gaps = [g for g in gaps if g[1] > V.get("warn_gap", 1.0)]
+        if long_gaps:                           # guard: dead air the viewer hears as the narrator stopping
+            print(f"voice: {len(long_gaps)} silence(s) over {V.get('warn_gap', 1.0)} s before lines "
+                  + ", ".join(f"{k} ({g} s)" for k, g in long_gaps) + ": lengthen the previous line or shorten the shot")
         # [start, duration, file] (+ [[t0, t1, text], ...] when a line was spoken in parts: real phrase times for captions)
         json.dump([[s, d, os.path.basename(p)] + ([ph] if ph else []) for (s, d, p), ph in zip(lines, phrases)],
                   open(S.o("voice_lines.json"), "w"))
