@@ -1181,4 +1181,21 @@ def test_fake_builds_run_in_parallel(fake):
     for _, d in ev:
         live += d
         peak = max(peak, live)
-    assert peak >= 3, f"builds overlapped at most {peak}"   # 8 cores / 2 = 4 at once (the first shot builds alone)
+    assert peak >= 2, f"builds overlapped at most {peak}"   # 8 cores / 3 = 2 at once (and the RAM allows 2)
+
+
+def test_fake_builds_never_exceed_ram(fake):
+    """A build's peak RAM bigger than half the machine: one build at a time (2026-12-02: 4 builds filled 29 GB)."""
+    prof = dict(G.PROFILES["L4"], cpu_cores=16)
+    shots = [{"id": f"S{i}"} for i in range(1, 5)]
+    r, calls = fake(shots, profile=prof, est={s["id"]: 3000 for s in shots}, frames=2,
+                    env_extra={"FAKE_BUILD_S": "0.8", "FAKE_FRAME_S": "0.05", "WORLDKIT_PROBE": "0",
+                               "WORLDKIT_BUILD_RAM_GB": "1000"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    ev = sorted(((float(p[3]), 1 if p[0] == "BSTART" else -1) for p in (c.split() for c in calls)
+                 if p[0] in ("BSTART", "BUILD")), key=lambda e: (e[0], e[1]))
+    live = peak = 0
+    for _, d in ev:
+        live += d
+        peak = max(peak, live)
+    assert peak <= 1, f"{peak} builds at once with a 1000 GB build peak"

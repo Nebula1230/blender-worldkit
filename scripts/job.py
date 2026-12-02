@@ -444,7 +444,9 @@ def main():
             return False
         # RAM a build needs (its measured estimate from an earlier build of the shot, else 6 GB) + a 4 GB reserve,
         # on top of the builds already running (their RAM is already counted out of MemAvailable)
-        need = float(os.environ.get("WORLDKIT_PREBUILD_MIN_GB", 0)) or (_build_ram_gb(sh_out) + 4.0)
+        # its peak + a 4 GB reserve + what the builds already running will still grow by (they start small)
+        need = float(os.environ.get("WORLDKIT_PREBUILD_MIN_GB", 0)) or \
+            (_build_ram_gb(sh_out) + 4.0 + 0.6 * sum(_build_ram_gb(out_of(c)) for x, _, c in cmds if x in pending))
         if _mem_available_gb() < need and not hw_profile:
             print(f"   prebuild of {sid} skipped: less than {need:.0f} GB of RAM free", flush=True)
             return False
@@ -458,16 +460,31 @@ def main():
     hw_profile = bool(os.environ.get("WORLDKIT_HW_PROFILE"))
 
     def _build_ram_gb(sh_out):
+        """RAM one build of this shot needs at its peak: its earlier build's estimate, else WORLDKIT_BUILD_RAM_GB
+        (10 GB: heavy crowd/terrain shots measured 7-9 GB)."""
+        dflt = float(os.environ.get("WORLDKIT_BUILD_RAM_GB", "10"))
         try:
-            return max(2.0, json.load(open(os.path.join(sh_out, "scene.json"))).get("ram_estimate_mb", 6144) / 1024.0)
+            return max(2.0, json.load(open(os.path.join(sh_out, "scene.json"))).get("ram_estimate_mb", dflt * 1024) / 1024.0)
         except (OSError, ValueError):
-            return 6.0
+            return dflt
+
+    def _mem_total_gb():
+        try:
+            for line in open("/proc/meminfo"):
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / 1024 ** 2
+        except OSError:
+            pass
+        return float(hw.get("ram_free_mb", 16384)) / 1024
 
     def _builds_cap(hw):
-        """Builds at once: cores / 2 (a build is mostly one Python thread plus Blender's evaluation threads), at least
-        1, at most WORLDKIT_MAX_BUILDS (default 4); RAM is checked per build in start_build."""
+        """Builds at once, never more than the machine holds at their PEAK: cores / 3 (builds share the cores with
+        the renders: on 8 cores, 4 builds took 2.5x longer each), the RAM total minus an 8 GB reserve for the renders
+        divided by a build's peak (WORLDKIT_BUILD_RAM_GB, 10), at most WORLDKIT_MAX_BUILDS (default 4), at least 1.
+        (2026-12-02: 4 builds + renders filled 29.1 of 29.9 GB and the job was killed.)"""
         cap = int(os.environ.get("WORLDKIT_MAX_BUILDS", "4"))
-        return max(1, min(cap, int(hw.get("cpu_cores", 2)) // 2))
+        by_ram = int(max(0.0, _mem_total_gb() - 8.0) // float(os.environ.get("WORLDKIT_BUILD_RAM_GB", "10")))
+        return max(1, min(cap, int(hw.get("cpu_cores", 2)) // 3, by_ram))
     lanes = gplan["lanes"]
     if lanes > 1 or (not explicit_lanes and hw["gpus"] and len(cmds) > 1):   # elastic: may grow from 1
         # several shots at once: a shot starts when its renders fit next to the running ones (estimate + live VRAM);
@@ -533,6 +550,20 @@ def main():
                     events.append(f"CPU above {elastic.cpu_high:.0f} % for {elastic.hold:g} s: -1 render slot "
                                   f"({cpu_total + elastic.boost} in all), up to {lanes} shots at once")
                     print("   " + events[-1], flush=True)
+            # RAM watchdog: builds grow after they start; when free RAM falls under WORLDKIT_RAM_MIN_GB (3), the newest
+            # background build is stopped and re-queued (it restarts when RAM allows) instead of the system killing
+            # the whole job
+            if pending and not hw_profile and _mem_available_gb() < float(os.environ.get("WORLDKIT_RAM_MIN_GB", "3")):
+                sid = list(pending)[-1]
+                try:
+                    pending[sid].terminate()
+                    pending[sid].wait(timeout=60)
+                except Exception:                            # noqa: BLE001
+                    pending[sid].kill()
+                pending.pop(sid)
+                events.append(f"RAM under {os.environ.get('WORLDKIT_RAM_MIN_GB', '3')} GB free: background build of "
+                              f"{sid} stopped and re-queued")
+                print("   " + events[-1], flush=True)
             for sid in list(pending):                       # finished background builds
                 if pending[sid].poll() is not None:
                     if pending[sid].returncode != 0:
