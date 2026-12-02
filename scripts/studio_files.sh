@@ -116,7 +116,15 @@ park_one() {
   if command -v zstd >/dev/null; then arch="$PARKED/$n.tar.zst"; comp=(-I "zstd -T0 -3");
   else arch="$PARKED/$n.tar.gz"; comp=(-z); fi
   echo "  parking $n ($(count "$d") files, $((size / 1024)) MB) ..."
-  if tar "${comp[@]}" -cf "$arch.part" -C "$(dirname "$d")" "$(basename "$d")" && mv "$arch.part" "$arch"; then
+  # exit 1 = "file changed as we read it": network filesystems report it for idle folders (timestamps). The archive
+  # is kept only when it lists exactly the env's entries; exit 2 (a real error) never.
+  local rc=0 want got
+  tar "${comp[@]}" -cf "$arch.part" --warning=no-file-changed -C "$(dirname "$d")" "$(basename "$d")" || rc=$?
+  if (( rc == 1 )); then
+    want=$(find "$d" | wc -l); got=$(tar "${comp[@]}" -tf "$arch.part" 2>/dev/null | wc -l)
+    (( want == got )) && rc=0 || echo "  $n: $got of $want entries archived"
+  fi
+  if (( rc == 0 )) && mv "$arch.part" "$arch"; then
     echo "$d" > "$PARKED/$n.path"
     rm -rf "${d:?}"
     echo "  $n parked -> $arch"
