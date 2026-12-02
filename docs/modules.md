@@ -202,6 +202,59 @@ pts += AG.rope_points(hauler, along=d); ...; AG.hook_rope(rope)  # a rope held i
 - **Asset library:** `to_library(prefix)` stores the loaded library as units (`rig/`, `body/`, `head/` (hair or headcloth, eyes, brows, lashes), `garment/`, `prop/`, `motion/` per role with the baked cloth sway) and recipes (`crowd_role/<prefix>_<role>`: every agent's parts, NLA timing, props and look; `character/<prefix>_<cast>`). `assemble("crowd_role/...", register_as=role)` rebuilds the agents from the units alone (measured identical to the cache: max vertex difference 2.4e-7 m).
 - **Cloth:** `mocap.bake_skirt(margin=, project=True)` keeps skirts `margin` off the leg capsules and re-projects every keyed frame; it reports `max_depth`/`p95_depth` (hem, lower panels and hem chords).
 
+## crowdsim: steering baked to tracks
+
+```python
+from worldkit import crowdsim as CS
+tracks = CS.simulate([dict(id="a1", pos=(0, 0), goals=[(20, 0), (20, 15)], speed=1.3, wait=2, loop=True)],
+                     obstacles=[(8, -2, 12, 2), ((5, 10), 1.5)], frames=300, fps=30, seed=0)
+x, y, heading, speed = tracks["a1"][120]       # heading: rad, 0 = +X; agents.person facing = CS.facing(heading)
+bank = CS.lean(tracks["a1"], fps=30)           # degrees, + = into a left turn, clamped to max_deg
+```
+
+- Pure Python, no numpy: per frame, path following (visibility graph around box / circle obstacles, re-planned when pushed off), short-range separation + time-to-collision avoidance from neighbours in a uniform grid, keep-right on head-on encounters, turn rate limited to `max_turn_deg_s`, slows behind whoever blocks it, accel/decel limits, then overlaps resolved by projection (standing people are pushed less): agents keep r1 + r2 apart and stay out of obstacles.
+- Agent keys: `id, pos, goals, speed, radius (0.3), loop, wait (s at each goal), start_frame` (+ `heading`, `moving`). The track speed is the forward ground speed (what the feet must match), 0 while waiting or done; agents before `start_frame` stand at `pos`.
+- Measured: 300 agents x 300 frames in 1.2-2.9 s (CPython 3.11), 0 overlaps.
+
+## behaviour: seeded state machines of clips
+
+```python
+from worldkit import behaviour as BH
+segs = BH.Behaviour(BH.PRESETS["wander"], seed=3).sequence(30.0)   # [Segment(state, clip, start, end, blend_in, blend_out, loop)]
+BH.validate(spec)                                                  # [] or errors (unknown states, sums != 1, empty clips)
+k = BH.transition_offset(tail_contacts, clip_b_contacts, fps=30)   # enter clip b at frame k: feet do not swap
+```
+
+- Spec (YAML): `start`, `blend` (crossfade s), `states: {name: {clips, dur: [a, b], loop, blend}}`, `next: {state: {state: p}}`. Consecutive segments overlap by the blend; the first has `blend_in` 0, the last `blend_out` 0; a clip is not repeated back to back when the state has several.
+- `PRESETS`: `wander`, `worker_cycle`, `haul`, `stand_chat`; their clips are `tag:` queries resolved by `motionbank.resolve_spec`.
+
+## motionbank: several clips per role, no twins
+
+```python
+from worldkit import motionbank as MB
+bank = MB.bank_from({"clips": ["motion/walk_a"], "tags": ["walk"]})        # a single "clip" = a bank of one
+who = MB.assign({"p1": (0, 0), "p2": (1, 0)}, bank, seed=2, radius=3.0)   # {id: (clip_ref, phase 0..1)}
+ok, why = MB.accept(motionqa.clip_stats(left, right, fps=30))             # skate <= 3 cm/s, penetration <= 2 cm
+task = MB.variant_task("walk", "a person walks forward", n=6, out_dir=D)  # job.py gpu_tasks entry (motiongen.sh)
+```
+
+- `assign` is greedy over a grid: no two agents within `radius` share (clip, phase bucket) while the bank has enough pairs (else the least used one); phases sit at bucket centres (± 0.2 bucket), so `motionqa.twins(phase_tol=0.05)` holds for `phases <= 8`.
+- `variant_prompts(role, base, n, seed)` adds styles (tired, energetic, elderly, heavy load, relaxed...); `variant_task` chains `scripts/motiongen.sh PROMPT <role>_vNN --backend kimodo --seconds 5 --seed N` (`repo=` defaults to `$WORLDKIT_REPO`, else this engine).
+- `resolve_spec(spec, search=, fallback=)` replaces `tag:a,b` clips with the library motions carrying those tags (a query with no motion yet stays as it is, logged "skipped").
+
+## motionqa: measured motion quality
+
+```python
+from worldkit import motionqa as QA
+feet = QA.sample_feet(scene, rigs, range(1, 61))                    # Blender: foot bone tails (CMU, MPFB, Mixamo names)
+st = QA.clip_stats(*feet["rig"], fps=30, ground=None)               # skate_cm_s, penetration_cm, contact_ratio_l/r
+rep = QA.report(clips={"walk_a": st}, overlaps=QA.overlaps(tracks), twins=QA.twins(who, positions))
+QA.check(rep)                                                       # ["clips/walk_a/skate_cm_s = 4.2 > 3", ...]
+```
+
+- Contacts need low height (< 6 cm above `ground(x, y)`) and low speed (< 15 cm/s). Skate is the mean horizontal speed of a foot near the ground whatever its speed (weighted 1 on the ground to 0 at 6 cm, landing / take-off frames trimmed), so a sliding foot is caught.
+- `DEFAULT_LIMITS = {skate_cm_s: 3, penetration_cm: 2, overlaps: 0, twins: 0}`; `check(rep, limits=)` walks nested sections. Pure Python except `sample_feet`.
+
 ## volumes: path-traced atmosphere
 
 ```python
