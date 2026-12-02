@@ -1330,6 +1330,20 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
         return LIB
     cache = cache or os.path.join(config.DATA, "agents")
     path = os.path.join(cache, f"{name}_{version}.blend")
+    os.makedirs(cache, exist_ok=True)
+    # parallel scene builds (job.py builds several shots at once): one builds the library, the others wait for it
+    # here and then load the finished file (no duplicate builds, no half-written .blend)
+    import fcntl
+    _lk = open(path + ".lock", "w")
+    fcntl.flock(_lk, fcntl.LOCK_EX)
+    try:
+        return _load_or_build_locked(path, roles, build_kw, version, name)
+    finally:
+        fcntl.flock(_lk, fcntl.LOCK_UN)
+        _lk.close()
+
+
+def _load_or_build_locked(path, roles, build_kw, version, name):
     if os.path.exists(path):
         t0 = time.time()
         with bpy.data.libraries.load(path, link=False) as (src, dst):
@@ -1340,8 +1354,9 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
         log(f"loaded {sum(len(v) for v in LIB.values())} agents (+{sum(len(v) for v in LOOKS.values())} look "
             f"variants) from {path} in {time.time() - t0:.1f} s")
         return LIB
-    built = build(roles, bodies, costume=costume, frames=frames, cast=cast, **build_kw)
-    os.makedirs(cache, exist_ok=True)
+    built = build(roles, CONFIG["bodies"], costume=CONFIG["costume"], frames=CONFIG["frames"],
+                  cast=CONFIG["cast"], **build_kw)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     cols = {c for v in built.values() for c in v}
     for k, v in built.items():
         if k.endswith("#look"):
