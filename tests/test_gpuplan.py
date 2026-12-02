@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 
@@ -189,15 +190,6 @@ def test_measure_and_calibrate(tmp_path, monkeypatch):
     assert G.shot_need(meta)[0] == round(4300 * 3200 / 3000)
 
 
-def test_tune_reuse(tmp_path):
-    out = _scene(tmp_path)
-    (out / "scene.blend").write_text("")
-    os.utime(out / "scene.blend", (1, 1))
-    (out / "tune.txt").write_text("jobs 1: ...\n→ 3 parallel job(s)\n")
-    assert G.tune_reuse(str(out), 4) == 3
-    assert G.tune_reuse(str(out), 2) is None                     # no longer fits
-
-
 def test_buildkey_compare(tmp_path, monkeypatch):
     scene = tmp_path / "scene.py"
     scene.write_text("def build(q, a): pass\n")
@@ -255,7 +247,10 @@ def save(t):
     for v in t.values():
         used[v["card"]] = used.get(v["card"], 0) + v["mb"]
         util[v["card"]] = max(util.get(v["card"], 0), v.get("util", 95))
-    json.dump({"used": used, "util": util}, open(os.path.join(st, "smi.json"), "w"))
+    apps = {pid: v["mb"] for pid, v in t.items()}
+    tmp = os.path.join(st, "smi.json.tmp")
+    json.dump({"used": used, "util": util, "apps": apps}, open(tmp, "w"))
+    os.replace(tmp, os.path.join(st, "smi.json"))
 tail = a[a.index("--") + 1:] if "--" in a else []
 if a[:1] == ["--task"]:                       # a GPU side task (TRELLIS, foley...) holding memory for a while
     name, mb, secs = a[1], int(a[2]), float(a[3])
@@ -299,15 +294,29 @@ blend = a[a.index("-y") + 1]
 out = os.path.dirname(blend)
 shot = os.path.basename(out)
 meta = json.load(open(os.path.join(out, "scene.json")))
-pat = a[a.index("-o") + 1] if "-o" in a else meta["pattern"]
-s, e = int(a[a.index("-s") + 1]), int(a[a.index("-e") + 1])
-j = int(a[a.index("-j") + 1]) if "-j" in a else 1
+sys.path.insert(0, os.environ["FAKE_REPO"] + "/scripts")
+import gpuplan
+def opt(name, default=None):
+    return tail[tail.index(name) + 1] if name in tail else default
+assert tail[:1] == ["worker"], tail
+k, wlog, level = int(opt("--id")), opt("--log"), int(opt("--level", "0"))
 card = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
-mb = json.loads(os.environ.get("FAKE_TRUE", "{}")).get(shot) or meta.get("vram_estimate_mb") or 1000
+true = json.loads(os.environ.get("FAKE_TRUE", "{}")).get(shot) or meta.get("vram_estimate_mb") or 1000
+factor = json.loads(os.environ.get("FAKE_DEGRADE", '{"1": 0.8, "2": 0.6, "3": 0.5}')).get(str(level), 1.0)
+steady = int(true * factor)
+peak = int(steady * float(os.environ.get("FAKE_PEAK", "1.0")))      # scene load: a transient peak, then steady
+late = json.loads(os.environ.get("FAKE_LATE", "{}")).get(shot)      # memory that only shows up from frame 2 on
+util = float(os.environ.get("FAKE_UTIL", "95"))
 vram = int(os.environ.get("FAKE_VRAM_MB", "23034"))
 me = str(os.getpid())
-locked(lambda: save(dict(table(), **{me: {"card": card, "mb": mb, "shot": shot, "t": time.time()}})))
-log("START", shot, card, time.time(), me)
+def reg(mb):
+    def f():
+        t = table()
+        t[me] = dict(t.get(me, {"t": time.time()}), card=card, mb=mb, shot=shot, util=util)
+        save(t)
+    locked(f)
+reg(peak)
+log("START", shot, card, time.time(), me, level)
 def over():
     t = table()
     order = sorted(t.items(), key=lambda kv: kv[1]["t"])
@@ -318,23 +327,56 @@ def over():
         if pid == me:
             return tot > vram
     return False
-rc = 0
-for f in range(s, e + 1, j):
-    p = pat.replace("####", f"{f:04d}") + ".png"
-    if os.path.exists(p):
-        continue
-    open(p, "w").close()
-    print(f"Fra:{f} Mem:10M | Synchronizing object", flush=True)
-    time.sleep(float(os.environ.get("FAKE_FRAME_S", "0.25")))
+def once(name):
+    flag = os.path.join(st, "once_" + name)
+    if os.path.exists(flag):
+        return False
+    open(flag, "w").close()
+    return True
+n_done = [0]
+def render(f):
+    p = gpuplan.frame_path(meta["pattern"], f)
+    if os.environ.get("FAKE_CRASH") == f"{shot}:{f}" and once(f"crash_{shot}_{f}"):
+        open(p, "w").write("half")                      # a crash in the middle of writing the frame
+        log("CRASH", shot, f, me)
+        os._exit(3)
+    if os.environ.get("FAKE_GPU_GONE") == shot:          # the card disappeared: every render of this shot dies
+        log("CRASH", shot, f, me)
+        os._exit(1)
+    if os.environ.get("FAKE_HANG") == f"{shot}:{f}" and once(f"hang_{shot}_{f}"):
+        log("HANG", shot, f, me)
+        time.sleep(1000)
+    fs = float(os.environ.get("FAKE_FRAME_S", "0.25"))
+    t0 = time.time()
+    print(f"Fra:{f} Mem:10M (Peak 10M) | Time:00:00.01 | Mem:0.00M, Peak:0.00M | Scene, ViewLayer | Synchronizing object | x", flush=True)
+    time.sleep(fs * 0.6)
+    print(f"Fra:{f} Mem:10M (Peak 10M) | Time:00:{0.6 * fs:05.2f} | Mem:1M, Peak:1M | Scene, ViewLayer | Sample 1/1", flush=True)
+    if late and n_done[0] >= 1:
+        reg(late)
+    time.sleep(fs * 0.4)
+    print(f"Fra:{f} Mem:10M (Peak 10M) | Time:00:{fs:05.2f} | Mem:1M, Peak:1M | Scene, ViewLayer | Finished", flush=True)
     if locked(over):
         print("CUDA error: Out of memory in cuMemAlloc_v2(&device_pointer, size)", flush=True)
         print("Error: System is out of GPU memory", flush=True)
-        break
-    open(p, "w").write("png")
+        open(p, "w").write("black")                     # Cycles may still save a black frame
+        log("OOM", shot, f, me, level)
+        return {}
+    post = time.time()
+    open(p, "w").write(f"png {shot} {f}" + (f" fallback {level}" if level else ""))
     print(f"Saved: '{p}'", flush=True)
+    print(f"Time: 00:{time.time() - t0:05.2f} (Saving: 00:00.01)", flush=True)
+    log("FRAME", shot, f, me, level)
+    n_done[0] += 1
+    if n_done[0] == 1 and not late:
+        reg(steady)
+    cs = os.environ.get("FAKE_CPU_SET", "")                 # "S1:6:99": rendering frame 6 of S1 saturates the CPU
+    if cs and cs.split(":")[:2] == [shot, str(f)]:
+        open(os.environ["WORLDKIT_FAKE_CPU"], "w").write(cs.split(":")[2])
+    return {"pre": t0, "post": post, "write": time.time()}
+rc = gpuplan.worker_loop(out, k, render, wlog, level)
 gate("RENDER_END")
 log("END", shot, card, time.time(), me)
-locked(lambda: save({k: v for k, v in table().items() if k != me}))
+locked(lambda: save({kk: v for kk, v in table().items() if kk != me}))
 sys.exit(rc)
 '''
 
@@ -358,16 +400,21 @@ def fake(tmp_path):
         if vram:
             prof["gpus"] = [dict(g, vram_mb=vram) for g in prof["gpus"]]
         (tmp_path / "hw.json").write_text(json.dumps(prof))
+        cpu_default = tmp_path / "cpu_default"
+        cpu_default.write_text("50")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("WORLDKIT_", "FAKE_"))}
         env.update({"BLENDER": str(exe), "FAKE_STATE": str(st), "FAKE_REPO": REPO, "FAKE_FRAMES": str(frames),
                     "WORLDKIT_HW_PROFILE": str(tmp_path / "hw.json"), "WORLDKIT_FAKE_SMI": str(st / "smi.json"),
-                    "WORLDKIT_POLL_S": "0.2", "WORLDKIT_STAGGER_S": "0.1",
+                    "WORLDKIT_POLL_S": "0.2", "WORLDKIT_STAGGER_S": "0.1", "WORLDKIT_CTRL_TICK_S": "0.05",
+                    "WORLDKIT_SMI_S": "0.05", "WORLDKIT_TELEMETRY_S": "0.2", "WORLDKIT_WORKER_HOLD_S": "0.4",
+                    "WORLDKIT_WORKER_GAP_S": "0.2", "WORLDKIT_FAKE_CPU": str(cpu_default),
                     "FAKE_VRAM_MB": str(prof["gpus"][0]["vram_mb"] if prof["gpus"] else 10 ** 6),
                     "FAKE_EST": json.dumps(est or {}), "FAKE_TRUE": json.dumps(true or {}),
                     "PATH": "/usr/bin:/bin"})
         env["FAKE_CARDS"] = ",".join(str(g["index"]) for g in prof["gpus"]) or "0"
         (st / "smi.json").write_text(json.dumps({"used": {}, "util": {c: 0 for c in env["FAKE_CARDS"].split(",")}}))
         env.update(env_extra or {})
+        run.env = env
         r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "job.py"), str(tmp_path / "job.json"),
                             *mode_args, *args], env=env, capture_output=True, text=True, timeout=300)
         calls = (st / "calls.log").read_text().splitlines() if (st / "calls.log").exists() else []
@@ -442,7 +489,7 @@ def test_fake_heavy_shots_never_overlap_on_16gb_budget(fake):
     # VRAM 18204 MiB -> budget 16384 (16 GB): heavy + heavy = 20 GB never fits, heavy + light = 14 GB does
     shots = [{"id": "H1", "weight": "heavy"}, {"id": "H2", "weight": "heavy"}, {"id": "L1", "weight": "light"}]
     r, calls = fake(shots, "--parallel-shots", "2", profile="T4", vram=18204,
-                    true={"H1": 10240, "H2": 10240, "L1": 4096}, frames=6)
+                    true={"H1": 10240, "H2": 10240, "L1": 4096}, frames=14)
     assert r.returncode == 0, r.stdout + r.stderr
     iv = intervals(calls)
     assert not overlap(iv, "H1", "H2")
@@ -451,31 +498,99 @@ def test_fake_heavy_shots_never_overlap_on_16gb_budget(fake):
     assert "label heavy" in r.stdout
 
 
+def frames_of(fake, shot, mode="final"):
+    d = fake.tmp / "out" / mode / shot / "frames"
+    return {f.name: f.read_text() for f in sorted(d.glob("*.png"))}
+
+
+def rendered(calls, shot):
+    """frame -> number of times it was saved."""
+    n = {}
+    for c in calls:
+        p = c.split()
+        if p[0] == "FRAME" and p[1] == shot:
+            n[int(p[2])] = n.get(int(p[2]), 0) + 1
+    return n
+
+
 def test_fake_oom_backoff_inside_a_shot(fake):
-    # the estimate lies (3 GB) while each render really needs 9 GB: 4 renders on 23 GB -> the 3rd and 4th run out
-    # of memory; the 2 survivors keep going, the frames the others were on are removed and rendered again
-    r, calls = fake([{"id": "S1"}], "--parallel-shots", "1", est={"S1": 3000}, true={"S1": 9000}, frames=24,
-                    env_extra={"WORLDKIT_PROBE": "0"})
+    # rung 1: an explicit 4 workers while each really needs 9 GB on a 23 GB card -> the 3rd and 4th run out of memory;
+    # their frames are removed and re-queued, the card gets fewer workers, the survivors finish every frame
+    r, calls = fake([{"id": "S1"}], "--jobs", "4", est={"S1": 3000}, true={"S1": 9000}, frames=24)
     assert r.returncode == 0, r.stdout + r.stderr
     oom = (fake.tmp / "out" / "final" / "S1" / "oom.txt").read_text()
-    assert "with 4 render(s)" in oom and "→ 3 render(s)" in oom
+    steps = [(int(a), int(b)) for a, b in re.findall(r"with (\d) render\(s\) on card 0 .*?→ (\d) render", oom)]
+    assert steps and steps[0][0] >= 3 and all(b == a - 1 for a, b in steps), oom   # one worker less per event
+    assert "need per render raised to 9000" in oom
     rep = (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
-    assert "Out of GPU memory" in rep and "finished with 3" in rep and "missing | 24 / 24 / 0" in rep.replace(
-        "Frames wanted / done / missing", "missing")
-    assert "## Events" in report(fake) and "out of GPU memory with 4" in report(fake)
-    frames = list((fake.tmp / "out" / "final" / "S1" / "frames").glob("*.png"))
-    assert len(frames) == 24 and all(f.stat().st_size > 0 for f in frames)
+    assert "Out of GPU memory" in rep and "missing | 24 / 24 / 0" in rep.replace("Frames wanted / done / missing",
+                                                                               "missing")
+    assert "## Events" in report(fake) and f"with {steps[0][0]} render(s)" in rep
+    fr = frames_of(fake, "S1")
+    assert len(fr) == 24 and all(v.startswith("png S1") for v in fr.values())     # no black frame kept
+    assert all(n == 1 for n in rendered(calls, "S1").values()) and len(rendered(calls, "S1")) == 24
     hist = json.load(open(fake.tmp / "out" / "final" / "vram_history.json"))
     assert hist["S1|gpu_final|1080x1920"]["oom_floor_mb"] > 23034 // 4
 
 
-def test_fake_oom_with_one_render_stops_the_shot(fake):
+def test_fake_oom_auto_memory_grows_after_start(fake):
+    # auto: 4 workers fit by every reading at start (3 GB each), then each grows to 9 GB from its 2nd frame: the shot
+    # backs off (cap per card, need raised to the observed peak) without stopping, and never re-adds past the cap
+    r, calls = fake([{"id": "S1"}], est={"S1": 3000}, frames=30,
+                    env_extra={"FAKE_LATE": json.dumps({"S1": 9000}), "FAKE_FRAME_S": "0.3"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = fake.tmp / "out" / "final" / "S1"
+    oom = (out / "oom.txt").read_text()
+    assert "out of GPU memory with" in oom and "re-queued" in oom
+    wk = json.load(open(out / "workers.json"))
+    assert wk["need_mb"] >= 9000 and wk["missing"] == [] and wk["failed"] == []
+    assert len(frames_of(fake, "S1")) == 30 and all(n == 1 for n in rendered(calls, "S1").values())
+
+
+def test_fake_oom_ladder_degraded_frames(fake):
+    # rung 2-3: one worker alone still runs out of memory (26 GB on a 23 GB card): each such frame is retried by a
+    # fresh worker with a lighter fallback (texture limit 2048: 0.8 x in the fake); two frames at a level move the
+    # rest of the shot to that fallback; the shot finishes, every frame recorded as degraded
+    r, calls = fake([{"id": "S1"}], est={"S1": 3000}, true={"S1": 26000}, frames=6)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = fake.tmp / "out" / "final" / "S1"
+    oom = (out / "oom.txt").read_text()
+    assert "out of GPU memory with 1 render" in oom and "fallback 1 (texture limit 2048)" in oom
+    assert "for the rest of the shot" in oom
+    fr = frames_of(fake, "S1")
+    assert len(fr) == 6 and all(v.endswith("fallback 1") for v in fr.values())
+    rep = (out / "REPORT.md").read_text()
+    assert "**Degraded frames** (6" in rep and "texture limit 2048" in rep
+    jr = report(fake)
+    assert "## Degraded frames" in jr and "| S1 | gpu_final | ok |" in jr
+    assert all(n == 1 for n in rendered(calls, "S1").values())
+
+
+def test_fake_oom_ladder_failed_frames_job_continues_and_rerender(fake):
+    # rung 4: out of memory even at the last fallback (60 GB, 0.5 x = 30 GB > 23 GB): the frames are marked failed,
+    # the next shot still renders, JOB_REPORT.md lists them with the exact command that re-renders only them
     r, calls = fake([{"id": "S1"}, {"id": "S2"}], "--parallel-shots", "1", est={"S1": 3000, "S2": 1000},
-                    true={"S1": 30000, "S2": 1000}, env_extra={"WORLDKIT_PROBE": "0"})
+                    true={"S1": 60000, "S2": 1000}, frames=4)
     assert r.returncode == 1
-    assert "S1: out of GPU memory even with 1 render: stopped" in r.stdout
-    assert "| S2 | gpu_final | ok |" in report(fake)
-    assert "| S1 | gpu_final | FAILED (75) |" in report(fake)
+    assert "S1: out of GPU memory even with 1 render and every fallback: 4 frame(s) failed" in r.stdout
+    jr = report(fake)
+    assert "| S2 | gpu_final | ok |" in jr and "| S1 | gpu_final | FAILED (75) |" in jr
+    assert "## Failed frames" in jr and "--frame-list 1,2,3,4" in jr
+    oom = (fake.tmp / "out" / "final" / "S1" / "oom.txt").read_text()
+    for lv in (1, 2, 3):
+        assert f"fallback {lv}" in oom
+    assert "failed even at fallback 3" in oom
+    assert "**Failed frames** (4" in (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
+    assert len(frames_of(fake, "S2")) == 4
+    # the exact command from the report, once the scene fits (here: the fake's true need lowered)
+    import shlex
+    cmd = next(line.strip() for line in jr.splitlines() if "--frame-list 1,2,3,4" in line)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("WORLDKIT_", "FAKE_"))}
+    env.update(fake.env, FAKE_TRUE=json.dumps({"S1": 3000}))
+    rr = subprocess.run(shlex.split(cmd), env=env, capture_output=True, text=True, timeout=120)
+    assert rr.returncode == 0, rr.stdout + rr.stderr
+    fr = frames_of(fake, "S1")
+    assert len(fr) == 4 and all(v == f"png S1 {i}" for i, v in zip(range(1, 5), fr.values()))
 
 
 def test_fake_oom_between_shots_backs_off_lanes(fake):
@@ -549,8 +664,8 @@ def test_fake_gpu_tasks_fill_idle_windows_only(fake):
              {"id": "after_huge", "cmd": f"{fb} --task after_huge 1024 0.2", "vram_gb": 1, "after": "huge"},
              {"id": "toobig", "cmd": f"{fb} --task toobig 1024 0.2", "vram_gb": 40}]
     r, calls = fake([{"id": "S1"}], "--queue", f"{fb} --task cli 2048 0.2",
-                    est={"S1": 3000}, frames=8, manifest_extra={"gpu_tasks": tasks},
-                    env_extra={"FAKE_BUILD_S": "0", "FAKE_FRAME_S": "0.05", "WORLDKIT_PROBE": "0",
+                    est={"S1": 3000}, frames=16, manifest_extra={"gpu_tasks": tasks},
+                    env_extra={"FAKE_BUILD_S": "0", "FAKE_FRAME_S": "0.3", "WORLDKIT_PROBE": "0",
                                "WORLDKIT_TASK_IDLE_S": "0.4", "WORLDKIT_TASK_VRAM_GB": "2",
                                "FAKE_GATE_BUILD": "TSTART small", "FAKE_GATE_TASK_small": "START S1",
                                "FAKE_GATE_RENDER_END": "TEND small"})
@@ -603,7 +718,8 @@ def test_elastic_grows_on_idle_gpu_and_shrinks_on_saturated_cpu():
     assert e.step(10) == 1 and e.boost == 1                      # 10 s under 85 %, CPU fine: +1
     e.feed(15, {0: 30}, 0.5)
     assert e.step(15) == 0                                       # at most one step per hold
-    e.feed(21, {0: 95}, 0.5)
+    for t in range(16, 22):                                      # GPU busy for real (mean over the window > 85 %)
+        e.feed(t, {0: 95}, 0.5)
     assert e.step(21) == 0                                       # GPU busy: no growth
     e.feed(30, {0: 40}, 0.97)
     e.feed(41, {0: 40}, 0.97)
@@ -655,3 +771,397 @@ def test_fake_elastic_holds_when_cpu_saturated(fake):
     assert "+1 render slot" not in r.stdout
     rs = renders(calls)
     assert max(sum(1 for a, b in rs if a <= t < b) for t, _ in rs) <= 2
+
+
+# ---------------------------------------------------------------- frame queue (claims)
+def _queue(tmp_path, n=20):
+    out = tmp_path / "shot"
+    (out / "frames").mkdir(parents=True)
+    (out / "scene.json").write_text(json.dumps({"pattern": str(out / "frames" / "f_####")}))
+    return out, G.FrameQueue.setup(str(out), list(range(1, n + 1)), str(out / "frames" / "f_####"))
+
+
+def _claimer(out, k, res):
+    q = G.FrameQueue(out)
+    got = []
+    while True:
+        f = q.claim(k)
+        if f is None:
+            break
+        open(q.path(f), "w").write(f"png {f}")
+        q.done(f, {"frame": f, "worker": k})
+        got.append(f)
+    res.put(got)
+
+
+def test_queue_claims_each_frame_exactly_once(tmp_path):
+    import multiprocessing as mp
+    out, q = _queue(tmp_path, 300)
+    ctx = mp.get_context("fork")
+    res = ctx.Queue()
+    ps = [ctx.Process(target=_claimer, args=(str(out), k, res)) for k in range(8)]
+    for p in ps:
+        p.start()
+    got = [res.get(timeout=60) for _ in ps]
+    for p in ps:
+        p.join()
+    allf = [f for g in got for f in g]
+    assert sorted(allf) == list(range(1, 301))                  # none twice, none lost
+    assert sum(1 for g in got if g) > 1                          # really shared between workers
+    assert q.counts()["done"] == 300 and not q.claims()
+
+
+def test_queue_skips_done_and_requeues_stale_claims(tmp_path):
+    out, q = _queue(tmp_path, 6)
+    (out / "frames" / "f_0001.png").write_text("png")            # on disk: never rendered again
+    (out / "frames" / "f_0002.png").write_text("")               # empty placeholder of a crash: removed by setup
+    q = G.FrameQueue.setup(str(out), list(range(1, 7)), str(out / "frames" / "f_####"))
+    assert not (out / "frames" / "f_0002.png").exists()
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    qd = out / "queue"
+    (qd / "claim_2").write_text(json.dumps({"pid": dead.pid, "host": q.host, "worker": 9, "t": 0}))       # dead
+    (qd / "claim_3").write_text(json.dumps({"pid": os.getpid(), "host": q.host, "worker": 8, "t": 0}))    # alive
+    (qd / "claim_4").write_text(json.dumps({"pid": 1, "host": "other-box", "worker": 7, "t": 0}))         # fresh, far
+    (qd / "claim_5").write_text(json.dumps({"pid": 1, "host": "other-box", "worker": 6, "t": 0}))
+    os.utime(qd / "claim_5", (1, 1))                                                                     # timed out
+    q2 = G.FrameQueue(str(out))
+    got = []
+    while True:
+        f = q2.claim(0)
+        if f is None:
+            break
+        got.append(f)
+    assert got == [2, 5, 6]                                      # dead and timed-out claims re-queued
+    assert q2.counts()["claimed"] == 5 and q2.counts()["unclaimed"] == 0
+    q2.drop(2)                                                   # an out-of-memory frame: output removed, re-queued
+    assert q2.claim(0) == 2
+    lv = {"base": 0, "frames": {6: 1}, "failed": [5]}
+    q2.set_levels(lv)
+    for f in (2, 6):
+        q2.release(f)
+    q3 = G.FrameQueue(str(out))
+    assert q3.claim(0) == 2 and q3.claim(0) is None and q3.claim(1, level=1) == 6   # levels and failed respected
+
+
+def test_worker_loop_render_errors(tmp_path):
+    """A render that raises (bpy.ops turns an error report into RuntimeError): out of memory -> exit 75, anything else
+    -> exit 1; either way the frame is re-queued and nothing half-written stays."""
+    out, q = _queue(tmp_path, 3)
+    log = tmp_path / "w.log"
+    log.write_text("")
+
+    def oom(f):
+        open(q.path(f), "w").write("black")
+        raise RuntimeError("Error: System is out of GPU memory")
+    assert G.worker_loop(str(out), 0, oom, str(log)) == G.OOM_EXIT
+    assert q.counts()["unclaimed"] == 3 and not (out / "frames" / "f_0001.png").exists()
+
+    def boom(f):
+        raise RuntimeError("Error: CUDA illegal address")
+    assert G.worker_loop(str(out), 1, boom, str(log)) == 1
+    assert q.counts()["unclaimed"] == 3 and not q.claims()
+
+    def good(f):
+        open(q.path(f), "w").write(f"png {f}")
+        return {"pre": time.time(), "post": time.time(), "write": time.time()}
+    assert G.worker_loop(str(out), 2, good, str(log)) == 0
+    recs = q.records()
+    assert [r["frame"] for r in recs] == [1, 2, 3] and recs[0]["first"] and not recs[1]["first"]
+    assert {"prep_s", "render_s", "save_s", "total_s"} <= set(recs[0])
+    assert q.read_state(2)["state"] == "exit" and q.read_state(2)["frames_done"] == 3
+
+
+def test_frame_path_and_list():
+    assert G.frame_path("/x/f_####", 7) == "/x/f_0007.png"
+    assert G.frame_path("/x/f_##_v", 7) == "/x/f_07_v.png"
+    assert G.frame_path("/x/f_", 7) == "/x/f_0007.png"
+    assert G.frame_list({"frame_step": 2}, 1, 9) == [1, 3, 5, 7, 9]
+    assert G.frame_list({"frame_step": 2}, 1, 9, 4) == [1, 5, 9]
+
+
+# ---------------------------------------------------------------- governor (workers of running shots)
+def _shot(sid="S", n=1, state="rendering", card=0, **kv):
+    d = {"id": sid, "fixed": False, "workers": [{"card": card, "state": state, "mb": 3000} for _ in range(n)],
+         "unclaimed": 20, "need_mb": 9000, "steady_mb": 3000, "peak_mb": 3500, "ram_mb": 2000, "cap": {},
+         "settled_t": 0}
+    d.update(kv)
+    return d
+
+
+def _gov(samples, cpu=0.4, **kv):
+    g = G.Governor(target=85, hold=10, cpu_high=92, gap=0, **kv)
+    for t in range(0, 11):
+        g.feed(t, {0: samples}, cpu)
+    return g
+
+
+def test_governor_adds_on_idle_gpu_with_measured_room():
+    h = hw("L4")
+    g = _gov(40)
+    a = g.decide(10, [_shot()], h, {0: 3000}, 29000)
+    assert a["action"] == "add" and a["card"] == 0 and "measured" in a["why"]
+    # bursty utilisation (0 / 99 between frames): the MEAN decides, not the last sample
+    g = G.Governor(target=85, hold=10, gap=0)
+    for t in range(0, 11):
+        g.feed(t, {0: 99 if t % 3 == 0 else 0}, 0.3)
+    assert g.decide(10, [_shot()], h, {0: 3000}, 29000)["action"] == "add"
+
+
+@pytest.mark.parametrize("why,shots,live,util,cpu,ram", [
+    ("gpu busy", [_shot()], {0: 3000}, 95, 0.4, 29000),
+    ("vram", [_shot(peak_mb=9000, steady_mb=8000)], {0: 12000}, 40, 0.4, 29000),     # 20731 - 12000 < 9000 + 1000
+    ("cpu now", [_shot()], {0: 3000}, 40, 0.95, 29000),
+    ("cpu projected", [_shot(n=2)], {0: 6000}, 40, 0.70, 29000),                    # 70 % x 3/2 > 92 %
+    ("ram", [_shot()], {0: 3000}, 40, 0.4, 5000),                                    # 5000 - 4096 < 2000
+    ("loading", [_shot(state="loading")], {0: 3000}, 40, 0.4, 29000),
+    ("few frames", [_shot(unclaimed=1)], {0: 3000}, 40, 0.4, 29000),
+    ("oom cap", [_shot(cap={"0": 1})], {0: 3000}, 40, 0.4, 29000),
+    ("fixed", [_shot(fixed=True)], {0: 3000}, 40, 0.4, 29000),
+    ("ramping", [_shot(ramping=True)], {0: 3000}, 40, 0.4, 29000),
+])
+def test_governor_does_not_add(why, shots, live, util, cpu, ram):
+    a = _gov(util, cpu).decide(10, shots, hw("L4"), live, ram)
+    assert a is None or a["action"] != "add", (why, a)
+
+
+def test_governor_window_and_stops():
+    h = hw("L4")
+    g = G.Governor(target=85, hold=10, gap=0)
+    g.feed(0, {0: 10}, 0.3)
+    g.feed(5, {0: 10}, 0.3)
+    assert g.decide(5, [_shot()], h, {0: 3000}, 29000) is None          # window not full yet
+    g = _gov(40, cpu=0.97)
+    a = g.decide(10, [_shot("A", n=3, unclaimed=30), _shot("B", n=2, unclaimed=4)], h, {0: 15000}, 29000)
+    assert a["action"] == "stop" and a["shot"] == "B" and "CPU" in a["why"]   # the shot that needs it least
+    for t in range(11, 30):
+        g.feed(t, {0: 40}, 0.3)
+    assert g.decide(30, [_shot("A", n=3), _shot("B", n=1)], h, {0: 12000}, 29000) is None   # cool-down ceiling
+    g = _gov(40)
+    a = g.decide(10, [_shot("A", n=3)], h, {0: 22500}, 29000)           # above VRAM - margin / 2
+    assert a["action"] == "stop" and "VRAM tight" in a["why"]
+    assert _gov(40).decide(10, [_shot("A", n=1)], h, {0: 22500}, 29000) is None   # never below one worker
+    assert G.Governor(hold=1, gap=0).decide(5, [_shot()], h, {0: 0}) is None     # no readings: never adds
+
+
+# ---------------------------------------------------------------- observability
+LOG = """Fra:30 Mem:9171.76M (Peak 9416.96M) | Time:00:02.49 | Mem:7775.86M, Peak:7775.86M | Scene, ViewLayer | Initializing
+Fra:30 Mem:9205.95M (Peak 9416.96M) | Time:00:06.30 | Mem:7775.86M, Peak:7775.86M | Scene, ViewLayer | Waiting for render to start
+Fra:30 Mem:9205.95M (Peak 9416.96M) | Time:00:06.41 | Mem:7775.86M, Peak:7775.86M | Scene, ViewLayer | Sample 1/32
+Fra:30 Mem:9225.88M (Peak 9416.96M) | Time:00:09.34 | Mem:7776.52M, Peak:7788.39M | Scene, ViewLayer | Finished
+Fra:30 Mem:9225.88M (Peak 9416.96M) | Time:00:09.34 | Compositing
+"""
+
+
+def test_frame_phases_from_blender_status_lines():
+    p = G.frame_phases(LOG, 30)
+    assert p == {"sync_s": 6.41, "trace_s": 2.93, "engine_s": 9.34}
+    assert G.frame_phases(LOG, 31) == {}
+
+
+def test_telemetry_rows_cpu_ram_and_dots(tmp_path, monkeypatch):
+    smi = tmp_path / "smi.json"
+    smi.write_text(json.dumps({"used": {"0": 9500}, "util": {"0": 42.0}}))
+    monkeypatch.setenv("WORLDKIT_FAKE_SMI", str(smi))
+    monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")                  # a comma-decimal locale changes nothing
+    rows = G.telemetry_rows(0.375)
+    assert len(rows) == 1
+    cols = [c.strip() for c in rows[0].split(",")]
+    assert len(cols) == 8 and cols[1:5] == ["42", "9500", "0.00", "0"] and cols[5] == "37.5"
+    assert int(cols[6]) > 0 and int(cols[7]) > 0
+    log = tmp_path / "gpu_log.csv"
+    log.write_text("\n".join(rows) + "\n2026/12/01 10:00:00.000, 0, 500, 30, 0\n")
+    r = G.read_gpu_log(str(log))
+    assert r[0]["cpu"] == 37.5 and r[0]["mem"] == 9500 and r[1]["cpu"] is None      # old 5-column lines still read
+
+
+def test_report_timing_verdict_and_timeline(tmp_path):
+    out, q = _queue(tmp_path, 4)
+    for f in range(1, 5):
+        (out / "frames" / f"f_{f:04d}.png").write_text("png")
+        q.done(f, {"frame": f, "worker": f % 2, "total_s": 30.0 if f < 3 else 10.0, "first": f < 3, "prep_s": 0.1,
+                   "sync_s": 4.0, "trace_s": 3.0, "comp_s": 0.5, "save_s": 0.4})
+    (out / "workers.json").write_text(json.dumps({"start": 1, "max": 2, "end": 2, "events": [
+        {"t": 0.0, "event": "start worker 0 on card 0: first worker", "workers": 1},
+        {"t": 31.0, "event": "+1 worker: GPU 30 % < 85 %", "workers": 1},
+        {"t": 31.0, "event": "start worker 1 on card 0: target 2", "workers": 2}], "steady_mb": 7800,
+        "peak_mb": 9500, "need_mb": 9216, "need_source": "label 9 GB", "degraded": {}, "failed": []}))
+    txt = G.write_report(str(out), 1, 4, 1, None, 60, "gpu_preview", 70)
+    assert "Parallel jobs: 2 at most (started with 1, ended with 2)" in txt
+    assert "steady (median, first frame excluded) | 10.0 s" in txt and "scene load + frame, median) | 30.0 s" in txt
+    assert "| scene sync (CPU) | 4.00 |" in txt and "| path tracing + denoise (GPU) | 3.00 |" in txt
+    assert "CPU-bound" in txt and "## Workers" in txt and "+1 worker: GPU 30 %" in txt
+    assert "steady 7800 MiB, peak 9500 MiB" in txt
+
+
+# ---------------------------------------------------------------- dynamic workers with the fake Blender
+def starts_after_first_frame(calls, shot):
+    first = next(i for i, c in enumerate(calls) if c.startswith(f"FRAME {shot}"))
+    return [c for c in calls[first:] if c.startswith(f"START {shot}")]
+
+
+def test_fake_workers_added_mid_shot_when_gpu_idles(fake):
+    """The label says 12 GB (1 render fits at start), the first worker measures 3 GB steady and the GPU sits at
+    30 %: workers join the RUNNING shot one by one, each claiming the next free frames."""
+    cpu = fake.tmp / "cpu"
+    cpu.write_text("30")                                         # 30 % with one worker: 60 % projected with two
+    r, calls = fake([{"id": "S1"}], est={"S1": 12000}, true={"S1": 3000}, frames=60,
+                    env_extra={"FAKE_UTIL": "30", "FAKE_FRAME_S": "0.15", "WORLDKIT_FAKE_CPU": str(cpu)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    late = starts_after_first_frame(calls, "S1")
+    assert len(late) >= 1, calls[:20]                            # added while the shot was rendering
+    assert all(n == 1 for n in rendered(calls, "S1").values()) and len(rendered(calls, "S1")) == 60
+    rep = (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
+    assert "+1 worker: GPU 30 % < 85 %" in rep and "measured per worker" in rep
+    assert "started with 1" in rep and "## Per-frame timing" in rep
+    wk = json.load(open(fake.tmp / "out" / "final" / "S1" / "workers.json"))
+    assert wk["max"] >= 2 and wk["steady_mb"] == 3000
+
+
+def test_fake_no_workers_added_when_vram_tight(fake):
+    r, calls = fake([{"id": "S1"}], est={"S1": 12000}, true={"S1": 12000}, frames=20,
+                    env_extra={"FAKE_UTIL": "30", "FAKE_FRAME_S": "0.1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sum(1 for c in calls if c.startswith("START S1")) == 1
+    assert "+1 worker" not in (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
+
+
+def test_fake_no_workers_added_when_cpu_saturated(fake):
+    cpu = fake.tmp / "cpu"
+    cpu.write_text("97")
+    r, calls = fake([{"id": "S1"}], est={"S1": 12000}, true={"S1": 3000}, frames=20,
+                    env_extra={"FAKE_UTIL": "30", "FAKE_FRAME_S": "0.1", "WORLDKIT_FAKE_CPU": str(cpu)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sum(1 for c in calls if c.startswith("START S1")) == 1
+
+
+def test_fake_cpu_saturation_lets_workers_exit_after_their_frame(fake):
+    """4 workers start (3 GB each fit), then the CPU saturates at frame 10: workers are asked to stop and exit after
+    their current frame, never below one; every frame is still rendered exactly once."""
+    cpu = fake.tmp / "cpu"
+    cpu.write_text("40")
+    r, calls = fake([{"id": "S1"}], est={"S1": 3000}, frames=60,
+                    env_extra={"FAKE_UTIL": "95", "FAKE_FRAME_S": "0.1", "WORLDKIT_FAKE_CPU": str(cpu),
+                               "FAKE_CPU_SET": "S1:10:99"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    rep = (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
+    assert "stop worker" in rep and "CPU 99 %" in rep
+    assert all(n == 1 for n in rendered(calls, "S1").values()) and len(rendered(calls, "S1")) == 60
+
+
+def test_fake_explicit_jobs_never_grow(fake):
+    r, calls = fake([{"id": "S1"}], "--jobs", "2", est={"S1": 3000}, frames=30,
+                    env_extra={"FAKE_UTIL": "10", "FAKE_FRAME_S": "0.1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sum(1 for c in calls if c.startswith("START S1")) == 2
+
+
+def test_fake_job_adds_workers_to_running_shots(fake):
+    """Two shots side by side (job.py governs): both start small from their 9 GB estimates; measured at 3 GB with an
+    idle GPU, job.py adds workers to the running shots."""
+    r, calls = fake([{"id": "S1"}, {"id": "S2"}], est={"S1": 8000, "S2": 8000}, true={"S1": 3000, "S2": 3000},
+                    frames=60, env_extra={"FAKE_UTIL": "20", "FAKE_FRAME_S": "0.15"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert re.search(r"shot S\d: \+1 worker on card 0", r.stdout), r.stdout[-3000:]
+    assert "+1 worker on card 0" in report(fake)
+    assert any(starts_after_first_frame(calls, s) for s in ("S1", "S2"))
+    for s in ("S1", "S2"):
+        assert len(rendered(calls, s)) == 60 and all(n == 1 for n in rendered(calls, s).values())
+
+
+def test_fake_crash_requeues_its_frame(fake):
+    r, calls = fake([{"id": "S1"}], "--jobs", "2", est={"S1": 3000}, frames=12,
+                    env_extra={"FAKE_CRASH": "S1:5"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert any(c.startswith("CRASH S1 5") for c in calls)
+    n = rendered(calls, "S1")
+    assert sorted(n) == list(range(1, 13)) and all(v == 1 for v in n.values())
+    assert frames_of(fake, "S1")["f_0005.png"] == "png S1 5"        # the half-written frame was replaced
+    assert "Worker crashes 1" in (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
+
+
+def test_fake_hang_watchdog_kills_and_requeues(fake):
+    r, calls = fake([{"id": "S1"}], "--jobs", "1", est={"S1": 3000}, frames=6,
+                    env_extra={"FAKE_HANG": "S1:3", "WORLDKIT_HANG_S": "1.5"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert any(c.startswith("HANG S1 3") for c in calls)
+    assert sorted(rendered(calls, "S1")) == list(range(1, 7))
+    rep = (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
+    assert "no log output and no frame for 1.5 s" in rep and "hangs killed 1" in rep
+
+
+def test_fake_rerun_resumes(fake):
+    """A re-run of the same command: frames on disk are skipped, a dead worker's claim is re-queued."""
+    r, calls = fake([{"id": "S1"}], "--jobs", "1", est={"S1": 3000}, frames=8)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = fake.tmp / "out" / "final" / "S1"
+    for f in (3, 7):
+        (out / "frames" / f"f_{f:04d}.png").unlink()
+    (out / "frames" / "f_0008.png").write_text("")                # a crash's empty placeholder
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    import socket
+    (out / "queue" / "claim_7").write_text(json.dumps({"pid": dead.pid, "host": socket.gethostname(), "t": 0}))
+    (fake.tmp / "state" / "calls.log").unlink()
+    r, calls = fake([{"id": "S1"}], "--jobs", "1", est={"S1": 3000}, frames=8)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sorted(rendered(calls, "S1")) == [3, 7, 8]
+    assert "already on disk" in (out / "logs" / "run.log").read_text() if (out / "logs" / "run.log").exists() \
+        else True
+
+
+def test_fake_outputs_identical_whatever_the_worker_count(fake):
+    r, _ = fake([{"id": "S1"}], "--jobs", "1", est={"S1": 3000}, frames=16)
+    assert r.returncode == 0
+    one = frames_of(fake, "S1")
+    import shutil
+    shutil.rmtree(fake.tmp / "out")
+    r, calls = fake([{"id": "S1"}], est={"S1": 3000}, frames=16, env_extra={"FAKE_UTIL": "20"})
+    assert r.returncode == 0
+    assert len({c.split()[4] for c in calls if c.startswith("START S1")}) > 1     # really several workers
+    assert frames_of(fake, "S1") == one and len(one) == 16
+
+
+def test_fake_gpu_gone_shot_ends_job_goes_on(fake):
+    """Every worker of S1 dies (a card that disappeared, a driver gone): after WORLDKIT_WORKER_RETRIES the shot stops
+    starting workers, its frames are listed with the re-render command, and the next shot still renders."""
+    r, calls = fake([{"id": "S1"}, {"id": "S2"}], "--parallel-shots", "1", est={"S1": 3000, "S2": 3000}, frames=4,
+                    env_extra={"FAKE_GPU_GONE": "S1", "WORLDKIT_WORKER_RETRIES": "2"})
+    assert r.returncode == 1
+    assert sum(1 for c in calls if c.startswith("START S1")) == 3          # first + 2 retries, then no more
+    jr = report(fake)
+    assert "| S1 | gpu_final | FAILED (1) |" in jr and "| S2 | gpu_final | ok |" in jr
+    assert "## Failed frames" in jr and "--frame-list 1,2,3,4" in jr
+    assert len(frames_of(fake, "S2")) == 4 and not frames_of(fake, "S1")
+    rep = (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
+    assert "Missing frames** (4)" in rep and "Worker crashes 3" in rep
+
+
+def test_fake_gpu_task_placeholders(fake):
+    """{repo} {project} {manifest_dir} {out} are filled in every task command (manifest, queue.d, --queue) and in
+    "after"; shell variables still pass through."""
+    (fake.tmp / "queue.d").mkdir()
+    probe = 'test -f {repo}/scripts/job.py && echo "{repo}|{project}|{manifest_dir}|{out}|$HOME" > {out}/%s.txt'
+    (fake.tmp / "queue.d" / "qd.json").write_text(json.dumps({"cmd": probe % "qd", "vram_gb": 1}))
+    tasks = [{"id": "gen", "cmd": "{project}/fakeblender --task gen 512 0.1 && " + probe % "gen", "vram_gb": 1}]
+    r, calls = fake([{"id": "S1"}], "--queue", probe % "cli", est={"S1": 2000}, frames=2,
+                    manifest_extra={"gpu_tasks": tasks, "after": "echo {repo} > {out}/after.txt"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = fake.tmp / "out" / "final"
+    for name in ("gen", "qd", "cli"):
+        repo, project, mdir, o, home = (out / f"{name}.txt").read_text().strip().split("|")
+        assert (repo, project, mdir, o) == (REPO, str(fake.tmp), str(fake.tmp), str(out)) and home == os.environ["HOME"]
+    assert any(c.startswith("TSTART gen") for c in calls)            # {project}/fakeblender really ran
+    assert (out / "after.txt").read_text().strip() == REPO
+    assert re.search(r"\| gen \| manifest \|.*\| ok", report(fake))
+
+
+def test_elastic_judges_bursty_utilisation_by_its_mean():
+    e = G.Elastic(target=85, hold=10, cpu_high=92)
+    for k in range(12):                                       # 0 % / 99 % every other sample: mean ~50 %
+        e.feed(k, {0: 99.0 if k % 2 else 0.0}, 0.5)
+    assert e.step(11) == 1
+    e2 = G.Elastic(target=85, hold=10, cpu_high=92)
+    for k in range(12):                                       # busy for real: mean ~95 %
+        e2.feed(k, {0: 99.0 if k % 3 else 88.0}, 0.5)
+    assert e2.step(11) == 0

@@ -73,13 +73,13 @@ scripts/render_scene.sh my_scene.py --quality gpu_final --jobs auto [--frames 1-
 A scene module defines `build(quality, args)` and returns the finished scene (see `worldkit/render.py`; `examples/yard.py` is one). Then:
 
 1. **Build once.** The scene is built a single time and saved as `OUT/scene.blend`. A re-run reuses it (`--rebuild` to rebuild), so resuming after a crash costs nothing.
-2. **Tune.** `--jobs auto` renders 3 probe frames per job with 1, 2, 3, 4 parallel Blender processes and keeps the count with the best frames per minute that stays under 90 % VRAM (`OUT/tune.txt`). Parallel jobs fill the gaps while one job's CPU prepares its next frame.
-3. **Render.** Every job opens the same `.blend` and walks the whole frame range; each frame is claimed with a placeholder file, so jobs balance themselves and no frame renders twice. Empty placeholders from a crashed run are deleted first, so the next run resumes.
-4. **Report.** `OUT/REPORT.md` (seconds per frame per job and overall throughput, mean/max GPU utilisation, VRAM peak, missing frames) and `OUT/gpu_log.csv` (`nvidia-smi` every 2 s).
+2. **Plan.** `--jobs auto` decides how many render workers to *start* with from the shot's memory per render (measured > build estimate > manifest label) and the machine. No probe: the next step measures while it renders.
+3. **Render, frame by frame.** Workers (Blender processes opening the same `.blend`) claim **one frame at a time** from `OUT/queue/` (atomic claim files), so a worker can join or leave a running shot between two frames, no frame renders twice and none is lost. Workers start staggered (one scene load at a time); then the controller adds a worker while the GPU has headroom and lets one exit after its frame when the CPU saturates or VRAM gets tight (see *Frame-level workers* below). Frames on disk are skipped and dead workers' claims re-queued, so a re-run resumes.
+4. **Report.** `OUT/REPORT.md`: frames, throughput, steady seconds per frame (first frame = scene load apart), where a frame's time goes (frame change, scene sync, path tracing, compositor, save: CPU- or GPU-bound verdict), GPU/CPU/RAM over the render window, the workers' timeline, the out-of-memory ladder, degraded / failed / missing frames. `OUT/gpu_log.csv`: every 2 s, one line per card: time, GPU %, VRAM MiB, W, card, CPU busy %, RAM used MiB, RAM available MiB (dots whatever the locale).
 
 Test it on a laptop: `scripts/render_scene.sh worldkit/examples/yard.py --quality gpu_preview --cpu --scale 20 --frames 1-2`.
 
-**Keep the GPU busy.** Between frames Blender works on the CPU (animation, scatter, motion blur, saving the PNG); the first GPU run showed the GPU idle ~90 % of the time at 2.8 GB of VRAM. The presets run the compositor and OIDN on the GPU, and `render_scene.sh` adds parallel jobs. Aim for > 80 % mean utilisation in `REPORT.md`.
+**Keep the GPU busy.** Between frames Blender works on the CPU (animation, scatter, motion blur, saving the PNG); the first GPU run showed the GPU idle ~90 % of the time at 2.8 GB of VRAM. The presets run the compositor and OIDN on the GPU, and `render_scene.sh` adds workers while the GPU waits. Aim for > 80 % mean utilisation in `REPORT.md`; its *Per-frame timing* says whether a shot is CPU-bound (scene sync + saving longer than path tracing) or GPU-bound.
 
 Then finish without interpolation:
 
@@ -208,7 +208,8 @@ python3 scripts/job.py --look --rebuild           # after a code change (the bui
 
 `--look` renders the normal build (the manifest's preview quality) with render-time overrides: ~360x640
 (33 % of 1080x1920, `WORLDKIT_LOOK_SCALE`), 8 samples + OIDN (`WORLDKIT_LOOK_SPP`), no motion blur, every
-15th frame (`--every`, manifest `"look_every"`), one job without the tuning probe (`--jobs`, `"look_jobs"`).
+15th frame (`--every`, manifest `"look_every"`), workers by the live load like any shot (`--jobs`, `"look_jobs"`
+fix the count). Each worker applies these settings at render time (`worldkit/render.py look_pass`).
 After each shot `post/stillcheck.py` writes `STILLCHECK.md`: exposure, clipping, sky fraction, horizon tilt,
 empty frames and the hero's place from `tracks.json`; `--preview` runs it too. Composition, light direction
 and framing read fine at this size; judge noise, fine texture and motion blur on a preview or a final.
@@ -248,17 +249,17 @@ from the Studio terminal (nohup) or copy the archive to persistent storage befor
 On a machine with more than one GPU (e.g. Lightning's T4 x2), `render_scene.sh` pins each parallel render job to one
 card (`CUDA_VISIBLE_DEVICES`), the card with the most room first (`scripts/gpuplan.py`), so `--jobs 2` on 2 cards =
 one job per card, `--jobs 4` = two per card; `--jobs auto` plans up to what fits on all cards. `WORLDKIT_PIN_GPUS=0`
-gives every job every card (Blender's default; the plan then counts the smallest card). Look passes take the
-plan's count without probing (`look_jobs` in the manifest fixes it).
+gives every job every card (Blender's default; the plan then counts the smallest card). A worker added while the
+shot runs goes to the card with the most room.
 
-**Tuning limits** (environment): `WORLDKIT_MAX_JOBS` caps the renders per shot (default: the GPU class table),
-`WORLDKIT_VRAM_CAP` (default 0.90) and `WORLDKIT_VRAM_MARGIN_MB` (1536) set the budget per card,
-`WORLDKIT_RAM_FREE_MIN` (default 20 %) the system RAM that must stay free during the probe, `WORLDKIT_PROBE=0`
-skips the probe. More VRAM in use only helps while frames/minute still rise; the probe keeps the fastest count.
+**Tuning limits** (environment): `WORLDKIT_MAX_JOBS` caps the workers per shot, `WORLDKIT_MAX_WORKERS_PER_GPU` (8)
+per card, `WORLDKIT_VRAM_CAP` (default 0.90) and `WORLDKIT_VRAM_MARGIN_MB` (1536) set the budget per card. The
+start count still follows the GPU class table; growth beyond it follows the live readings.
 
 ## Several shots at once
 `job.py --parallel-shots N` runs at most N shots side by side on the same GPU(s), each with `WORLDKIT_JOBS_PER_SHOT`
-renders (default 1) instead of the auto probe (probes would fight over VRAM). Each shot logs to
+renders (default 1), a fixed count. Without `--parallel-shots`, job.py runs as many shots as fit and moves workers
+between them frame by frame (*Frame-level workers* below). Each shot logs to
 `OUT/<mode>/<shot>/logs/run.log`. A shot starts only when its memory fits next to the running ones (see the
 automatic plan below), so `--parallel-shots 2` is safe on a T4 with only the manifest's weight labels. To use
 several machines instead, split with `--only` (e.g. `--only A,B,C` and `--only D,E,F`) and import every results
@@ -295,25 +296,84 @@ python3 scripts/gpuplan.py --profiles                                     # buil
   (the minimum with `WORLDKIT_PIN_GPUS=0`), capped by CPU cores / 2 (`WORLDKIT_CORES_PER_RENDER`), free RAM /
   RAM per render (4 GB kept, `WORLDKIT_RAM_RESERVE_GB`) and `WORLDKIT_MAX_JOBS`. At least 1, with a warning when
   even one does not fit (and the manifest's `"vram_hints"` advice for the biggest part, e.g. textures).
-- `render_scene.sh --jobs auto` plans after the build: it probes only when more than one render fits, only up to
-  that count, and reuses the last `tune.txt` when it is newer than the build. Look passes never probe.
+- `render_scene.sh --jobs auto` plans the **start** count after the build (no probe); the workers then follow the
+  live load (next section). `tune.txt` keeps one line per run with the plan.
 - Each render is pinned to the card with the most room (`WORLDKIT_GPU_SLOTS=0,1,0` forces it).
 - Parallel shots (auto): up to max(2, GPUs) shots, or as many as the CPU allows on look passes and whenever the GPU
   stays under 30 % (CPU-bound runs). A shot starts only if its renders fit next to the running ones **both** by
   estimate (running shots' renders x their need) **and** by live free VRAM (`nvidia-smi`); otherwise a lighter shot
   further down the queue may start first (heavy pairs with light), else it waits. Unknown shots are built first
-  (background prebuild) to learn their need. Each shot gets about its alone-count / lanes renders.
+  (background prebuild) to learn their need. Each shot starts with about its alone-count / lanes workers; job.py
+  then adds workers to any running shot from the live load.
 - Watchdog: a card above 97 % VRAM for 20 s with several renders gets no new work until it cools down
   (`WORLDKIT_WATCHDOG_PCT`, `WORLDKIT_WATCHDOG_S`).
 
-**Out of GPU memory.** `render_scene.sh` scans the job logs after each pass (Cycles/CUDA/OptiX/HIP messages),
-removes the frames being rendered when it happened and the empty placeholders, drops one render from the card that
-failed and renders only the missing frames again (`OUT/oom.txt`, `REPORT.md`). Still out of memory with one render:
-exit 75 with a clear message (lower texture resolution or samples). In `job.py`, a shot that ran out of memory next
-to other shots is re-queued with one fewer parallel shot; alone, it stops. Every event is listed in `JOB_REPORT.md`.
+**Out of GPU memory: a ladder that never stops the job.**
+1. A worker runs out of memory (Cycles/CUDA/OptiX/HIP messages in its own log, checked after every frame): its
+   frame is removed (it may be black) and re-queued, the card gets one worker less (a cap for the rest of the
+   shot), and the shot's need per worker is raised to that worker's observed peak; the other workers go on.
+   Next to *other shots* (job.py, another shot's memory on the card), the shot ends there instead and job.py runs
+   it again with one parallel shot less (only its missing frames).
+2. Down to a single worker.
+3. A single worker still out of memory on a frame: that frame is retried by a fresh worker with a lighter fallback:
+   Simplify texture limit 2048, then 1024, then 1024 + a quarter of the samples (`worldkit/render.py degrade`; a
+   stricter limit the scene has is kept). Two frames failing at one level move the rest of the shot to the next
+   level (no worker restart per frame). These frames are listed as **degraded** in `REPORT.md` and `JOB_REPORT.md`.
+4. Still out of memory at the last level: the frame is marked **failed**, the shot renders everything else, the job
+   goes on with the next shots, and `JOB_REPORT.md` lists the failed frames with the exact command that re-renders
+   only them (`render_scene.sh ... --frame-list 12,40`). Shot exit code 75.
+
+Every event goes to `OUT/oom.txt` (all runs), `REPORT.md` (this run) and `JOB_REPORT.md`. A floor (VRAM / renders
+that did not fit) is kept in `vram_history.json` for the next plan.
+
+**Crashes and hangs.** A worker that dies leaves its claim behind: the controller re-queues the frame at once (the
+claim's process is dead) and starts another worker (`WORLDKIT_WORKER_RETRIES`, 3 per shot). A worker with no log
+output and no finished frame for `WORLDKIT_HANG_S` (900 s; Cycles prints sample progress continuously) is killed
+(GPU hang, a card that disappeared) and its frame re-queued. Frames still missing are listed with the same
+re-render command; the job goes on. A claim from another machine on a shared disk is taken over after
+`WORLDKIT_CLAIM_TIMEOUT_S` (2 h).
+
+**Resume.** Re-running the same command (`job.py`, `render_scene.sh`) skips every frame on disk, removes empty
+placeholders, re-queues claims of dead workers and retries last run's failed frames from the normal level.
 
 **Overrides always win:** `--jobs N`, `--parallel-shots N`, manifest `"jobs"`, `"look_jobs"`, `"parallel_shots"`,
 and every environment cap above. The out-of-memory backoff still applies to explicit counts.
+
+## Frame-level workers (`gpuplan.py` FrameQueue, Governor, ShotRunner)
+The last L4 preview (1 card, 24 GB, 8 cores, 29 GB RAM) showed why a fixed count per shot is wrong: a frame took
+~10 s of which ~3 s on the GPU (frame change 2.5 s, scene sync 4 s, saving 0.5 s), 6 of 11 shots ran with one
+render at 15-20 s per frame and the others with two at ~5 s, while VRAM peaked at ~15 GB of 24. The render step is
+now a controller per shot (`gpuplan.py --render`, run by `render_scene.sh`):
+
+- **Queue.** `OUT/queue/frames.json` lists the frames; a worker claims one with `claim_<frame>` (`O_CREAT|O_EXCL`),
+  renders it (Blender's own animation path for that single frame, so passes, File Output nodes and handlers behave
+  as with `-a`), saves it, appends its timing to `frames.jsonl`, and claims the next. `stop_w<k>` asks worker *k*
+  to leave after its frame. Outputs do not depend on which worker rendered a frame.
+- **Measured, not guessed.** Per-process VRAM (`nvidia-smi --query-compute-apps`, else the card's rise / workers)
+  gives each worker's peak (scene load) and its steady state after the first frame; those replace the estimate or
+  label, which only decide the start count.
+- **Decisions** (`Governor`, standalone in the shot's controller, or in `job.py` across all running shots, which
+  sends `control.json` to the shot): **+1 worker** to the shot with the most frames left per worker when, over the
+  last `WORLDKIT_WORKER_HOLD_S` (15 s) since the last change and the last scene load, the card's *mean* GPU
+  utilisation is under `WORLDKIT_GPU_TARGET_PCT` (85 %), the card has room for the measured peak + its transient
+  spike (loading workers keep the rest of their peak reserved), the CPU is under `WORLDKIT_CPU_HIGH_PCT` (92 %) and
+  would stay under it with one more worker (busy x (n+1)/n), free RAM - 4 GB holds one more worker (measured RSS),
+  no worker is loading, and at least `WORLDKIT_MIN_FRAMES_PER_WORKER` (2) frames are unclaimed. **-1 worker** (it
+  exits after its frame, never the last one) when a card's VRAM goes above VRAM - margin/2, or when the CPU stayed
+  saturated over the window (no growth back past that count for `WORLDKIT_WORKER_COOLDOWN_S`, 4 x hold). At most
+  one change per `WORLDKIT_WORKER_GAP_S` (5 s); starts are staggered by `WORLDKIT_STAGGER_S` (10 s) while a scene
+  loads. Without utilisation readings (no `nvidia-smi`) it never adds. `--jobs N` fixes the count.
+- **Observability.** `gpu_log.csv` gains CPU busy % and RAM per sample; `REPORT.md` gains the per-phase timing
+  (Blender's status lines give scene sync vs path tracing; `render_pre`/`render_post`/`render_write` handlers give
+  frame change, compositor and saving), a CPU-/GPU-bound verdict, steady vs first-frame time, and the workers'
+  timeline (`workers.json`); `JOB_REPORT.md` lists job.py's +1/-1 decisions.
+
+**What to expect on an L4.** Light shots (3-6 GB measured per worker) grow to 3-5 workers until the 8 cores saturate
+(each worker syncs its scene on the CPU); heavy shots (~9.5 GB) stay at 2 by VRAM (2 x 9.5 GB + spike in a 20.7 GB
+budget) and RAM (each worker holds its own host copy of the scene). Throughput is then limited by the CPU work per
+frame: with ~7 s of CPU and ~3 s of GPU per frame, expect roughly 3-4 s per frame on light shots and ~5 s on heavy
+ones, and GPU utilisation well above the 1-9 % mean of that run (which also counted the build time). Short preview
+shots (4 frames) gain little: a worker added after the first frame costs a scene load.
 
 ## Build reuse across look / preview / final (`scripts/buildkey.py`)
 `render.py build` records in `scene.json` what the build depended on (`"build_inputs"`: the scene file, its args,
@@ -335,13 +395,19 @@ Non-render GPU work fills the windows where the GPU idles (scene builds, CPU-bou
                "env": {"X": "1"}, "after": "other_task_id"}]
 ```
 
-or `job.py --queue "<cmd>"` (repeatable, `WORLDKIT_TASK_VRAM_GB`, default 8), or files dropped in
+Commands (and the manifest's `"after"`) may use `{repo}` (the engine root), `{project}` / `{manifest_dir}` (the
+job.json folder) and `{out}` (the mode's output folder), e.g. `"cmd": "bash {repo}/scripts/gen3d.sh {project}/photos
+{out}/models"`; `$VARS` work through the shell. Tasks also come from `job.py --queue "<cmd>"` (repeatable, `WORLDKIT_TASK_VRAM_GB`, default 8), or files dropped in
 `<manifest dir>/queue.d/` while the job runs (`*.json` like above, or `*.sh` with `# vram_gb: N` / `# priority: N`
 lines). A task starts when its card has been under 30 % for 20 s (`WORLDKIT_TASK_IDLE_PCT`, `WORLDKIT_TASK_IDLE_S`),
 fits by estimate and live VRAM, **and** leaves room for the next shot's planned renders (renders always come
 first). Tasks run to completion on one card, log to `OUT/<mode>/tasks/<id>.log`, are retried once after an
 out-of-memory error, and are listed in `JOB_REPORT.md`; at the end of the run the waiting ones run on the free GPU,
 or are reported as not run (too big, failed dependency, no GPU).
+
+Ready-made entries: `worldkit.motionbank.variant_task(...)` (motion variants) and
+`python3 post/musicgen.py task --spec reel.json --task-spec ../reel.json` (an AI music bed for a non-commercial
+video, see pipeline.md "Maqam music").
 
 **What only a GPU run confirms:** the estimate's constants (kernel/path-state size, BVH bytes, OIDN and compositor
 memory) are from Cycles' storage layout, not measured here; the first runs' measured peaks (`REPORT.md`,

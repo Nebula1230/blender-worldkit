@@ -3,9 +3,14 @@
   build   blender -b --python worldkit/render.py -- build SCENE.py OUT QUALITY [scene args...]
           imports SCENE.py, calls its `build(quality, args)` (which returns the bpy Scene, already
           finished: presets, look, camera), then saves OUT/scene.blend + OUT/scene.json.
+  worker  blender -b -y OUT/scene.blend --python worldkit/render.py -- worker --id K --log LOG [--level L]
+          [--scale PCT] [--look]
+          one render worker of the shot's frame queue (scripts/gpuplan.py ShotRunner starts and stops them):
+          re-enables the GPU (a user preference, not saved in the .blend), applies the render-time quality, the
+          look-pass settings and an out-of-memory fallback level, then claims and renders ONE frame at a time
+          (OUT/queue/claim_<frame>, atomic) until none of its level is left or it is asked to stop.
   device  blender -b -y OUT/scene.blend --python worldkit/render.py -s A -e B -a -- device [SCALE]
-          (used by each render job) re-enables the GPU, which is a user preference, not saved
-          in the .blend, and optionally scales the resolution for quick tests.
+          the GPU/quality step alone, before Blender's own -a render (manual use).
 
 A scene module only has to define:
 
@@ -13,9 +18,9 @@ A scene module only has to define:
         ...build the world, call finish.render_preset(scene, quality), finish.look(...)...
         return scene
 
-The saved .blend renders with `use_overwrite=False` + `use_placeholder=True`: every job renders
-the whole frame range and skips frames another job has claimed, so N jobs balance themselves
-and a crashed run resumes where it stopped (render_scene.sh removes empty placeholders first).
+The saved .blend renders with `use_overwrite=False` + `use_placeholder=True` (for a manual `-a` render); the
+workers claim frames in OUT/queue/ instead, so any number of them balance themselves, a worker can join or leave
+a running shot between two frames, and a crashed run resumes where it stopped (frames on disk are skipped).
 """
 import importlib.util
 import json
@@ -528,6 +533,87 @@ def device(scale=None):
         sc.render.resolution_percentage = int(scale)
 
 
+def look_pass(sc):
+    """--look: a fast art-direction pass, applied at render time (after the render quality): ~360x640 (33 % of
+    1080x1920, WORLDKIT_LOOK_SCALE), 16 samples (WORLDKIT_LOOK_SPP) clamped without adaptive stop + OIDN denoiser,
+    no motion blur."""
+    r = sc.render
+    pct = float(os.environ.get("WORLDKIT_LOOK_SCALE", "33"))          # of a 1080x1920 frame
+    r.resolution_percentage = max(5, min(100, round(pct * 1920 / max(r.resolution_x, r.resolution_y))))
+    r.use_motion_blur = False
+    spp = int(os.environ.get("WORLDKIT_LOOK_SPP", "16"))
+    if r.engine == "CYCLES":
+        c = sc.cycles
+        c.samples = spp
+        c.use_adaptive_sampling = False                   # every pixel gets all its samples (no early stop)
+        c.sample_clamp_indirect = 1.0                     # no fireflies (single white pixels) at low sample counts
+        c.use_denoising = True
+        if hasattr(c, "denoiser"):
+            c.denoiser = "OPENIMAGEDENOISE"
+        if hasattr(c, "denoising_input_passes"):
+            c.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+        if hasattr(c, "denoising_prefilter"):
+            c.denoising_prefilter = "ACCURATE"
+    elif hasattr(sc, "eevee"):
+        sc.eevee.taa_render_samples = spp
+    print("LOOK", f"{r.resolution_x * r.resolution_percentage // 100}x{r.resolution_y * r.resolution_percentage // 100}",
+          f"{spp} spp, denoised, no motion blur", flush=True)
+
+
+def degrade(sc, level):
+    """Out-of-memory fallback (scripts/gpuplan.py DEGRADE): 1 = Simplify texture limit 2048, 2 = 1024, 3 = 1024 and a
+    quarter of the samples. Never loosens a stricter limit the scene already has."""
+    if level <= 0:
+        return
+    r = sc.render
+    want = 2048 if level == 1 else 1024
+    if sc.render.engine == "CYCLES":
+        c = sc.cycles
+        cur = getattr(c, "texture_limit_render", "OFF")
+        if not r.use_simplify or cur == "OFF" or int(cur) > want:
+            c.texture_limit_render = str(want)
+        if level >= 3:
+            c.samples = max(1, c.samples // 4)
+    r.use_simplify = True
+    print("DEGRADE", level, f"texture limit {want}" + (", 1/4 samples" if level >= 3 else ""), flush=True)
+
+
+def worker(argv):
+    """One render worker: one frame at a time from the shot's queue (scripts/gpuplan.py worker_loop)."""
+    def opt(name, default=None):
+        return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else default
+    k, log, level = int(opt("--id", "0")), opt("--log"), int(opt("--level", "0"))
+    device(opt("--scale"))
+    sc = bpy.context.scene
+    if "--look" in argv:
+        look_pass(sc)
+    degrade(sc, level)
+    r = sc.render
+    r.use_overwrite, r.use_placeholder = True, False      # the queue's claims replace Blender's placeholders
+    marks = {}
+
+    def mark(name):
+        def h(*_a):
+            marks[name] = time.time()
+        return h
+    for name in ("pre", "post", "write"):                  # render_pre / render_post / render_write timestamps
+        getattr(bpy.app.handlers, f"render_{name}").append(mark(name))
+
+    def render(f):
+        marks.clear()
+        sc.frame_start = sc.frame_end = f                  # Blender's own animation path (as -a), for this frame
+        sc.frame_step = 1
+        bpy.ops.render.render(animation=True)
+        return dict(marks)
+    sys.path.insert(0, os.path.join(REPO, "scripts"))
+    import gpuplan
+    out = os.path.dirname(os.path.abspath(bpy.data.filepath))
+    rc = gpuplan.worker_loop(out, k, render, log, level)
+    sys.stdout.flush()
+    gpuplan._flush_c()
+    os._exit(rc)
+
+
 if __name__ == "__main__":
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     if argv and argv[0] == "build":
@@ -539,8 +625,18 @@ if __name__ == "__main__":
             print("BUILD FAILED", flush=True)
             sys.stdout.flush()
             os._exit(1)
+    elif argv and argv[0] == "worker":
+        try:
+            worker(argv[1:])
+        except BaseException:                      # a script error must not look like a finished worker
+            import traceback
+            traceback.print_exc()
+            print("WORKER FAILED", flush=True)
+            sys.stdout.flush()
+            os._exit(1)
     elif argv and argv[0] == "device":
         # Blender runs this script where --python appears, then its own -s/-e/-a flags
         device(argv[1] if len(argv) > 1 and argv[1].isdigit() else None)
     else:
-        raise SystemExit("usage: render.py -- build SCENE.py OUT QUALITY [args] | device [SCALE]")
+        raise SystemExit("usage: render.py -- build SCENE.py OUT QUALITY [args] | worker --id K --log LOG [--level L] "
+                         "[--scale PCT] [--look] | device [SCALE]")
