@@ -121,7 +121,7 @@ class Cut:
             sys.exit(subprocess.run([py, os.path.abspath(__file__), "voice", "--spec", self.S.path], env=env).returncode)
         S, V = self.S, merged(VOICE, self.S.voice)
         tl = S.timeline()
-        synth = self.tts(V)
+        synth = self.narrated(self.tts(V), V.get("narrator"))
         vd = S.o("voice")
         os.makedirs(vd, exist_ok=True)
         s0, s1, ds = V["speed"]
@@ -264,6 +264,39 @@ class Cut:
                     out.append(np.zeros(int(ep * sr), np.float32))
             return (out[0] if len(out) == 1 else np.concatenate(out)), sr
         return kk
+
+    # documentary narrator treatment, per line after the TTS: slightly lower pitch (formant-free shift kept small),
+    # body, presence, no harshness, gentle compression; dry (no reverb). A preset name or a dict of the same keys.
+    NARRATOR = {
+        "documentary": {"pitch": -1.0, "low": 2.5, "presence": 1.5, "harsh": -3.0, "comp": 2.5},
+        "documentary_deep": {"pitch": -2.0, "low": 3.0, "presence": 1.0, "harsh": -3.0, "comp": 3.0},
+        "clean": {"pitch": 0.0, "low": 1.0, "presence": 1.0, "harsh": -2.0, "comp": 2.0},
+    }
+
+    def narrated(self, synth, cfg):
+        if not cfg:
+            return synth
+        c = dict(self.NARRATOR.get(cfg, {})) if isinstance(cfg, str) else dict(cfg)
+        if not c:
+            sys.exit(f"voice.narrator: unknown preset {cfg!r} (presets: {', '.join(self.NARRATOR)})")
+        import numpy as np
+
+        def run(text, speed, o):
+            a, sr = synth(text, speed, o)
+            k = 2 ** (c.get("pitch", 0.0) / 12.0)
+            af = []
+            if abs(k - 1) > 1e-3:                                     # pitch without changing the duration
+                af += [f"asetrate={int(sr * k)}", f"aresample={sr}", f"atempo={1 / k:.6f}"]
+            af += ["highpass=f=60", f"equalizer=f=150:t=q:w=1.0:g={c.get('low', 0)}",
+                   f"equalizer=f=3200:t=q:w=1.2:g={c.get('presence', 0)}",
+                   f"equalizer=f=7500:t=q:w=1.5:g={c.get('harsh', 0)}"]
+            if c.get("comp"):
+                af.append(f"acompressor=threshold=-20dB:ratio={c['comp']}:attack=8:release=160:makeup=1.5")
+            raw = subprocess.run([self.FF, "-v", "error", "-f", "f32le", "-ar", str(sr), "-ac", "1", "-i", "-", "-af",
+                                  ",".join(af), "-f", "f32le", "-"], input=a.astype(np.float32).tobytes(),
+                                 capture_output=True, check=True).stdout
+            return np.frombuffer(raw, np.float32).copy(), sr
+        return run
 
     def atempo(self, a, sr, speed):
         import numpy as np

@@ -31,7 +31,7 @@ ROOT = os.environ.get("WORLDKIT_LIBRARY", os.path.join(ENGINE, "data", "library"
 # unit kinds (the smallest reusable pieces) and recipe kinds (compositions of units)
 UNITS = ("body", "head", "hair", "garment", "prop", "material", "texture", "motion", "face", "rig", "model",
          "creature", "decal", "strokes", "sky", "lightrig", "camera_move", "terrain", "vegetation", "volume",
-         "sound", "music_layer", "overlay", "realism_preset", "grade")
+         "sound", "music_layer", "overlay", "realism_preset", "grade", "voice")
 RECIPES = ("character", "crowd_role", "set", "world", "shot_template")
 KINDS = UNITS + RECIPES
 
