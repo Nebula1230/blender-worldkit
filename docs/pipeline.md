@@ -33,7 +33,7 @@ cd post/overlay && npm install    # puppeteer-core 23.11.1 + @fontsource/inter 5
 |---|---|---|---|
 | timeline | `reelcut.py timeline` | `timeline.json`: shot starts, voice slots, per-frame shot/local time/text/label | shots, segments, fps, voice gap change |
 | voice | `reelcut.py voice` | `voice/line_##.wav`, `voice_lines.json`, `voice_track.wav` | voice lines/slots or `voice` change |
-| music | `music.py` | `music_pad.wav` | shot starts or `music` change |
+| music | `music.py` | `music_pad.wav`, `music_check.json` (+ `music_stems/` with `--stems`) | shot starts, `music`, `voice_lines.json` or `music_ai/*.wav` change |
 | measure | `reelpost.py measure` | `grade.json` | only when missing (it keeps hand edits); `--force measure` |
 | render | `reelpost.py render --step N --size W×H` | `graded/<seg>.mp4` | per segment: its frames, `grade.json`, step, size |
 | tracks | `reelcut.py tracks GPU_OUT` | `tracks/<seg>.json` | any `tracks.json` changes |
@@ -100,6 +100,72 @@ Recorded CC0 samples join the synthesis as `sample` layers (sounds from the `sou
 
 They use their own random stream, so adding one leaves the synthesised layers bit-identical. Their credits go to `SOUND_CREDITS.md`.
 
+##### Maqam music: regional / period scores (`post/maqam.py`, `post/musicinst.py`, `post/musicstyles.py`)
+
+A score need not be chords. Modal layers play melodies in a **maqam** over a drone, on Arabic/Egyptian rhythms:
+
+```jsonc
+"music": {
+  "style": "ancient_egypt",                         // preset: tempo, maqam, layers, curves, master, sources, ai_bed
+  "bpm": 120, "seed": 11,
+  "maqam": {"tonic": 62, "name": "hijaz", "changes": [["quarry", "bayati"], ["today", "saba"]]},
+  "silences": [["land-0.35", "land+0.02"]],
+  "curves": {"ney": [[0, 1], ["end", 0]], "drums": [...]},       // a spec curve replaces the style's curve
+  "layers": [                                                     // same "id" = override the style's layer
+    {"id": "ney", "type": "ney", "sections": [{"from": "quarry+0.6", "to": "nile.end", "mode": "taqsim", "maqam": "bayati"},
+                                              {"from": "white", "to": "today", "mode": "sustain", "maqam": "rast"}]},
+    {"id": "oud", "off": true},                                   // remove a style layer
+    {"type": "hit", "at": "capstone"}]                            // new layers are appended
+}
+```
+
+- **Scales** (`maqam.MAQAMAT`, cents above the tonic, so any tuning): rast, bayati, saba, hijaz, nahawand, kurd, ajam, with descending forms (Rast and Nahawand use B flat going down), the ghammaz (second resting degree), and Saba's diminished octave. Degrees are integers. Quarter tones are fractional MIDI (`maqam.midi("bayati", 62, 1)` = 63.5). `maqam` (score-wide, `changes` modulate on the edit) or per layer/section.
+- **Rhythms** (`maqam.IQAAT`): maqsum, baladi, saidi, masmoudi (kabir, 8 beats), wahda, malfuf, pulse. Strokes are D (doum), T (tek), k (ka), S (slap). `ornaments` adds ka in empty slots, growing with the layer's curve. Fills: `roll`, `triplet` or `doum_run`.
+- **Melody generators**: `taqsim` is an improvisation's arc (low jins first, then rising to the ghammaz and the octave, phrases ending on resting degrees). Every line ends on the tonic (qafla, guaranteed). `sustain` holds long resting notes. `riff` is the oud's ostinato locked to an iqa' (doums on the low tonic, teks walking a motif). `scale` walks the scale up and down (ear test). All are seeded with `random.Random`, pure Python and tested.
+
+| Layer | What | Main keys (defaults in `music.py` `LAYER`) |
+|---|---|---|
+| `ney` | breathy reed flute. Noise-excited partials, chiff, glides, delayed vibrato. Turns, graces and mordents only in the narration's gaps | `mode` taqsim / sustain / scale, `sections`, `maqam`, `octave`, `lo`/`hi`, `density`, `rest`, `ornaments`, `in_gaps`, `voice_duck`, `timbre` (musicinst `NEY`) |
+| `oud` | Karplus-Strong double course (detuned pair) through a wooden-body IR. Risha tremolo | `mode` riff / phrases, `rhythm`, `motif_len`, `change`, `tremolo` (Hz), `tremolo_min`, `ring`, `body` |
+| `darbuka` | goblet drum. Membrane modes with a pitch drop, skin noise | `rhythm`, `patterns: [[time, name]]`, `ornaments`, `fills` (`"cuts"`, `"gaps"` = a fill inside each gap of the narration, or times), `fill_beats`, `fill_kind`, `accents`, `sync: "cuts"` (the cycle restarts on each cut), `humanize` |
+| `frame_drum` | bendir. Deep doum with snare buzz | as darbuka (default `wahda`) |
+| `sistrum` | metal jingles: inharmonic partials, several impacts per shake | `hits: [[beat, level]]` per bar, `accents` (times or `"cuts"`), `rolls: [[from, to]]`, `roll_rate` |
+| `drone` + `timbre: "arghul"` | double-reed drone: buzzy wavetable with formants, two beating pipes, circular breathing | `rel: [[semitones from the tonic, weight]]`, `reed` |
+| `bed` | an audio file under the score, e.g. the AI bed (below) | `file` (`{out}` = OUT), `at`, `fade_in`/`fade_out`. The licence comes from `<file>.json`. A non-commercial file plays only with `WORLDKIT_ALLOW_NONCOMMERCIAL=1` |
+
+- **Narration-aware** (from `OUT/voice_lines.json`: each line's real phrase times):
+  - `voice_duck` (0–1) lowers a layer while the voice speaks, before the mix's side-chain duck.
+  - Ornaments and drum fills (`fills: "gaps"`) go into the gaps. A fill on a cut that falls under the voice shrinks to a two-note pickup.
+  - The pipeline re-runs `music` when the voice lines change.
+- **Recordings (CC0) or synthesis**: `"samples": {"sound": "<library name>"}` on a ney / oud / darbuka / frame_drum / sistrum layer uses the sound library's recordings when they exist:
+  - Drum hits are sorted into doum / tek / ka by spectral centroid (or `"map": {"D": regex, ...}`).
+  - Melodic notes are re-pitched from the nearest recording. The root comes from the file name, else `root`, else the measured pitch.
+  - Otherwise the layer synthesises and prints why. The build never depends on a download.
+  - The style's `sources` (VCSL darbuka / frame drum on GitHub; Freesound CC0 `ney flute` / `oud single note`, which need the Freesound key) are fetched by `sfx.py fetch` together with `sound.sources`.
+- **Credits**: every synthesised instrument, CC0 recording and bed is listed in `credits_music.json` → `SOUND_CREDITS.md`.
+- **Styles** (`musicstyles.STYLES`, data only): `ancient_egypt` = arghul drone, ney taqsim, oud riff, darbuka maqsum (VCSL CC0 strokes), frame drum wahda, sistrum, master low-pass 9 kHz, `ai_bed` prompt. A new period is a new entry.
+- **Master**:
+  - Two-pass loudnorm (`master.two_pass`, default on). Single-pass dynamic mode missed the −24 LUFS target by 1–2 LU on a 72 s score.
+  - `silences` are also gated after the reverb (per sample, before loudnorm), so a pre-line silence stays silent instead of carrying the reverb tail.
+  - Both change the output of older specs slightly. Their layers themselves stay bit-identical (`tests/fixtures/music_legacy.json`).
+- **Commands**:
+  - `music.py --stems` writes each layer alone to `OUT/music_stems/`. `--library` saves them as `music_layer/<reel>_<layer>` units.
+  - `music.py demos [--library]` → `OUT/music_demos/`: scales of every maqam, ney taqsim / sustain, oud riff / tremolo, darbuka rhythms (synthesised and recorded), frame drum, sistrum, arghul, the style ensemble. `--library` adds `music_layer/demo_*` units and synthesised one-shots as `sound/*_synth` units.
+- **Check** (printed after every render, `OUT/music_check.json`; `music.py check` alone):
+  - integrated loudness against the target, true and sample peak, duration against the timeline;
+  - RMS inside each silence (must be < −50 dBFS);
+  - dry music level under the voice against its gaps, and how many busy events (fills, ornaments) fall in the gaps.
+
+**AI bed** (`post/musicgen.py`, GPU, **non-commercial projects only**):
+- What it does: generates a texture from `music.ai_bed.prompt` over the reel's length. Stable Audio Open 1.0 generates up to 47 s per chunk and MusicGen 30 s; the chunks are crossfaded. Output: `OUT/music_ai/bed.wav` + a licence sidecar.
+- How it is used: a `bed` layer mixes it under the structural layers.
+- Licence switch: without `WORLDKIT_ALLOW_NONCOMMERCIAL=1` it exits before loading a model.
+- Setup: `scripts/gpu_cloud_setup.sh --with-musicgen` installs both backends. Stable Audio Open is gated on Hugging Face: accept its licence and set `HF_TOKEN`.
+- `musicgen.py plan` shows the chunking.
+- `musicgen.py task --task-spec ../reel.json` prints the `job.py` `gpu_tasks` entry, so the bed is made in idle GPU windows while shots render:
+  `{"id": "music_ai_bed", "cmd": "WORLDKIT_ALLOW_NONCOMMERCIAL=1 python3 \"${WORLDKIT_REPO:-…}\"/post/musicgen.py --spec ../reel.json --backend stable-audio", "vram_gb": 10, "priority": 2, "env": {"WORLDKIT_ALLOW_NONCOMMERCIAL": "1"}}`.
+- Then re-run `pipeline.py --only music,final`.
+
 #### `sound`
 
 ```jsonc
@@ -156,3 +222,27 @@ They use their own random stream, so adding one leaves the synthesised layers bi
 `engineering-reels/pyramid/reel.json` is `shots_gpu.json` plus what `overlay_gpu.html` and `music_build.py` hard-code. Against the pyramid's own scripts: identical `timeline.json` (starts, voice slots, frames, segments), bit-identical voice lines and `voice_track.wav` and bit-identical `music_pad.wav` (same ffmpeg build), and pixel-identical overlay frames at 2, 8, 15, 22, 30, 39, 45, 53, 60, 70 s. Across 309 frames, 270 are identical; the rest differ by 8–227 px around the route map's moving dot. Chrome's antialiasing there depends on which frame was drawn before, and two runs of the original script differ by the same amount.
 
 Sound, on placeholder frames: the full 72 s mix (Kokoro voice with prosody, 12-layer score including 4 CC0 VCSL sample layers, 48 sound events from 22 sources) measured voice −14.0 LUFS (true peak −1.5 dBTP), final mix −14.2 LUFS, LRA 3.2 LU, true peak −2.0 dBTP, no clipped samples. All 37 cue onsets came through the mix chain within 5.0 ms (click test, the AAC offset). With the prosody and sample layers removed, voice and music are still bit-identical to the original scripts.
+
+## Preflight: GO / NO-GO before spending GPU time
+
+One command checks that a video is correctly configured before it goes to the GPU, and writes a report:
+
+```bash
+python3 scripts/preflight.py path/to/job.json [--spec reel.json] [--target laptop|gpu] [--build [A,B]] \
+                             [--out PREFLIGHT.md] [--tests] [--hw L4|A100-80|profile.json] [--use personal|commercial]
+```
+
+Exit code 0 = **GO** (no FAIL), 1 = **NO-GO**. `PREFLIGHT.md` + `preflight.json` go to `<job out>/` (`--out` elsewhere); every check is a row with PASS / WARN / FAIL / SKIP, the reason and the fix, blockers listed first. Pure Python, no numpy; Blender runs only for `--build` and the target's Blender/GPU checks. The reel spec defaults to `reel.json` next to the job or in its parent folder.
+
+| Section | What it checks (through the engine's own schemas and validators) |
+|---|---|
+| engine | `--tests`: the pytest suite passes (~90 s; skipped otherwise) |
+| job | manifest keys, shots (id, scene exists and defines `build`, args, `frames` "A-B"), quality presets in `worldkit/finish.py` `PRESETS`, `vram_gb` / `weight` sane and consistent, every/jobs values; **frames vs timing**: each shot's frames = `round(t0·fps)`–`round(t1·fps)−1` of its span, from the scene's `SPANS` (read by AST, `SPANS = ST.SPANS` followed into the module, never imported), else a compiled `video.resolved.json`, else the reel's segments (off by 1–2 frames = WARN); scene `SPANS` vs reel segments; `after` placeholders (`{out}`, `{repo}` only); `gpu_tasks` and `queue.d/` (cmd, scripts exist, `after` ids, `{repo}` only where `job.py` fills it); `results`; the `bundle` section (patterns match, folders exist) |
+| plan | `scripts/gpuplan.py` plan for the target machine (`--hw`; default the L4 profile, or this machine's GPUs with `--target gpu`): a shot that does not fit one render per card FAILS, unknown memory WARNS; gpu_tasks that never fit a card |
+| reel | top-level sections vs `worldkit/spec/validate.py` `POST_KEYS`; overlay / sound / music fragments through `validate._post` (unknown component or layer type = FAIL, open-schema parameter mismatches = WARN); shots ↔ segments ↔ job shots (a segment no job shot renders = FAIL); **voice lines**: words per second of each line's slot (`reelcut.py` slots: next line − `gap`), WARN above 2.8, FAIL when even a fast narrator (3.5 words/s at speed 1.0, plus `ellipsis_pause`s) at the voice's max speed overflows the slot; the last voice run's real durations are shown when `out_dir` has them; voice engine, `narrator` preset, top-level `narrator`/`voice` mappings; `music` by `post/music.py`'s own schema (style, layer types and keys, curves, every time expression, chords, maqam and rhythm names, sample sounds have files or a generator, beds, reverb IR); sound cues (times, sources); `realism` by `post/realism.py validate()`, its shots are job shots, its model vs the card; `continuity` sequences / reference are job shots, classes exist (`worldkit/passes.py`), class pass on; overlay `src` files, `show.shots`, show times, fonts and `post/overlay/node_modules` |
+| video | `video.yaml` (job `source`, or next to the job / spec): `scripts/video.py check` |
+| bundle | `scripts/make_bundle.py` file list vs what the shots reference: the manifest, the scene modules and their import closure (sys.path folders the modules add, re-scanned until stable), data files and folders their code names (`os.path.join` / literal paths over module constants), versioned caches (`agents_v7.blend`: the version a `VERSION` constant names, else the newest; an older one shipped = FAIL, none = WARN, rebuilt on the GPU), gpu_task inputs, a chatterbox reference voice; imports under an `if` or `try/except ImportError` (and their data) only WARN; licences of what ships (`info.json` / `<file>.json` sidecars, `worldkit/registry.py` `licence_class`) vs `assets.use` (non-commercial or unknown under commercial = FAIL, CC-BY = WARN for the credit line), licensed-looking files (`external/`, `mixamo/`, `.fbx`) need `bundle.private` |
+| tools | Blender found and 4.5 LTS; Cycles OPTIX/CUDA device (`--target gpu`); ffmpeg; Kokoro model files + the voice in `voices-v1.0.bin`, the voice Python's modules, chatterbox reference (file or library unit); the tool envs the job needs (gpu_task scripts → gen3d / unirig / gvhmr / kimodo / mediapipe, realism → ComfyUI + Wan weights, `sound.foley` → MMAudio): a **parked** env FAILS with `bash scripts/studio_files.sh unpark NAME` (laptop target: SKIP, they live on the GPU machine); disk for final + preview frames (preset resolution × frames, +60 % with `WORLDKIT_PASSES=1`) and for the bundle |
+| build | `--build [A,B]` (all shots by default): headless CPU build (`scripts/blender_slot.sh` on the laptop, directly with `--target gpu`) into `<job out>/preflight/<shot>/`, then `sceneqa.json` (+ `worldqa.json` / `peopleqa.json`): `missing_image`, `camera_inside`, `floating`, `sunk`, `buried`, `subject_cut` are blockers (`WORLDKIT_PREFLIGHT_BLOCKERS=a,b` overrides), the rest WARN; lookdev "not evaluable" materials; share of objects classed `other` (> 20 % WARN, > 50 % FAIL); `fingerprint.json` vs `<job dir>/baseline/<shot>.json` (`WORLDKIT_PREFLIGHT_BASELINE`); the build's VRAM estimate (× 1.15) vs the card budget and vs the shot's label |
+
+`assets.use` comes from `--use`, else reel `assets.use`, else `video.resolved.json`, else `personal` when the job sets `WORLDKIT_ALLOW_NONCOMMERCIAL=1` (env or a gpu_task), else commercial. Run it on the laptop before `make_bundle.py`, then on the GPU machine with `--target gpu` before `job.py`.

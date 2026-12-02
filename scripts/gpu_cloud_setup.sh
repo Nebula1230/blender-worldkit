@@ -2,7 +2,7 @@
 # Set up blender-worldkit on a rented Linux GPU machine (Vast.ai / RunPod / any Ubuntu + NVIDIA).
 #
 #   scripts/gpu_cloud_setup.sh [--all] [--with-comfyui] [--with-wan] [--with-wan-14b] [--with-wan-14b-fp8]
-#                              [--with-mmaudio] [--with-trellis] [--skip-apt]
+#                              [--with-mmaudio] [--with-musicgen] [--with-trellis] [--skip-apt]
 #
 #   (no flag)        system libs, Blender 4.5 LTS, extensions, MakeHuman packs, CMU clips,
 #                    RIFE, ffmpeg, Cycles GPU check                                (~1 GB)
@@ -14,6 +14,9 @@
 #                    pre-quantised file instead of the fp16 one                     (~35 GB / ~18 GB)
 #                    post/realism.py runs the automated pass (docs/gpu.md "AI realism pass")
 #   --with-mmaudio   MMAudio (video-to-audio foley, ~6 GB VRAM), own Python env
+#   --with-musicgen  AI music beds for NON-COMMERCIAL videos (post/musicgen.py): Stable Audio Open 1.0
+#                    (stable-audio-tools; HF model gated: accept its licence, set HF_TOKEN) and MusicGen
+#                    (audiocraft, CC-BY-NC weights), own Python envs StableAudio / MusicGen  (~8 GB)
 #   --with-trellis   TRELLIS.2 image-to-3D (needs >= 24 GB VRAM, conda, CUDA toolkit 12.4)
 #   --all            comfyui + wan + mmaudio (+ trellis when the GPU has >= 24 GB)
 #
@@ -25,7 +28,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
 # shellcheck source=lib/pyenv.sh
 source "$REPO/scripts/lib/pyenv.sh"
-COMFY=0; WAN=0; WAN14=0; WAN14FP8=0; MMAUDIO=0; TRELLIS=0; SKIP_APT=0
+COMFY=0; WAN=0; WAN14=0; WAN14FP8=0; MMAUDIO=0; MUSICGEN=0; TRELLIS=0; SKIP_APT=0
 for a in "$@"; do
   case "$a" in
     --all) COMFY=1; WAN=1; MMAUDIO=1; TRELLIS=auto;;
@@ -34,9 +37,10 @@ for a in "$@"; do
     --with-wan-14b) COMFY=1; WAN=1; WAN14=1;;
     --with-wan-14b-fp8) COMFY=1; WAN=1; WAN14FP8=1;;
     --with-mmaudio) MMAUDIO=1;;
+    --with-musicgen) MUSICGEN=1;;
     --with-trellis) TRELLIS=1;;
     --skip-apt) SKIP_APT=1;;
-    -h|--help) sed -n 2,23p "$0"; exit 0;;
+    -h|--help) sed -n 2,26p "$0"; exit 0;;
     *) echo "unknown option $a"; exit 2;;
   esac
 done
@@ -146,6 +150,24 @@ if [[ $MMAUDIO == 1 ]]; then
     env_done MMAudio
   fi
   echo "MMAudio: $M  (weights download on first run; post/foley.sh wraps it)"
+fi
+
+# ------------------------------------------------------------------ AI music beds (non-commercial only)
+if [[ $MUSICGEN == 1 ]]; then
+  say "AI music beds: Stable Audio Open 1.0 + MusicGen (non-commercial use; post/musicgen.py)"
+  make_env StableAudio 3.10-3.11 torch torchaudio --index-url "$(torch_index)"
+  if [[ $WK_ENV_FRESH == 1 ]]; then
+    env_pip StableAudio stable-audio-tools einops soundfile
+    env_done StableAudio
+  fi
+  make_env MusicGen 3.10-3.11 torch torchaudio --index-url "$(torch_index)"
+  if [[ $WK_ENV_FRESH == 1 ]]; then
+    env_pip MusicGen audiocraft soundfile
+    env_done MusicGen
+  fi
+  echo "StableAudio / MusicGen envs ready (weights download on first run; Stable Audio Open needs HF_TOKEN"
+  echo "after accepting https://huggingface.co/stabilityai/stable-audio-open-1.0). Run with"
+  echo "WORLDKIT_ALLOW_NONCOMMERCIAL=1 python3 post/musicgen.py --spec reel.json"
 fi
 
 # ------------------------------------------------------------------ TRELLIS.2

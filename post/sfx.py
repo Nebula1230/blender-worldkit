@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sound effects for a reel, from the spec's "sound" section: CC0 library + providers + procedural fallback.
 
-    sfx.py fetch    [--spec reel.json]              download the spec's sources into the library (CC0 / PD only)
+    sfx.py fetch    [--spec reel.json]              download the spec's sources (sound + music) into the library (CC0 / PD only)
     sfx.py search   commons|freesound QUERY [-n 20]  list CC0/PD candidates (title, licence, duration)
     sfx.py render   [--spec reel.json]              -> OUT/sfx_stem.wav, OUT/sfx_cues.json, OUT/SOUND_CREDITS.md
     sfx.py foley    [--spec ...] [--film F] [--force]  optional AI ambience beds (MMAudio via post/foley.py, GPU)
@@ -228,9 +228,18 @@ def missing_key():
           "  ~/.config/worldkit/freesound_token and run `chmod 600 ~/.config/worldkit/freesound_token`.")
 
 
+def fetch_sources(S):
+    """Sound-library entries to fetch: the spec's sound.sources plus the music section's (and its style's) sources,
+    which sample-backed music layers use (sound.sources wins on a shared name)."""
+    import musicstyles
+    srcs = dict(musicstyles.expand(S.d.get("music") or {}).get("sources") or {})
+    srcs.update(S.d.get("sound", {}).get("sources", {}))
+    return srcs
+
+
 def cmd_fetch(S):
     lib = library_dir(S)
-    srcs = S.d.get("sound", {}).get("sources", {})
+    srcs = fetch_sources(S)
     for name, src in srcs.items():
         dest = os.path.join(lib, name)
         for prov, cls in PROVIDERS.items():
@@ -357,7 +366,7 @@ def rnd(rng, v, default=0.0):
 class Cues:
     def __init__(self, S, tl, lib):
         self.S, self.tl, self.lib = S, tl, lib
-        self.at = clock(tl)
+        self.at = clock(tl, S.voice_lines())
         self.sec = S.d.get("sound", {})
         self.N = int(round(tl["total"] * SR))
         self.sil = [(self.at(a), self.at(b)) for a, b in self.sec.get("silences", [])]
@@ -527,7 +536,7 @@ def cmd_foley(S, film, force):
     if not os.path.exists(film):
         print(f"foley: skipped, no film at {film} (run reelcut.py edit first)")
         return 0
-    at = clock(S.timeline())
+    at = clock(S.timeline(), S.voice_lines())
     ff = S.ffmpeg()
     os.makedirs(S.o("foley"), exist_ok=True)
     work = tempfile.mkdtemp(prefix="foley_", dir=S.out)

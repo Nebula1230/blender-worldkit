@@ -10,6 +10,7 @@ Time expressions (anywhere the spec gives a time on the reel's clock):
     12.5            seconds from the start of the reel
     "nile"          start of shot "nile"           "nile.end"   its end (start + dur)
     "land-0.35"     0.35 s before shot "land"      "end-2.5"    2.5 s before the end of the reel
+    "land.say-0.3"  0.3 s before the land line's words actually start (OUT/voice_lines.json: J-cut flow included)
     "land-0.35-0.05" offsets chain left to right
 """
 import json
@@ -83,6 +84,14 @@ class Spec:
         return (os.environ.get("WORLDKIT_FFMPEG") or self.rel(self.tools.get("ffmpeg")) or self.find_tool("ffmpeg", "ffmpeg")
                 or shutil.which("ffmpeg") or sys.exit("ffmpeg not found: set WORLDKIT_FFMPEG / WORLDKIT_TOOLS or tools.dir"))
 
+    def voice_lines(self):
+        """OUT/voice_lines.json ([start, duration, file, ...] per line, real starts after the voice flow) or None."""
+        p = self.o("voice_lines.json")
+        try:
+            return json.load(open(p)) if os.path.exists(p) else None
+        except ValueError:
+            return None
+
     def voices_dir(self):
         """Kokoro model folder: $REEL_VOICES, tools.voices, <tool dir>/voices."""
         for c in (os.environ.get("REEL_VOICES"), self.rel(self.tools.get("voices")), self.find_tool("voices")):
@@ -109,12 +118,13 @@ class Spec:
 
 
 # ---------------------------------------------------------------------- time expressions
-_T = re.compile(r"^\s*([A-Za-z_][\w]*)(\.end)?((?:\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))*)\s*$")
+_T = re.compile(r"^\s*([A-Za-z_][\w]*)(\.end|\.say)?((?:\s*[+-]\s*(?:\d+(?:\.\d*)?|\.\d+))*)\s*$")
 _OFF = re.compile(r"([+-])\s*(\d+(?:\.\d*)?|\.\d+)")
 
 
-def when(x, starts, durs=None, total=None):
-    """Time expression -> seconds (see the module doc)."""
+def when(x, starts, durs=None, total=None, says=None):
+    """Time expression -> seconds (see the module doc). "shot.say": when the shot's voice line actually starts
+    (after the voice step's flow / J-cuts), so a silence or a hit can sit just before the words, wherever they land."""
     if isinstance(x, (int, float)):
         return float(x)
     m = _T.match(str(x))
@@ -125,6 +135,10 @@ def when(x, starts, durs=None, total=None):
         base = total
     elif name == "start":
         base = 0.0
+    elif end == ".say":
+        if not says or name not in says:
+            raise ValueError(f"time expression {x!r}: no voice line for shot {name!r}")
+        base = says[name]
     elif name in starts:
         base = starts[name] + ((durs or {}).get(name, 0.0) if end else 0.0)
     else:
@@ -136,7 +150,16 @@ def when(x, starts, durs=None, total=None):
     return base
 
 
-def clock(tl):
-    """when() bound to a timeline.json."""
+def clock(tl, voice_lines=None):
+    """when() bound to a timeline.json (and OUT/voice_lines.json for "shot.say": the lines' real starts; without
+    it, the timeline's planned starts)."""
     durs = {s["id"]: s["dur"] for s in tl["shots"]}
-    return lambda x: when(x, tl["starts"], durs, tl["total"])
+    says = {}
+    planned = [v for v in tl.get("voice", [])]
+    for k, v in enumerate(planned):
+        shot = v[3] if len(v) > 3 else None
+        if shot:
+            says.setdefault(shot, float(v[0]))
+            if voice_lines and k < len(voice_lines):
+                says[shot] = float(voice_lines[k][0])
+    return lambda x: when(x, tl["starts"], durs, tl["total"], says)

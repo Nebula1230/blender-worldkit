@@ -83,18 +83,21 @@ _overlay("end_card", "The closing card: title (HTML) and a sub line.",
          {"title": P("str", None), "sub": P("str", None)}, {"title": "Follow for part 2", "sub": "Sources in the comments"})
 
 
-def _music(name, doc, params, example):
+def _music(name, doc, params, example, licence=None):
     def frag(ctx=None, **kw):
         return kw
     frag.__qualname__ = f"music_{name}"
     register(f"music.{name}", kind="post", strict=False, cost="post",
-             licence="procedural" if name != "sample" else "CC0 (sample library: VCSL)", doc=doc,
-             params={**params, "curve": P("any", None), "level": P("float", None)}, example=example)(frag)
+             licence=licence or ("procedural" if name != "sample" else "CC0 (sample library: VCSL)"), doc=doc,
+             params={**params, "curve": P("any", None), "level": P("float", None), "id": P("str", None),
+                     "about": P("str", None)}, example=example)(frag)
 
 
 _music("pad", "A sustained chord pad (crossfaded at chord changes).",
        {"partials": P("any", None), "detune": P("any", None), "lfo": P("any", None), "xfade": P("float", None)}, {"level": 0.5})
-_music("drone", "A drone on given notes.", {"curve_scale": P("float", None), "notes": P("list", None)},
+_music("drone", "A drone on given notes (sine, or an arghul-like double reed: timbre 'arghul').",
+       {"curve_scale": P("float", None), "notes": P("list", None), "timbre": P("str", None, choices=("sine", "arghul")),
+        "rel": P("list", None), "reed": P("dict", None), "voice_duck": P("float", None)},
        {"notes": [[38, 1.0, 0.0]]})
 _music("arp", "An arpeggio over the chord's arp notes.",
        {"pattern": P("list", None), "step": P("float", None), "accents": P("any", None), "pan": P("any", None),
@@ -115,3 +118,31 @@ _music("sample", "Recorded CC0 samples as hits, re-pitched notes or loops (sound
         "notes": P("str", None), "pattern": P("list", None), "step": P("float", None), "octave": P("int", None),
         "pitch_jitter": P("float", None), "gain_jitter": P("float", None), "spread": P("float", None),
         "from": P(T, None), "to": P(T, None), "xfade": P("float", None)}, {"mode": "loop", "sound": "harp"})
+
+# maqam layers (post/maqam.py phrases and rhythms, post/musicinst.py voices); see docs/pipeline.md "music"
+_MEL = {"from": P(T, None), "to": P(T, None), "sections": P("list", None), "maqam": P("str", None),
+        "mode": P("str", None), "octave": P("int", None), "lo": P("int", None), "hi": P("int", None),
+        "density": P("float", None), "rest": P("list", None), "ornaments": P("float", None), "in_gaps": P("bool", None),
+        "voice_duck": P("float", None), "pan": P("float", None), "samples": P("dict", None)}
+_DRM = {"from": P(T, None), "to": P(T, None), "rhythm": P("str", None), "patterns": P("list", None),
+        "ornaments": P("float", None), "fills": P("any", None), "fill_beats": P("float", None),
+        "fill_kind": P("str", None, choices=("roll", "triplet", "doum_run")), "fills_in_gaps": P("bool", None),
+        "accents": P("any", None), "sync": P("any", None), "humanize": P("float", None), "voice_duck": P("float", None),
+        "samples": P("dict", None), "pan": P("float", None), "spread": P("float", None)}
+_music("ney", "Ney (breathy reed flute) in a maqam: taqsim phrases, sustained notes, or a scale walk; per section.",
+       {**_MEL, "timbre": P("dict", None)}, {"mode": "taqsim", "maqam": "bayati", "from": "B", "to": "C"})
+_music("oud", "Oud (Karplus-Strong double course, wooden body): a riff on an iqa' or taqsim-like phrases, tremolo.",
+       {**_MEL, "rhythm": P("str", None), "tremolo": P("float", None), "body": P("bool", None)},
+       {"mode": "riff", "rhythm": "maqsum", "from": "D", "to": "E"})
+_music("darbuka", "Darbuka on an Egyptian rhythm (maqsum, baladi, saidi, masmoudi...): doum/tek/ka, fills, accents.",
+       _DRM, {"rhythm": "maqsum", "fills": "gaps", "from": "D", "to": "G"}, licence="procedural + CC0 (VCSL, optional)")
+_music("frame_drum", "Frame drum (bendir/tar): deep doums with snare buzz, usually a sparse pulse (wahda).",
+       _DRM, {"rhythm": "wahda", "from": "C", "to": "G"}, licence="procedural + CC0 (VCSL, optional)")
+_music("sistrum", "Sistrum jingles: hits per bar, accents (times or 'cuts'), rolls [[from, to]].",
+       {"from": P(T, None), "to": P(T, None), "hits": P("list", None), "accents": P("any", None),
+        "rolls": P("list", None), "samples": P("dict", None)}, {"accents": "cuts", "rolls": [["A", "A.end"]]})
+_music("bed", "An audio file under the score (e.g. post/musicgen.py's AI bed); its licence sidecar is checked "
+       "(non-commercial needs WORLDKIT_ALLOW_NONCOMMERCIAL=1).",
+       {"file": P("str", None), "at": P(T, None), "fade_in": P("float", None), "fade_out": P("float", None),
+        "voice_duck": P("float", None), "required": P("bool", None)},
+       {"file": "{out}/music_ai/bed.wav", "level": 0.25}, licence="per file (sidecar); AI beds non-commercial")

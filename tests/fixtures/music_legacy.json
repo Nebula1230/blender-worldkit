@@ -1,0 +1,636 @@
+{
+ "about": "music.py regression: a chord-based score (synth layers only) rendered by the music.py of 2026-12-02 before the maqam layers; the new code must give the same samples",
+ "music": {
+  "about": "D minor -> D major ending, 108 BPM; drone hook, pulse from the quarry, silence before 'the hardest part was on land', deep hit, riser into the timelapse, ticks during it, shimmer on the white pyramid",
+  "seed": 29,
+  "sr": 48000,
+  "bpm": 108,
+  "start": 0,
+  "chord_bars": 2,
+  "progression": [
+   {
+    "name": "Dm9",
+    "bass": 26,
+    "pad": [
+     50,
+     53,
+     57,
+     64
+    ],
+    "arp": [
+     62,
+     65,
+     69,
+     72
+    ]
+   },
+   {
+    "name": "Bbmaj7",
+    "bass": 34,
+    "pad": [
+     50,
+     53,
+     57,
+     58
+    ],
+    "arp": [
+     62,
+     65,
+     70,
+     74
+    ]
+   },
+   {
+    "name": "Gm9",
+    "bass": 31,
+    "pad": [
+     50,
+     53,
+     55,
+     58
+    ],
+    "arp": [
+     62,
+     65,
+     67,
+     70
+    ]
+   },
+   {
+    "name": "A7sus4",
+    "bass": 33,
+    "pad": [
+     52,
+     55,
+     57,
+     62
+    ],
+    "arp": [
+     61,
+     64,
+     69,
+     73
+    ]
+   }
+  ],
+  "ending": {
+   "at": "today",
+   "chord": {
+    "name": "D add9",
+    "bass": 26,
+    "pad": [
+     50,
+     54,
+     57,
+     64
+    ],
+    "arp": [
+     62,
+     66,
+     69,
+     74
+    ]
+   }
+  },
+  "silences": [
+   [
+    "land-0.35",
+    "land+0.02"
+   ]
+  ],
+  "curves": {
+   "pad": [
+    [
+     0,
+     0.5
+    ],
+    [
+     "quarry",
+     0.8
+    ],
+    [
+     "nile",
+     0.75
+    ],
+    [
+     "harbour",
+     0.7
+    ],
+    [
+     "land-0.35-0.05",
+     0.7
+    ],
+    [
+     "land-0.35",
+     0
+    ],
+    [
+     "land+0.02",
+     0
+    ],
+    [
+     "land+0.02+0.05",
+     0.6
+    ],
+    [
+     "multiply",
+     0.8
+    ],
+    [
+     "timelapse",
+     0.85
+    ],
+    [
+     "capstone",
+     0.95
+    ],
+    [
+     "white",
+     1.0
+    ],
+    [
+     "today",
+     0.9
+    ],
+    [
+     "end-2.5",
+     0.7
+    ],
+    [
+     "end",
+     0
+    ]
+   ],
+   "arp": [
+    [
+     0,
+     0.55
+    ],
+    [
+     "quarry",
+     0.8
+    ],
+    [
+     "nile",
+     0.6
+    ],
+    [
+     "harbour",
+     0.65
+    ],
+    [
+     "land-0.35-0.05",
+     0.7
+    ],
+    [
+     "land-0.35",
+     0
+    ],
+    [
+     "land+0.02",
+     0
+    ],
+    [
+     "land+0.02+0.05",
+     0.5
+    ],
+    [
+     "multiply",
+     0.85
+    ],
+    [
+     "timelapse",
+     1.0
+    ],
+    [
+     "capstone",
+     1.0
+    ],
+    [
+     "white-0.1",
+     0.8
+    ],
+    [
+     "white+1",
+     0.55
+    ],
+    [
+     "today-0.3",
+     0.5
+    ],
+    [
+     "today",
+     0
+    ],
+    [
+     "end",
+     0
+    ]
+   ],
+   "bass": [
+    [
+     0,
+     0.6
+    ],
+    [
+     "quarry",
+     0.8
+    ],
+    [
+     "nile",
+     0.5
+    ],
+    [
+     "land-0.35-0.05",
+     0.6
+    ],
+    [
+     "land-0.35",
+     0
+    ],
+    [
+     "land+0.02",
+     0
+    ],
+    [
+     "land+0.02+0.05",
+     0.9
+    ],
+    [
+     "timelapse",
+     0.9
+    ],
+    [
+     "white",
+     0.8
+    ],
+    [
+     "today",
+     0.6
+    ],
+    [
+     "end-2.5",
+     0.4
+    ],
+    [
+     "end",
+     0
+    ]
+   ],
+   "drum": [
+    [
+     0,
+     0.9
+    ],
+    [
+     "hook.end-0.2",
+     0.9
+    ],
+    [
+     "quarry",
+     0.35
+    ],
+    [
+     "quarry.end",
+     0.3
+    ],
+    [
+     "nile",
+     0.0
+    ],
+    [
+     "timelapse-0.5",
+     0.0
+    ],
+    [
+     "timelapse",
+     0.85
+    ],
+    [
+     "capstone",
+     1.0
+    ],
+    [
+     "white-0.2",
+     1.0
+    ],
+    [
+     "white",
+     0.0
+    ],
+    [
+     "end",
+     0.0
+    ]
+   ],
+   "harp": [
+    [
+     0,
+     0.0
+    ],
+    [
+     "quarry",
+     0.0
+    ],
+    [
+     "quarry+1",
+     0.5
+    ],
+    [
+     "nile",
+     0.7
+    ],
+    [
+     "harbour",
+     0.5
+    ],
+    [
+     "land-0.4",
+     0.5
+    ],
+    [
+     "land-0.35",
+     0.0
+    ],
+    [
+     "wetsand",
+     0.0
+    ],
+    [
+     "wetsand+1",
+     0.4
+    ],
+    [
+     "multiply",
+     0.3
+    ],
+    [
+     "timelapse",
+     0.0
+    ],
+    [
+     "white",
+     0.0
+    ],
+    [
+     "white+1",
+     0.6
+    ],
+    [
+     "today",
+     0.7
+    ],
+    [
+     "end-2",
+     0.4
+    ],
+    [
+     "end",
+     0.0
+    ]
+   ],
+   "shaker": [
+    [
+     0,
+     0.0
+    ],
+    [
+     "timelapse",
+     0.0
+    ],
+    [
+     "timelapse+1",
+     0.7
+    ],
+    [
+     "capstone",
+     0.9
+    ],
+    [
+     "white",
+     0.0
+    ],
+    [
+     "end",
+     0.0
+    ]
+   ],
+   "darbuka": [
+    [
+     0,
+     0.0
+    ],
+    [
+     "multiply",
+     0.0
+    ],
+    [
+     "multiply+0.5",
+     0.5
+    ],
+    [
+     "timelapse",
+     0.8
+    ],
+    [
+     "capstone",
+     1.0
+    ],
+    [
+     "white",
+     0.0
+    ],
+    [
+     "end",
+     0.0
+    ]
+   ]
+  },
+  "layers": [
+   {
+    "type": "pad",
+    "curve": "pad"
+   },
+   {
+    "type": "drone",
+    "curve": "pad",
+    "curve_scale": 1.3,
+    "notes": [
+     [
+      26,
+      1.0,
+      0.0
+     ],
+     [
+      38,
+      0.4,
+      1.0
+     ]
+    ],
+    "level": 0.05
+   },
+   {
+    "type": "arp",
+    "curve": "arp",
+    "pattern": [
+     0,
+     2,
+     1,
+     2,
+     3,
+     2,
+     1,
+     2
+    ]
+   },
+   {
+    "type": "bass",
+    "curve": "bass"
+   },
+   {
+    "type": "ticks",
+    "from": "timelapse+0.2",
+    "to": "capstone-0.1",
+    "ramp": [
+     "timelapse",
+     "capstone"
+    ],
+    "rate": [
+     3,
+     15
+    ]
+   },
+   {
+    "type": "hit",
+    "at": "land+0.02"
+   },
+   {
+    "type": "shimmer",
+    "from": "white",
+    "to": "today+1",
+    "notes": [
+     86,
+     89,
+     93,
+     98
+    ]
+   },
+   {
+    "type": "riser",
+    "from": "multiply+0.2",
+    "to": "timelapse"
+   }
+  ],
+  "master": {
+   "peak": 0.8,
+   "lowpass": 4200,
+   "highpass": 40,
+   "fade_out": 2.5,
+   "loudness": {
+    "I": -24,
+    "TP": -5,
+    "LRA": 9
+   }
+  }
+ },
+ "timeline": {
+  "total": 72.0,
+  "starts": {
+   "hook": 0.0,
+   "quarry": 4.0,
+   "nile": 12.0,
+   "harbour": 20.0,
+   "land": 26.0,
+   "wetsand": 29.0,
+   "multiply": 37.0,
+   "timelapse": 41.0,
+   "capstone": 51.0,
+   "white": 54.7,
+   "today": 63.5,
+   "wall": 69.0
+  },
+  "shots": [
+   {
+    "id": "hook",
+    "seg": "A",
+    "start": 0.0,
+    "dur": 4.0
+   },
+   {
+    "id": "quarry",
+    "seg": "Q",
+    "start": 4.0,
+    "dur": 8.0
+   },
+   {
+    "id": "nile",
+    "seg": "B",
+    "start": 12.0,
+    "dur": 8.0
+   },
+   {
+    "id": "harbour",
+    "seg": "C",
+    "start": 20.0,
+    "dur": 6.0
+   },
+   {
+    "id": "land",
+    "seg": "D",
+    "start": 26.0,
+    "dur": 3.0
+   },
+   {
+    "id": "wetsand",
+    "seg": "D",
+    "start": 29.0,
+    "dur": 8.0
+   },
+   {
+    "id": "multiply",
+    "seg": "E",
+    "start": 37.0,
+    "dur": 4.0
+   },
+   {
+    "id": "timelapse",
+    "seg": "F",
+    "start": 41.0,
+    "dur": 10.0
+   },
+   {
+    "id": "capstone",
+    "seg": "G",
+    "start": 51.0,
+    "dur": 3.7
+   },
+   {
+    "id": "white",
+    "seg": "H",
+    "start": 54.7,
+    "dur": 8.8
+   },
+   {
+    "id": "today",
+    "seg": "I",
+    "start": 63.5,
+    "dur": 5.5
+   },
+   {
+    "id": "wall",
+    "seg": "J",
+    "start": 69.0,
+    "dur": 3.0
+   }
+  ]
+ },
+ "expect": {
+  "sumsq": 73039.81843388936,
+  "probe": [
+   -0.05829514880186852,
+   -0.16620815513579892,
+   -0.12983777337197971,
+   -0.031109227318027604
+  ]
+ }
+}

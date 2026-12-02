@@ -117,7 +117,9 @@ class Pipeline:
 
     def plan_music(self):
         t = self.tl()
-        return (fp(t.get("starts"), t.get("total"), self.sec("music")), [self.S.o("music_pad.wav")],
+        # the voice lines too: maqam layers duck under the narration and put fills / ornaments in its gaps
+        return (fp(t.get("starts"), t.get("total"), self.sec("music"), file_fp(self.S.o("voice_lines.json")),
+                   file_fp(*sorted(glob.glob(self.S.o("music_ai", "*.wav"))))), [self.S.o("music_pad.wav")],
                 lambda: self.run([self.py, os.path.join(HERE, "music.py"), "--spec", self.S.path]))
 
     def segs(self):
