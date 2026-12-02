@@ -1372,13 +1372,19 @@ def check_realism(ctx, rep):
     if errs:
         rep.add(S, "realism", FAIL, short(errs, 5), "python3 post/realism.py check --spec reel.json")
         return
+    offload = False
+    if model == "auto" and ctx.machine()["gpus"]:                   # what the realism pass will pick on that card
+        card = max(ctx.machine()["gpus"], key=lambda g: g["vram_mb"])
+        model, offload = realism.pick_model(card["vram_mb"] / 1024)
+        rep.add(S, "realism model choice", WARN if offload else PASS,
+                f"auto -> {model}" + (" with partial offload (slower)" if offload else ""), "")
     info = realism.MODELS.get(model, {})
     rep.add(S, "realism", PASS, f"valid (post/realism.py validate); model {model}, {len(sec.get('shots') or {})} shots")
     hw = ctx.machine()
     if info.get("vram_gb") and hw["gpus"]:
         card = max(hw["gpus"], key=lambda g: g["vram_mb"])
         vram, budget = card["vram_mb"] / 1024, gpuplan.budget_mb(card) / 1024
-        st = FAIL if info["vram_gb"] > vram else WARN if info["vram_gb"] > budget else PASS
+        st = FAIL if info["vram_gb"] > vram else WARN if info["vram_gb"] > budget and not offload else PASS
         rep.add(S, "realism model memory", st, f"{model} needs ~{info['vram_gb']} GB; {card['name']} has {vram:.1f} GB "
                 f"({budget:.1f} GB budget)", "" if st == PASS else "a smaller model (wan21-vace-1.3b) or a bigger card")
 

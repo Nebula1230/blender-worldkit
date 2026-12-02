@@ -335,3 +335,16 @@ def test_dry_run_on_look_frames(tmp_path, monkeypatch):
     assert R.png_size(str(d / "realism" / "work" / "c00" / "beauty" / "f_00000.png")) == (720, 1280)
     assert "no passes/depth/" in open(d / "realism" / "REALISM.md").read()
     assert sorted(os.listdir(shot)) == before                           # nothing written next to the look frames
+
+
+def test_auto_model_fits_the_card():
+    import importlib.util, os
+    spec = importlib.util.spec_from_file_location("realism_t", os.path.join(os.path.dirname(__file__), "..", "post", "realism.py"))
+    R = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(R)
+    assert R.pick_model(80) == ("wan21-vace-14b", False)          # A100-80: the full model
+    assert R.pick_model(48) == ("wan21-vace-14b", False)
+    assert R.pick_model(24) == ("wan21-vace-14b-fp8", True)       # L4: fp8 with partial offload
+    assert R.pick_model(16) == ("wan21-vace-1.3b", False)         # T4: the small model
+    assert R.pick_model(None) == ("wan21-vace-1.3b", False)
+    assert R.validate({"model": "auto"}) == [] or all("model" not in e for e in R.validate({"model": "auto"}))

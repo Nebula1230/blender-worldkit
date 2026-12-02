@@ -88,7 +88,40 @@ NEGATIVE = ("cartoon, CGI, 3d render, video game, plastic skin, waxy, oversatura
             "artifacts, deformed, disfigured, extra fingers, poorly drawn hands, poorly drawn faces, fused fingers, "
             "extra limbs, walking backwards, flicker")
 QA = {"track": None, "max_drift_px": 24.0, "min_contrast": 0.5, "min_match": 0.3, "max_flicker": 2.5, "sample_every": 8}
-DEFAULTS = {"model": "wan21-vace-14b-fp8", "workflow": "depth", "control": "depth", "prompt": "", "style": "",
+# "auto": the best model the GPU can hold (pick_model): quality order, a model that fits the card's budget first,
+# else one that fits the card with ComfyUI's partial offload (slower), else the smallest
+QUALITY_ORDER = ("wan21-vace-14b", "wan21-vace-14b-fp8", "wan21-vace-1.3b")
+
+
+def gpu_vram_gb():
+    """Largest card's VRAM in GB: $WORLDKIT_VRAM_GB, else nvidia-smi, else None (no GPU here)."""
+    if os.environ.get("WORLDKIT_VRAM_GB"):
+        return float(os.environ["WORLDKIT_VRAM_GB"])
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10).stdout
+        vals = [float(x) for x in out.split() if x.strip().replace(".", "", 1).isdigit()]
+        return max(vals) / 1024 if vals else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def pick_model(vram_gb, margin=0.1):
+    """(model, offload) for a card of vram_gb: in quality order, the first model that fits the budget
+    (vram - max(1.5 GB, 10 %)) or, failing that, the whole card with ComfyUI's partial offload (slower, but a bigger
+    model beats a smaller one); else the smallest. None vram: the smallest."""
+    if not vram_gb:
+        return QUALITY_ORDER[-1], False
+    budget = vram_gb - max(1.5, margin * vram_gb)
+    for m in QUALITY_ORDER:                     # quality first: a bigger model with offload beats a small one
+        if MODELS[m]["vram_gb"] <= budget:
+            return m, False
+        if MODELS[m]["vram_gb"] <= vram_gb:
+            return m, True
+    return QUALITY_ORDER[-1], False
+
+
+DEFAULTS = {"model": "auto", "workflow": "depth", "control": "depth", "prompt": "", "style": "",
             "negative": NEGATIVE, "strength": 0.35, "people": 0.6, "vace_strength": 1.0, "steps": 20, "cfg": 5.0,
             "seed": 1, "shift": 8.0, "sampler": "uni_pc", "scheduler": "simple", "width": 720, "height": 1280,
             "fps": 16, "window": 81, "overlap": 8, "ref": "middle", "pose_resolution": 512, "upscale": True,
@@ -131,7 +164,7 @@ def _check_settings(d, where, errs, partial=True):
             continue
         if k in ("strength", "people", "vace_strength") and not 0 <= v <= 1 + (k == "vace_strength") * 9:
             errs.append(f"{where}.{k}: {v} out of range")
-        if k == "model" and v not in MODELS:
+        if k == "model" and v not in MODELS and v != "auto":
             errs.append(f"{where}.model: {v!r} not in {', '.join(MODELS)}")
         if k == "workflow" and v not in TEMPLATES and not v.endswith(".json"):
             errs.append(f"{where}.workflow: {v!r} (use {', '.join(TEMPLATES)} or a .json template path)")
@@ -221,6 +254,8 @@ def settings_for(sec, sid):
             else:
                 s[k] = v
     s["qa"], s["preset"] = qa, preset
+    if s.get("model") == "auto":                                    # the best model this GPU can hold
+        s["model"], s["offload"] = pick_model(gpu_vram_gb())
     return s
 
 
