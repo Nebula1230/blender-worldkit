@@ -23,7 +23,9 @@ Operated moves (all return keys, so animate / check take them unchanged; a plain
     keys = camera.smooth(keys, span, stiffness=5, damping=0.75)    # hand keys through an underdamped rig
     rep = camera.frame_check(scene, "hero", window=(1.2, 4.0))     # share of frames inside the safe zone, thirds
     tgt, lens, ok = camera.fit(eye, [apex, corner1, quay], margin=0.08)   # aim + lens that frame these points
-    camera.finalize(scene)          # worldkit.shot calls it after after_camera: breathing, streak, framing logs
+    tgt, lens, ok = camera.fit(eye, pts, horizon=2 / 3)            # ... with the horizon on the upper third
+    keys = camera.on_horizon(keys, 2 / 3, move="eye")              # rule of thirds: raise/lower the eye (or re-aim)
+    camera.finalize(scene)        # worldkit.shot calls it after after_camera: breathing, streak, framing logs
 
 In-camera transitions: two shots that share one path (keys spanning both) and overlap by the transition's
 length render the same camera through the overlap, so a wipe, a flash or a dissolve joins them seamlessly:
@@ -292,11 +294,15 @@ def aim_for(eye, p, screen, lens, dist=None, res=REF, sensor=36.0, fit="VERTICAL
 
 
 # ---------------------------------------------------------------- the operator: springs, follow, smooth
-def fit(eye, points, lens=None, res=REF, sensor=36.0, margin=0.1, lens_range=(14.0, 200.0), safe=None):
+def fit(eye, points, lens=None, res=REF, sensor=36.0, margin=0.1, lens_range=(14.0, 200.0), safe=None, horizon=None):
     """Aim (and, with lens=None, the focal length) so every world point is in frame from `eye`, with `margin`
     (fraction of the frame) clear on each side, or the safe bands `safe` = (top, bottom, left, right) px at `res`.
     Centres the points' angular extent. Returns (target point, lens mm, fits: bool). Pure Python: plan keys
-    with it ("the harbour and the whole pyramid in one frame")."""
+    with it ("the harbour and the whole pyramid in one frame").
+    horizon: screen height of the horizon (0 = bottom, 1 = top; 2/3 or 1/3 for the rule of thirds): the pitch
+    comes from it (horizon_pitch) and the lens is the longest that still holds the points above and below."""
+    if horizon is not None:
+        return _fit_horizon(eye, points, lens, res, sensor, margin, lens_range, safe, horizon)
     W, H = res
     ex, ey, ez = eye
     dirs = [(p[0] - ex, p[1] - ey, p[2] - ez) for p in points]
@@ -331,6 +337,95 @@ def fit(eye, points, lens=None, res=REF, sensor=36.0, margin=0.1, lens_range=(14
         lens = min(max(best, lens_range[0]), lens_range[1])
     dist = sum(math.sqrt(_dot(d, d)) for d in dirs) / len(dirs)
     return (ex + fwd[0] * dist, ey + fwd[1] * dist, ez + fwd[2] * dist), lens, lens <= best + 1e-6
+
+
+# ---------------------------------------------------------------- the horizon on a third (rule of thirds)
+# A level (Track To, no roll) camera puts the horizon at screen height 0.5 - tan(pitch) * lens / sensor (sensor
+# over the long, vertical side). A horizon at mid-frame splits the picture in two equal halves with no anchor;
+# landscapes put it on a third: 2/3 (looking down: ground, the work, the river) or 1/3 (looking up: sky, a monument).
+def horizon_pitch(horizon, lens, sensor=36.0):
+    """Pitch (radians, + = up) that puts the horizon at screen height `horizon` (0 = bottom, 1 = top)."""
+    return math.atan((0.5 - horizon) * sensor / lens)
+
+
+def horizon_height(eye, tgt, lens, sensor=36.0):
+    """Screen height (0 = bottom, 1 = top) of the horizon for a camera at `eye` looking at `tgt`."""
+    d = _sub(tgt, eye)
+    return 0.5 - math.tan(math.atan2(d[2], math.hypot(d[0], d[1]))) * lens / sensor
+
+
+def on_horizon(keys, horizon, move="aim", sensor=36.0, times=None):
+    """Keys (t, eye, target, lens) reframed so the horizon sits at `horizon` (0 = bottom, 1 = top).
+    move="aim": the eye stays, the aim is re-pitched (same heading, same distance): the subject moves on screen.
+    move="eye": the aim stays, the eye rises or drops along its vertical so the line of sight has the pitch: the
+    subject stays where it was on screen (a crane up / down). times: only the keys at these times (default all).
+    A Path keeps its stops and lens options."""
+    out = []
+    for k in keys:
+        t, e, g, ln = k[0], k[1:4], k[4:7], k[7]
+        if times is not None and not any(abs(t - u) < 1e-6 for u in times):
+            out.append(tuple(k))
+            continue
+        p = horizon_pitch(horizon, ln, sensor)
+        dxy = math.hypot(g[0] - e[0], g[1] - e[1])
+        if move == "eye":
+            e = (e[0], e[1], g[2] - dxy * math.tan(p))
+        else:
+            dist = _len(_sub(g, e))
+            yaw = math.atan2(g[1] - e[1], g[0] - e[0])
+            g = (e[0] + dist * math.cos(p) * math.cos(yaw), e[1] + dist * math.cos(p) * math.sin(yaw),
+                 e[2] + dist * math.sin(p))
+        out.append(key(t, e, g, ln))
+    if isinstance(keys, Path):
+        res = Path(out, stops=keys.stops)
+        res.opts = dict(keys.opts)
+        return res
+    return out
+
+
+def _fit_horizon(eye, points, lens, res, sensor, margin, lens_range, safe, horizon):
+    """fit() with the pitch set by the horizon: heading centred on the points, lens from the room left above and
+    below the axis (the points' vertical extent is no longer centred)."""
+    W, H = res
+    ex, ey, ez = eye
+    dirs = [(p[0] - ex, p[1] - ey, p[2] - ez) for p in points]
+    yaws = [math.atan2(d[1], d[0]) for d in dirs]
+    y0 = yaws[0]
+    yaws = [y0 + ((y - y0 + math.pi) % (2 * math.pi) - math.pi) for y in yaws]
+    yaw = (min(yaws) + max(yaws)) / 2
+    if safe:
+        top, bottom, left, right = safe
+        fx, fy = 1 - 2 * max(left, right) / W, 1 - 2 * max(top, bottom) / H
+    else:
+        fx = fy = 1 - 2 * margin
+    L = lens or fit(eye, points, None, res, sensor, margin, lens_range, safe)[1]
+    best = L
+    for _ in range(12):                                  # pitch depends on the lens, the lens on the room left
+        pitch = horizon_pitch(horizon, L, sensor)
+        for _ in range(3):                               # re-centre the heading in the camera's own frame
+            fwd = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch))
+            R, U, F = _basis(eye, (ex + fwd[0], ey + fwd[1], ez + fwd[2]))
+            xs = [_dot(d, R) / max(_dot(d, F), 1e-6) for d in dirs]
+            yaw -= math.atan((min(xs) + max(xs)) / 2)
+        fwd = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch))
+        R, U, F = _basis(eye, (ex + fwd[0], ey + fwd[1], ez + fwd[2]))
+        if any(_dot(d, F) <= 1e-6 for d in dirs):        # a point behind the camera: no lens holds it
+            best = 0.0
+            break
+        xs = [abs(_dot(d, R)) / _dot(d, F) for d in dirs]
+        ys = [_dot(d, U) / _dot(d, F) for d in dirs]
+        need = max(max(xs) / (fx * (W / H)), max(max(ys), -min(ys), 0.0) / fy) * 2 / sensor
+        best = 1.0 / max(need, 1e-9)
+        if lens is not None:
+            break
+        nl = min(max(best, lens_range[0]), lens_range[1])
+        if abs(nl - L) < 1e-4:
+            break
+        L = nl
+    pitch = horizon_pitch(horizon, L, sensor)
+    fwd = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch))
+    dist = sum(math.sqrt(_dot(d, d)) for d in dirs) / len(dirs)
+    return (ex + fwd[0] * dist, ey + fwd[1] * dist, ez + fwd[2] * dist), L, L <= best * 1.002 + 1e-6
 
 
 def _step(x, v, g0, g1, dt, w, z, substeps=4):
@@ -682,6 +777,37 @@ def _hull_points(ob):
     dirs = [(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1) if (x, y, z) != (0, 0, 0)]
     idx = {int(np.argmax(co @ np.array(d, np.float32))) for d in dirs}
     return [Vector(co[i].tolist()) for i in sorted(idx)]
+
+
+def edge_state(box, whole=0.97, gone=0.03):
+    """How a screen box (x0, x1, y0, y1, 0..1 of the frame, any origin) sits in the frame: ("in" | "cut" | "out",
+    visible share of its area). A box cut by the frame edge ("cut") is a body sliced in half by the edge."""
+    x0, x1, y0, y1 = box
+    a = max(1e-12, (x1 - x0) * (y1 - y0))
+    vx = max(0.0, min(1.0, x1) - max(0.0, x0))
+    vy = max(0.0, min(1.0, y1) - max(0.0, y0))
+    share = min(1.0, vx * vy / a)
+    return ("in" if share >= whole else "out" if share <= gone else "cut"), round(share, 3)
+
+
+EDGE_RULE = dict(min_height=0.08, cut_share=0.5, lens_near=1.5, big=0.25, min_cut_s=0.5)
+
+
+def edge_verdict(rows, dt, min_height=0.08, cut_share=0.5, big=0.25, min_cut_s=0.5, **_):
+    """None, "lens" or "cut" for a person's per-sample rows (_edge_rows; dt s between samples): at the lens on any
+    sample; cut while >= min_height tall on more than cut_share of the samples; or cut while >= big (a close figure)
+    for min_cut_s s in a row (a body sliced by the edge during a move: an unreadable tangle). Pure Python."""
+    if any(r[4] == "lens" for r in rows):
+        return "lens"
+    if not rows:
+        return None
+    if sum(1 for r in rows if r[4] == "cut") > cut_share * len(rows):
+        return "cut"
+    run = best = 0
+    for r in rows:
+        run = run + 1 if (r[4] == "cut" and r[5] >= big) else 0
+        best = max(best, run)
+    return "cut" if best * dt >= min_cut_s - 1e-9 else None
 
 
 def subjects_check(scene=None, names=(), frames=None, margin=0.0, cam=None):

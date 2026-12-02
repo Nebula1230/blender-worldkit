@@ -20,12 +20,17 @@ Checks:
   no_ground            camera rays toward the lower part of the frame that hit nothing (the world shows through:
                        a pyramid floating in a void, a sea at the horizon)
   wet_brighter         'wet' materials brighter than 0.3 linear albedo (wet ground is darker than dry)
+  clone_grid           12+ identical pieces (size, material, heading) on a rigid grid with equal gaps (copy-paste)
+  on_water             props, debris or plants (instances) standing on open water, away from the banks
 """
 import fnmatch
 import math
 
-import bpy
-from mathutils import Vector
+try:                                                    # lattice_regular and the tables run without Blender
+    import bpy
+    from mathutils import Vector
+except ImportError:                                     # pragma: no cover
+    bpy = Vector = None
 
 PLACEHOLDER = ("*checker*", "*uv_grid*", "*uvgrid*", "*color_grid*", "*placeholder*", "*debug*", "*missing*",
                "*test_grid*")
@@ -265,8 +270,115 @@ def wet_materials(scene, add, max_lum=0.3):
             add("wet_brighter", m.name, None, round(lum, 3), "wet ground brighter than dry sand: renders as a white sheet")
 
 
+def lattice_regular(points, min_n=12, cv_max=0.04):
+    """(True, spacing) when 2-D points sit on a rigid grid: every nearest-neighbour distance the same (coefficient
+    of variation < cv_max) and the neighbour directions on two axes only. Pure Python."""
+    pts = [(float(p[0]), float(p[1])) for p in points]
+    if len(pts) < min_n:
+        return False, None
+    nn, dirs = [], []
+    for i, (x, y) in enumerate(pts):
+        best, bd = None, 1e18
+        for j, (u, v) in enumerate(pts):
+            if i != j:
+                d = (u - x) ** 2 + (v - y) ** 2
+                if d < bd:
+                    best, bd = (u - x, v - y), d
+        nn.append(math.sqrt(bd))
+        dirs.append(math.degrees(math.atan2(best[1], best[0])) % 90.0)
+    m = sum(nn) / len(nn)
+    if m <= 1e-6:
+        return False, None
+    cv = math.sqrt(sum((d - m) ** 2 for d in nn) / len(nn)) / m
+    d0 = sorted(dirs)[len(dirs) // 2]
+    aligned = sum(1 for d in dirs if min(abs(d - d0), 90.0 - abs(d - d0)) < 2.0) / len(dirs)
+    return cv < cv_max and aligned > 0.9, round(m, 3)
+
+
+def clone_grids(scene, add, min_n=12):
+    """Copies of one thing (same size to 5 cm, same material, same heading to 1 deg) laid on a rigid grid: reads as
+    copy-paste (a quarry floor of identical blocks with equal gaps). Jitter size, heading, gaps and tone."""
+    groups = {}
+    for o in scene.objects:
+        if o.type != "MESH" or not _visible(o) or o.parent is not None or not o.data.polygons:
+            continue
+        d = o.dimensions
+        if max(d) < 0.3 or max(d) > 20.0:
+            continue
+        m = o.active_material.name if o.active_material else ""
+        key = (round(d.x / 0.05), round(d.y / 0.05), m, round(math.degrees(o.matrix_world.to_euler().z)) % 180)
+        groups.setdefault(key, []).append(o)
+    for key, obs in groups.items():
+        if len(obs) < min_n:
+            continue
+        reg, sp = lattice_regular([o.matrix_world.translation[:2] for o in obs], min_n=min_n)
+        if reg:
+            add("clone_grid", obs[0].name, None, len(obs), f"{len(obs)} identical {key[2] or 'plain'} pieces on a "
+                f"rigid {sp:.2f} m grid: copy-paste look (jitter size, heading, gaps, tone)")
+
+
+def on_water(scene, add, inset=3.0, classes=("props", "vegetation", None, "other"), cap=400000):
+    """Instances (props, debris, plants: depsgraph instances) standing on a water surface away from its banks
+    (`inset` m inside on four sides): reeds floating mid-basin, rocks on the river."""
+    waters = [o for o in scene.objects if _is_water(o) and _visible(o) and o.type == "MESH"]
+    if not waters:
+        return
+    from mathutils.bvhtree import BVHTree
+    dg = bpy.context.evaluated_depsgraph_get()
+    verts, polys, boxes = [], [], []
+    for w in waters:
+        ev = w.evaluated_get(dg)
+        try:
+            me = ev.to_mesh()
+        except RuntimeError:
+            continue
+        M = ev.matrix_world
+        b = len(verts)
+        verts += [M @ v.co for v in me.vertices]
+        polys += [[b + i for i in p.vertices] for p in me.polygons]
+        ev.to_mesh_clear()
+        boxes.append(_world_bounds(w))
+    if not polys:
+        return
+    bvh = BVHTree.FromPolygons(verts, polys)
+    try:
+        from . import passes
+        cls = passes.class_of
+    except Exception:                                     # noqa: BLE001
+        cls = lambda o: None                              # noqa: E731
+    down = Vector((0, 0, -1))
+    hits, seen = {}, 0
+    for inst in dg.object_instances:
+        if not inst.is_instance:
+            continue
+        seen += 1
+        if seen > cap:
+            break
+        par = inst.parent.original if inst.parent else None
+        ob = inst.object.original
+        if par is not None and (_is_water(par) or cls(par) in ("people", "ground")):
+            continue                                      # (a reed instancer named after its canal still counts)
+        if cls(ob) not in classes and cls(par) not in classes:
+            continue
+        p = inst.matrix_world.translation
+        if not any(b[0] < p.x < b[1] and b[2] < p.y < b[3] and b[4] - 2 < p.z < b[5] + 1 for b in boxes):
+            continue                                      # (the rays below test the inset over every surface)
+        ok = True
+        for dx, dy in ((0, 0), (inset, 0), (-inset, 0), (0, inset), (0, -inset)):
+            h = bvh.ray_cast(Vector((p.x + dx, p.y + dy, p.z + 1.5)), down, 3.5)
+            if h[0] is None or h[0].z < p.z - 0.6:
+                ok = False
+                break
+        if ok:
+            k = par.name if par is not None else ob.name
+            hits[k] = hits.get(k, 0) + 1
+    for k, n in sorted(hits.items(), key=lambda kv: -kv[1])[:12]:
+        add("on_water", k, None, n, f"{n} instances stand on open water (> {inset:.0f} m from the banks): mask the "
+            "scatter with the water (biome.water_rects / a water-free emitter)")
+
+
 CHECKS = (placeholder_textures, flat_materials, fields_in_water, water_materials, wakes, proxies, open_tubes,
-          wet_materials)
+          wet_materials, clone_grids, on_water)
 
 
 def run(scene=None, add=None, frames=None, log=print):

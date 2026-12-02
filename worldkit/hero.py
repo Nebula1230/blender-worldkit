@@ -3,18 +3,31 @@ stand-in (a cargo, a load), make its marked face look at the camera, and registe
 it and records where it appears on screen (OUT/tracks.json, for an overlay ring or label).
 
     from worldkit import hero, decal
-    H = hero.Hero()                                             # one per shot build
+    H = hero.Hero("hero_block", size=(1.3, 1.0, 0.85))        # one identity: the same size in every shot
     ob = H.make(builder, face="-Y", mark=dict(strokes=S, colour=(...), reveal=(4.0, 5.7)))
-    ob = H.swap(stand_in, builder, toward=(0, -1, 0))           # same place, parent and size; face picked
+    ob = H.swap(stand_in, builder, toward=(0, -1, 0))           # stand-in's place, parent, rotation; OUR size
+    ob = H.swap(wall_slot, builder, face="-Y", align="front")   # set into a wall: its face flush with the slot's
     H.point((3.0, -18.2, 123.5))                                # or a place (its empty spot, later)
     H.finish(scene, focus=True, fstop=4.0)                      # after the camera is animated: DOF + tracks
 
 builder(size) -> a mesh object with origin at its bottom centre and `size` = (x, y, z) extents.
-"""
-import bpy
-from mathutils import Vector
 
-from . import camera, decal, track
+Identity guards (a hero must look the same in every shot):
+    issues = hero.qa(scene)             # mark too faint, not its identity's size, set into an oversized socket
+    sig = hero.signature(scene)         # {name: {size, materials, albedo, mark_contrast}} (into OUT/sceneqa.json)
+    issues = hero.drift({"A": sigA, "Q": sigQ, ...})   # one hero, several looks between shots (pure python)
+    python3 -m worldkit.hero drift OUT_A/sceneqa.json OUT_Q/sceneqa.json ...
+"""
+try:
+    import bpy
+    from mathutils import Vector
+
+    from . import camera, decal, track
+except ImportError:                                      # drift() and the CLI run without Blender
+    bpy = None
+    from . import decal
+
+MIN_CONTRAST = 0.30                     # Weber luminance contrast of the mark against its block, after wear
 
 
 def face_toward(matrix, world_dir):
@@ -25,47 +38,85 @@ def face_toward(matrix, world_dir):
     return "+Y" if v.y > 0 else "-Y"
 
 
+def _albedo(ob):
+    try:
+        from . import lookdev
+        ms = [s.material for s in ob.material_slots if s.material]
+        return tuple(round(c, 3) for c in lookdev.mean_albedo(ms[0])) if ms else None
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 class Hero:
-    def __init__(self, name="hero"):
+    def __init__(self, name="hero", size=None):
         self.name = name
+        self.size = tuple(size) if size else None        # the identity's size: kept by swap()
         self.obj = None
         self.mark = None
         self.spot = None
         self.radius = None
 
-    def make(self, builder, size, face="-Y", mark=None, name=None):
-        """Build the hero with `builder(size)`; mark = dict(strokes, image_name, colour, reveal, fill, aspect)."""
+    def _tag(self, ob):
+        ob["wk_hero"] = self.name
+        ob["wk_hero_size"] = tuple(self.size or ob.get("dims", (0, 0, 0)))
+        return ob
+
+    def make(self, builder, size=None, face="-Y", mark=None, name=None):
+        """Build the hero with `builder(size)`; mark = dict(strokes, image_name, colour, reveal, fill, aspect,
+        wear, opacity). size defaults to the identity's size (the first make sets it)."""
+        size = tuple(size or self.size or (1.0, 1.0, 1.0))
+        if self.size is None:
+            self.size = size
         ob = builder(size)
         if ob.name not in bpy.context.scene.objects:
             bpy.context.scene.collection.objects.link(ob)
         ob.name = name or self.name
         ob["dims"] = tuple(size)
-        self.obj = ob
+        self.obj = self._tag(ob)
         if mark:
-            img = decal.image(mark.get("image_name", self.name + "_mark"), mark["strokes"], size=mark.get("image_size", (1024, 512)))
-            m = decal.material(mark.get("material_name", self.name + "_paint"), img,
-                               colour=mark.get("colour", ((0.30, 0.065, 0.03), (0.52, 0.12, 0.05))), reveal=mark.get("reveal"),
-                               wear=mark.get("wear", 0.0), opacity=mark.get("opacity", 0.93))
-            self.mark = decal.on_face(ob, face, size, m, name=ob.name + "_mark", fill=mark.get("fill", 0.86),
-                                      aspect=mark.get("aspect", 2.0))
+            self.mark = self.paint(face, mark)
         return ob
 
-    def swap(self, old, builder, face=None, toward=None, mark=None):
-        """Replace `old` (same parent, place, rotation and bounds) by the hero; face from `toward` if not given."""
+    def paint(self, face, mark, ob=None):
+        """The mark decal on `face` of the hero (or of `ob`)."""
+        ob = ob or self.obj
+        size = tuple(ob.get("dims", self.size))
+        img = decal.image(mark.get("image_name", self.name + "_mark"), mark["strokes"], size=mark.get("image_size", (1024, 512)))
+        m = decal.material(mark.get("material_name", self.name + "_paint"), img,
+                           colour=mark.get("colour", decal.OCHRE), reveal=mark.get("reveal"),
+                           wear=mark.get("wear", 0.0), opacity=mark.get("opacity", 0.93))
+        d = decal.on_face(ob, face, size, m, name=ob.name + "_mark", fill=mark.get("fill", 0.86),
+                          aspect=mark.get("aspect", 2.0))
+        d["wk_hero_mark"] = self.name
+        return d
+
+    def swap(self, old, builder, face=None, toward=None, mark=None, align="bottom"):
+        """Replace `old` by the hero: same parent, place and rotation, but the hero's own size (a stand-in of
+        another size must not change the hero between shots). align: 'bottom' (origin at the stand-in's bottom
+        centre) or 'front' (the marked face flush with the stand-in's same face: a block set into a wall)."""
         if isinstance(old, str):
             old = bpy.data.objects.get(old)
         if old is None:
             print(f"[hero] {self.name}: no stand-in to replace", flush=True)
             return None
         bpy.context.view_layer.update()
-        size = tuple(old.dimensions) if old.type == "MESH" else (1, 1, 1)
         if face is None:
             face = face_toward(old.matrix_world, toward or (0, -1, 0))
-        ob = self.make(builder, size, face=face, mark=mark)
+        if self.size is None:
+            self.size = tuple(old.dimensions) if old.type == "MESH" else (1, 1, 1)
+        ob = self.make(builder, self.size, face=face, mark=mark)
         ob.parent = old.parent
         ob.matrix_parent_inverse = old.matrix_parent_inverse.copy()
         ob.location = old.location.copy()
         ob.rotation_euler = old.rotation_euler.copy()
+        if align == "front" and old.type == "MESH":
+            ax = 0 if face in ("+X", "-X") else 1
+            sg = -1 if face.startswith("-") else 1
+            plane = (min if sg < 0 else max)(c[ax] * old.scale[ax] for c in old.bound_box)
+            shift = Vector((0.0, 0.0, 0.0))
+            shift[ax] = plane - sg * self.size[ax] / 2
+            ob.location = ob.location + old.rotation_euler.to_matrix() @ shift
+            ob["wk_set_in"] = face                       # set into a wall: hero.qa checks its socket
         bpy.data.objects.remove(old, do_unlink=True)
         return ob
 
@@ -88,4 +139,158 @@ class Hero:
             rep[spot_name] = track.check_in_frame(sc, spot_name)
         for k, (ok, n) in rep.items():
             print(f"[hero] {self.name}/{k}: inside the safe frame on {ok}/{n} frames", flush=True)
+        if self.mark is not None and self.obj is not None:
+            print(f"[hero] {self.name}: mark contrast {mark_contrast(self.mark, self.obj):.2f} (min {MIN_CONTRAST})", flush=True)
         return rep
+
+
+# ================================================================== identity guards
+def mark_contrast(mark_ob, block_ob):
+    """Weber luminance contrast of a mark decal against its block (decal.contrast on their materials)."""
+    mm = mark_ob.material_slots[0].material if mark_ob.material_slots else None
+    alb = _albedo(block_ob)
+    return decal.contrast(mm, alb) if mm is not None and alb else 0.0
+
+
+def socket_gap(ob, face=None, near=(0.04, 0.18), recess=0.04, n=24, scene=None):
+    """Share of the wall around a set-in hero that is recessed: rays shot straight at its `face` plane from
+    `near` m outside its outline; a hit more than `recess` m behind the face (or none) is a gap or a sunken
+    socket (mortar showing around an undersized block). 0 = stones fit tight around it."""
+    sc = scene or bpy.context.scene
+    face = face or ob.get("wk_set_in", "-Y")
+    L, Dp, H = ob.get("dims", ob.get("wk_hero_size"))
+    ax = 0 if face in ("+X", "-X") else 1
+    sg = -1 if face.startswith("-") else 1
+    half = (L if ax == 1 else Dp) / 2
+    depth = Dp if ax == 1 else L
+    M = ob.matrix_world.copy()
+    hidden = ob.hide_get()
+    ob.hide_set(True)
+    for c in ob.children:
+        c.hide_set(True)
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+
+    def solid(o):                                        # skip volumes (atmosphere boxes) on the way
+        return not any(sl.material and sl.material.node_tree and any(
+            n.bl_idname.startswith("ShaderNodeVolume") for n in sl.material.node_tree.nodes) for sl in o.material_slots)
+    bad = tot = 0
+    try:
+        for k in range(n):
+            u = (k + 0.5) / n
+            for off in near:
+                pts = [(-half - off, H * u), (half + off, H * u), (-half + 2 * half * u, -off)]   # beside and below
+                # (not above: a block in a top course or under a lintel gap is legitimately free on top)
+                for a, zz in pts:
+                    v = [0.0, 0.0, zz]
+                    v[1 - ax] = a                                    # along the face
+                    v[ax] = sg * (depth / 2 + 0.5)                   # 0.5 m in front of the face plane
+                    o = M @ Vector(v)
+                    dv = [0.0, 0.0, 0.0]
+                    dv[ax] = -sg
+                    d = (M.to_3x3() @ Vector(dv)).normalized()
+                    p0, hit, loc = o, False, None
+                    for _ in range(6):
+                        hit, loc, _n, _i, hob, _m = sc.ray_cast(dg, p0, d, distance=2.0)
+                        if not hit or solid(hob):
+                            break
+                        p0 = loc + d * 1e-3
+                    tot += 1
+                    if not hit or (loc - o).length > 0.5 + recess:
+                        bad += 1
+    finally:
+        ob.hide_set(hidden)
+        for c in ob.children:
+            c.hide_set(False)
+        bpy.context.view_layer.update()
+    return bad / max(1, tot)
+
+
+def signature(scene=None):
+    """{hero name: {size, materials, albedo, mark_contrast, object}} of the heroes in a scene (wk_hero tags)."""
+    sc = scene or bpy.context.scene
+    out = {}
+    for o in sc.objects:
+        n = o.get("wk_hero")
+        if not n or o.type != "MESH":
+            continue
+        marks = [c for c in o.children if c.get("wk_hero_mark")]
+        out[n] = dict(size=[round(v, 3) for v in o.get("wk_hero_size", o.get("dims", (0, 0, 0)))],
+                      materials=sorted({s.material.name.split(".")[0] for s in o.material_slots if s.material}),
+                      albedo=_albedo(o), mark_contrast=round(mark_contrast(marks[0], o), 3) if marks else None,
+                      object=o.name)
+    return out
+
+
+def qa(scene=None, min_contrast=MIN_CONTRAST):
+    """Issues (kind, object, frame, value, hint) for worldkit.sceneqa: a hero whose mark is too faint to read, a
+    hero that is not its identity's size in this shot."""
+    sc = scene or bpy.context.scene
+    issues = []
+    for n, s in signature(sc).items():
+        if s["mark_contrast"] is not None and s["mark_contrast"] < min_contrast:
+            issues.append(dict(kind="hero_mark_faint", object=s["object"], frame=None, value=s["mark_contrast"],
+                               hint=f"mark contrast {s['mark_contrast']:.2f} < {min_contrast}: unreadable (opacity, wear, colour)"))
+        o = sc.objects.get(s["object"])
+        if o is not None and o.get("wk_set_in") and not o.get("dressed_slope"):
+            g = socket_gap(o, scene=sc)
+            if g > 0.15:
+                issues.append(dict(kind="hero_socket", object=o.name, frame=None, value=round(g, 2),
+                                   hint=f"{g:.0%} of the wall around the set-in hero is recessed: an oversized socket"))
+        if o is not None and o.get("dims") and o.get("wk_hero_size"):
+            if max(abs(a - b) for a, b in zip(o["dims"], o["wk_hero_size"])) > 0.02:
+                issues.append(dict(kind="hero_size", object=o.name, frame=None, value=list(o["dims"]),
+                                   hint="the hero is not its identity's size in this shot"))
+    return issues
+
+
+def drift(sigs, albedo_tol=0.06, size_tol=0.02):
+    """Cross-shot guard: sigs = {shot: signature(scene)} -> issues where one hero changes size, materials or
+    albedo (max channel difference > albedo_tol) between shots, or loses its mark in a shot. Pure python."""
+    issues = []
+    by = {}
+    for shot, sig in sigs.items():
+        for n, s in (sig or {}).items():
+            by.setdefault(n, []).append((shot, s))
+
+    def base(ms):
+        return {m.replace("_chisel", "") for m in ms}
+    for n, rows in by.items():
+        ref_shot, ref = rows[0]
+        marked = any(s.get("mark_contrast") is not None for _, s in rows)
+        for shot, s in rows[1:] if len(rows) > 1 else []:
+            if max(abs(a - b) for a, b in zip(s["size"], ref["size"])) > size_tol:
+                issues.append(dict(kind="hero_drift_size", object=n, frame=shot, value=s["size"], hint=f"size differs from shot {ref_shot}"))
+            if base(s["materials"]) != base(ref["materials"]):
+                issues.append(dict(kind="hero_drift_material", object=n, frame=shot, value=s["materials"],
+                                   hint=f"material differs from shot {ref_shot} {ref['materials']}"))
+            if s.get("albedo") and ref.get("albedo") and max(abs(a - b) for a, b in zip(s["albedo"], ref["albedo"])) > albedo_tol:
+                issues.append(dict(kind="hero_drift_albedo", object=n, frame=shot, value=s["albedo"],
+                                   hint=f"albedo differs from shot {ref_shot} {ref['albedo']}"))
+        for shot, s in rows:
+            if marked and s.get("mark_contrast") is None:
+                issues.append(dict(kind="hero_drift_mark", object=n, frame=shot, value=None, hint="the mark is missing in this shot"))
+    return issues
+
+
+def _main(argv):
+    """python3 -m worldkit.hero drift OUT1/sceneqa.json OUT2/sceneqa.json ... (each holding a "hero" signature)."""
+    import json
+    import os
+    if not argv or argv[0] != "drift":
+        print(_main.__doc__)
+        return 2
+    sigs = {}
+    for p in argv[1:]:
+        with open(p) as f:
+            sigs[os.path.basename(os.path.dirname(os.path.abspath(p)))] = json.load(f).get("hero", {})
+    rows = drift(sigs)
+    for r in rows:
+        print(f"{r['kind']:20} {r['object']} @ {r['frame']}: {r['hint']}")
+    print(f"hero drift: {len(rows)} issue(s) over {len(sigs)} shots")
+    return 1 if rows else 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(_main(sys.argv[1:]))

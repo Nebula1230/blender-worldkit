@@ -285,3 +285,236 @@ def evict_buried(scene=None, classify=None, people=("people",), solids=("monumen
         log(f"[crowd] {moved + hidden} people were inside solids ({', '.join(solids)}): {moved} moved to free ground "
             f"around them, {hidden} hidden")
     return {"moved": moved, "hidden": hidden, "names": names}
+
+
+# ---------------------------------------------------------------- people the frame edge slices (framing guard)
+# Bug class: a figure near the camera cut in half by the frame edge for most of a shot (a torso, a white kilt and an
+# arm at the edge: an unreadable tangle), or a body right at the lens (a blurred skin-coloured blob). A camera
+# operator would step past him or the AD would move him: here he slides sideways out of frame (or fully into it).
+def _person_corners(o):
+    """The 8 corners (object space) of a person's bounds: an instancer's collection meshes, else its own bounds."""
+    from mathutils import Vector
+    lo = hi = None
+    if o.type == "EMPTY" and o.instance_collection is not None:
+        for m in o.instance_collection.all_objects:
+            if m.type != "MESH":
+                continue
+            for c in m.bound_box:
+                p = m.matrix_world @ Vector(c)
+                lo = p.copy() if lo is None else Vector(map(min, lo, p))
+                hi = p.copy() if hi is None else Vector(map(max, hi, p))
+    elif o.type in ("MESH", "ARMATURE"):
+        bb = [Vector(c) for c in o.bound_box]
+        lo, hi = Vector(map(min, *bb)), Vector(map(max, *bb))
+    if lo is None or (hi - lo).length < 0.2:
+        return None
+    return [Vector((x, y, z)) for x in (lo.x, hi.x) for y in (lo.y, hi.y) for z in (lo.z, hi.z)]
+
+
+class _Lens:
+    """The shot camera per sampled frame (F-curves, Track To): projects world points, x/y 0..1 from the top-left."""
+
+    def __init__(self, sc, cam, frames):
+        from . import track
+        r = sc.render
+        w, h = r.resolution_x * r.pixel_aspect_x, r.resolution_y * r.pixel_aspect_y
+        d = cam.data
+        fit = d.sensor_fit if d.sensor_fit != "AUTO" else ("HORIZONTAL" if w >= h else "VERTICAL")
+        sensor, span = (d.sensor_height, h) if fit == "VERTICAL" else (d.sensor_width, w)
+        self.w, self.h, self.frames, self.cam = w, h, list(frames), {}
+        for f in self.frames:
+            m, lens = track.camera_at(cam, f)
+            self.cam[f] = (m.inverted(), m, lens / sensor * span)
+
+    def box(self, f, pts):
+        """(x0, x1, y0, y1, nearest depth, any point behind the lens) of world points at frame f."""
+        inv, _, fp = self.cam[f]
+        xs, ys, near, behind = [], [], 1e9, False
+        for p in pts:
+            q = inv @ p
+            depth = -q.z
+            if depth <= 0.05:
+                behind = True
+                continue
+            near = min(near, depth)
+            xs.append(0.5 + q.x * fp / depth / self.w)
+            ys.append(0.5 - q.y * fp / depth / self.h)
+        if not xs:
+            return None
+        return min(xs), max(xs), min(ys), max(ys), near, behind
+
+    def right(self, f):
+        return self.cam[f][1].to_3x3().col[0].normalized()
+
+
+def _edge_rows(lens, corners_at, min_height, lens_near):
+    """Per sampled frame: (state, visible share, side, depth, problem, height) for one person; problem: None, "cut"
+    (sliced by the edge while >= min_height of the frame tall) or "lens" (in frame closer than lens_near m)."""
+    from . import camera
+    rows = []
+    for f in lens.frames:
+        b = lens.box(f, corners_at(f))
+        if b is None:
+            rows.append(("out", 0.0, None, None, None, 0.0))
+            continue
+        x0, x1, y0, y1, near, behind = b
+        st, share = camera.edge_state((x0, x1, y0, y1))
+        if behind and share > 0.0:
+            st = "cut"
+        side = "left" if x0 < 0 else "right" if x1 > 1 else "top" if y0 < 0 else "bottom" if y1 > 1 else None
+        prob = None
+        if st != "out" and near < lens_near:
+            prob = "lens"
+        elif st == "cut" and (y1 - y0) >= min_height:
+            prob = "cut"
+        rows.append((st, share, side, near, prob, y1 - y0))
+    return rows
+
+
+from .camera import EDGE_RULE, edge_verdict  # noqa: E402  (pure rules, tested without Blender)
+
+
+def frame_edge_people(scene=None, frames=None, classify=None, people=("people",), step=3, **rule):
+    """People the camera slices: bodies cut by the frame edge while big on screen (EDGE_RULE: on more than half the
+    shot while >= 8 % of the frame tall, or for 0.5 s in a row while >= 25 % tall) and bodies in frame closer than
+    1.5 m to the lens. Sampled every `step` frames, no frame_set (F-curves). Returns [dict(name, problem "cut" |
+    "lens", share, frames, side, depth, free)]; free = unparented and not tagged wk_keep_place (clear_frame_edges
+    may move it)."""
+    from . import track
+    rule = dict(EDGE_RULE, **rule)
+    sc = scene or bpy.context.scene
+    cam = sc.camera
+    if cam is None:
+        return []
+    if classify is None:
+        from . import passes
+        classify = passes.class_of
+    f0, f1 = frames or (sc.frame_start, sc.frame_end)
+    fs = sorted(set(range(int(f0), int(f1) + 1, max(1, step))) | {int(f1)})
+    dt = max(1, step) / max(1, sc.render.fps)
+    lens = _Lens(sc, cam, fs)
+    coarse = _Lens(sc, cam, fs[::4] or fs)
+    out = []
+    for o in sc.objects:
+        if o.hide_render or o.type not in ("EMPTY", "ARMATURE", "MESH") or classify(o) not in people:
+            continue
+        if o.parent is not None and classify(o.parent) in people:
+            continue                                         # a body under its own rig: the rig counts
+        loc = _person_corners(o)
+        if loc is None:
+            continue
+        mid = [(loc[0] + loc[-1]) / 2]
+        near = False                                         # quick reject: never big on screen, never at the lens
+        for f in coarse.frames:
+            b = coarse.box(f, [track.matrix_at(o, f) @ c for c in (loc[0], loc[-1])] + [track.matrix_at(o, f) @ mid[0]])
+            if b is not None and (b[3] - b[2] >= 0.5 * rule["min_height"] or b[4] < 3 * rule["lens_near"]):
+                near = True
+                break
+        if not near:
+            continue
+        rows = _edge_rows(lens, lambda f: [track.matrix_at(o, f) @ c for c in loc], rule["min_height"], rule["lens_near"])
+        v = edge_verdict(rows, dt, **rule)
+        if v is None:
+            continue
+        bad = [(f, r) for f, r in zip(fs, rows) if r[4]]
+        sides = [r[2] for _, r in bad if r[2]]
+        out.append(dict(name=o.name, problem=v, share=round(len(bad) / len(fs), 2),
+                        frames=[f for f, r in bad if r[4] == v],
+                        side=max(set(sides), key=sides.count) if sides else None,
+                        depth=round(min(r[3] for _, r in bad if r[3] is not None), 2) if bad else None,
+                        free=o.parent is None and not o.get("wk_keep_place")))
+    return out
+
+
+def _shift(ob, d):
+    _shift_xy(ob, d.x, d.y)
+    if abs(d.z) > 1e-6:
+        ob.location.z += d.z
+        ad = ob.animation_data
+        if ad and ad.action:
+            for fc in ad.action.fcurves:
+                if fc.data_path == "location" and fc.array_index == 2:
+                    for kp in fc.keyframe_points:
+                        kp.co[1] += d.z
+                        kp.handle_left[1] += d.z
+                        kp.handle_right[1] += d.z
+
+
+def clear_frame_edges(scene=None, frames=None, classify=None, people=("people",), solids=("monument",),
+                      ground=("ground", "monument"), reach=8.0, step=0.5, space=0.6, log=print, sample=3, **kw):
+    """Move every free person frame_edge_people() reports sideways (along the camera's right axis at his worst
+    frame, out of frame first, then into it) by the smallest step that clears the EDGE_RULE (no long slice by the
+    edge while big, never at the lens), not inside a solid, `space` m clear of the others, then back onto the
+    ground under him (a drop over 2.5 m is refused: a bench, a wall). worldkit.shot runs it after the camera
+    (cfg "clear_edges": False turns it off). Returns {"moved": n, "kept": [names left as they were]}."""
+    from mathutils import Vector
+    from . import track
+    sc = scene or bpy.context.scene
+    if classify is None:
+        from . import passes
+        classify = passes.class_of
+    rule = dict(EDGE_RULE, **kw)
+    rows = frame_edge_people(sc, frames, classify, people, step=sample, **rule)
+    if not rows:
+        return {"moved": 0, "kept": []}
+    f0, f1 = frames or (sc.frame_start, sc.frame_end)
+    fs = sorted(set(range(int(f0), int(f1) + 1, max(1, sample))) | {int(f1)})
+    dt = max(1, sample) / max(1, sc.render.fps)
+    lens = _Lens(sc, sc.camera, fs)
+    mh, ln = rule["min_height"], rule["lens_near"]
+    solid = [o for o in sc.objects if o.type == "MESH" and not o.hide_render and classify(o) in solids]
+    sbvh = _solid_bvh(solid) if solid else None
+    gobs = [o for o in sc.objects if o.type == "MESH" and not o.hide_render and classify(o) in ground]
+    gbvh = _solid_bvh(gobs) if gobs else None
+    others = [o for o in sc.objects if not o.hide_render and o.type in ("EMPTY", "ARMATURE", "MESH")
+              and classify(o) in people and o.parent is None]
+    moved, kept = 0, []
+    for r in rows:
+        o = sc.objects.get(r["name"])
+        if o is None or not r["free"]:
+            kept.append(r["name"])
+            continue
+        loc = _person_corners(o)
+        mats = {f: track.matrix_at(o, f) for f in fs}
+        worst = r["frames"][len(r["frames"]) // 2] if r["frames"] else fs[len(fs) // 2]
+        right = lens.right(worst if worst in lens.cam else fs[0])
+        right.z = 0.0
+        if right.length < 1e-6:
+            kept.append(o.name)
+            continue
+        right.normalize()
+        out_sign = -1.0 if r["side"] == "left" else 1.0
+        base = mats[fs[0]].translation.copy()
+        near = [track.matrix_at(x, fs[0]).translation for x in others if x is not o]
+        done = False
+        k = 1
+        while not done and k * step <= reach + 1e-9:
+            for sgn in (out_sign, -out_sign):
+                d = right * (sgn * k * step)
+                rows_d = _edge_rows(lens, lambda f: [mats[f].translation + d + (mats[f].to_3x3() @ c) for c in loc], mh, ln)
+                if edge_verdict(rows_d, dt, **rule) is not None:
+                    continue
+                p = base + d
+                if sbvh is not None and (inside_depth(sbvh, p + Vector((0, 0, 0.05))) > 0.3
+                                         or inside_depth(sbvh, p + Vector((0, 0, 1.0))) > 0.3):
+                    continue
+                if any((Vector((q.x, q.y)) - Vector((p.x, p.y))).length < space for q in near):
+                    continue
+                dz = 0.0
+                if gbvh is not None:
+                    hit = gbvh.ray_cast(Vector((p.x, p.y, p.z + 3.0)), Vector((0, 0, -1)), 8.0)
+                    if hit[0] is not None:
+                        dz = hit[0].z - p.z
+                if abs(dz) > 2.5:
+                    continue
+                _shift(o, Vector((d.x, d.y, dz)))
+                o["worldkit_edge_moved"] = round(k * step * sgn, 2)
+                moved += 1
+                done = True
+                break
+            k += 1
+        if not done:
+            kept.append(o.name)
+    log(f"[crowd] {len(rows)} people sliced by the frame edge or at the lens: {moved} moved clear"
+        + (f", left as placed: {', '.join(kept[:8])}" if kept else ""))
+    return {"moved": moved, "kept": kept}

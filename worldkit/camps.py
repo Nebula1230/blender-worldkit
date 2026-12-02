@@ -17,6 +17,8 @@ MIX = [("jar", 6, (0.9, 1.5)), ("basket", 5, (0.9, 1.4)), ("coil", 4, (0.9, 1.3)
        ("bowl", 2, (0.9, 1.3)), ("mat", 1, (1.0, 1.0)), ("logpile", 1, (0.8, 1.2)), ("brush", 1, (0.8, 1.2)),
        ("quern", 2, (0.9, 1.1))]
 LYING = ("lever", "log")                                     # long things lie flat: no random tilt
+STATION_SCALE = (0.8, 1.05)                                  # water-station jars: near their modelled size (~0.7-0.9 m)
+STATION_VARIANTS = 3                                         # ... drawn from the first variants of the row kind
 
 
 def clutter(area, n, rnd, K, mix=MIX, z=0.0, avoid=None, keep=None, spread=1.6, lying=LYING):
@@ -70,8 +72,17 @@ def features(area, rnd, K, z=0.0, shelters=0, heaps=0, gypsum=0, jars_station=0,
     for _ in range(jars_station):
         x, y = rnd.uniform(area[0], area[1]), rnd.uniform(area[2], area[3])
         a = rnd.uniform(0, math.pi)
+        big = K[row][:STATION_VARIANTS] or K[row]           # the station's big jars: the first variants of the kind
+        u = 0.0
         for j in range(rnd.randint(4, 7)):
             if ok(x, y):
-                s = rnd.uniform(1.2, 1.6)
-                pts.append((x + math.cos(a) * j * 0.75, y + math.sin(a) * j * 0.75, z, 0, 0, rnd.uniform(0, 6.28), s, s, s, K[row][0]))
+                # a row set down by hand (preview: identical man-high "eggs" in a ruled line): its own jar each,
+                # sizes near the jar's own (STATION_SCALE), uneven gaps, a little off the line, a gap now and then
+                s = rnd.uniform(*STATION_SCALE)
+                off = rnd.uniform(-0.09, 0.09)
+                if rnd.random() > 0.15:
+                    pts.append((x + math.cos(a) * u - math.sin(a) * off, y + math.sin(a) * u + math.cos(a) * off, z,
+                                rnd.uniform(-0.03, 0.03), rnd.uniform(-0.03, 0.03), rnd.uniform(0, 6.28),
+                                s, s, s * rnd.uniform(0.94, 1.06), rnd.choice(big)))
+                u += 0.75 * s + rnd.uniform(0.0, 0.25)
     return pts

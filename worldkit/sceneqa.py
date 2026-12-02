@@ -7,7 +7,8 @@
 Checks (each issue: kind, object, frame, value, hint):
   floating / sunk   people and props (unparented collection instances and meshes classed people/props/hero)
                     whose base is more than `tol_m` above or below the ground under them (ground = objects classed
-                    ground or monument, one BVH), sampled at the first, middle and last frame
+                    ground or monument, one BVH), sampled at the first, middle and last frame; and props scattered
+                    as instance points (worldkit.instancing) more than 0.3 m off the surface under them
   missing_image     image textures whose file is missing or unreadable (they render pink)
   plain_material    visible meshes with no material, or a Principled BSDF left at Blender's default grey/white
                     with nothing linked to Base Color (an unfinished placeholder)
@@ -32,7 +33,13 @@ Checks (each issue: kind, object, frame, value, hint):
   hero_framing      the hero's screen track leaves the safe frame (camera.finalize numbers)
   volume_veil       one volume veils > 20 % of the frame with optical depth > 0.3 (a sheet, a disc, "glass")
   haze_dense        the volumes' mean optical depth along the view is above 0.35 (milky veil, grey shadows)
-  horizon_centre    the horizon sits mid-frame on most frames (rule of thirds)
+  horizon_centre    the horizon sits mid-frame on most frames (rule of thirds); scene["worldkit_horizon"] (cfg
+                    "horizon" in worldkit.shot) = "centre"/"free" accepts it, a number asks for that height instead
+  horizon_off       the horizon more than 0.08 away from the height the shot asks for (cfg "horizon": 0.33...)
+  people_cut        a person sliced by the frame edge while >= 8 % of the frame tall, on more than half the shot
+                    (worldkit.crowd.frame_edge_people; shot.run moves free people clear: crowd.clear_frame_edges)
+  people_at_lens    a person in frame closer than 1.5 m to the lens (a blurred skin-coloured blob)
+  props_at_lens     scattered props (instance points) within 2.5 m of the camera path (shot.run hides them)
   few_people        fewer readable people (>= `person_px` tall, in frame) than the shot asks for
                     (scene["worldkit_min_people"]); counts per sampled frame are always reported
 The report also carries the camera per frame (position, view direction, lens), so `compare_cameras` /
@@ -52,6 +59,14 @@ except ImportError:                                     # pragma: no cover
     bpy = Vector = None
 
 PEOPLE_LIKE = ("people", "props", "hero")
+PROVIDERS = []                                           # extra checks from kits: fn(scene) -> [issue dicts]
+
+
+def register(fn):
+    """A kit adds its own scene checks (kind, object, frame, value, hint dicts) to every build: sceneqa.register(qa)."""
+    if fn not in PROVIDERS:
+        PROVIDERS.append(fn)
+    return fn
 GROUND_LIKE = ("ground", "monument")
 
 
@@ -68,9 +83,29 @@ def _classifier(scene):
 
 
 def _ground_bvh(objs):
+    """One BVH of the ground: the given objects AND the geometry they instance (course blocks of a monument, tiles):
+    people standing on instanced blocks are on the ground, not floating."""
     from mathutils.bvhtree import BVHTree
     dg = bpy.context.evaluated_depsgraph_get()
     verts, polys = [], []
+    names = {o.name for o in objs}
+    for inst in dg.object_instances:                     # instanced geometry under a ground / monument object
+        if not inst.is_instance or inst.parent is None or inst.parent.original.name not in names:
+            continue
+        ob = inst.object
+        if ob.type != "MESH":
+            continue
+        try:
+            me = ob.to_mesh()
+        except RuntimeError:
+            continue
+        if me is None:
+            continue
+        M = inst.matrix_world.copy()
+        base = len(verts)
+        verts += [M @ v.co for v in me.vertices]
+        polys += [[base + i for i in p.vertices] for p in me.polygons]
+        ob.to_mesh_clear()
     for o in objs:
         ev = o.evaluated_get(dg)
         try:
@@ -484,6 +519,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     keep = sc.frame_current
     ground = [o for o in sc.objects if o.type == "MESH" and cls(o) in GROUND_LIKE]
     movers = [o for o in sc.objects if o.parent is None and cls(o) in PEOPLE_LIKE and not o.hide_render
+              and not o.get("wk_set_in")                 # set into a course / a wall on purpose (a hero block)
               and (o.type == "MESH" or (o.type == "EMPTY" and o.instance_collection))]
     # people: the outermost object classed people (a hauler parented to a team root counts; a body mesh parented
     # to its own rig does not count twice)
@@ -504,9 +540,17 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: camera samples skipped ({type(e).__name__}: {e})")
     if camera_rows:
-        centred, ymed = horizon_centred(list(camera_rows.values()))
-        if centred:
-            add("horizon_centre", cam.name, None, ymed, "the horizon splits the frame in half: put it on a third")
+        intent = sc.get("worldkit_horizon", "thirds")       # cfg "horizon" (worldkit.shot): thirds | centre | free | y
+        if isinstance(intent, (int, float)):
+            off, ymed = horizon_off(list(camera_rows.values()), float(intent))
+            if off:
+                add("horizon_off", cam.name, None, ymed, f"the shot asks for the horizon at {float(intent):.2f} "
+                    "of the frame height (camera.on_horizon / camera.fit(horizon=))")
+        elif intent not in ("centre", "center", "free"):
+            centred, ymed = horizon_centred(list(camera_rows.values()))
+            if centred:
+                add("horizon_centre", cam.name, None, ymed, "the horizon splits the frame in half: put it on a third "
+                    "(camera.on_horizon, camera.fit(horizon=)); cfg horizon='centre' when the symmetry is meant")
     smear_bvh = None
     solids = [o for o in ground if cls(o) == "monument"]
     for f in frames:
@@ -671,6 +715,38 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                     f"outside on {', '.join(r.get('outside', [])[:4])}")
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: lens/framing checks skipped ({type(e).__name__}: {e})")
+    try:                                                  # props scattered as instance points: on the ground?
+        from . import instancing as _inst
+        pobjs = _inst.point_instancers(sc)
+        if pobjs:
+            sup = _ground_bvh(_inst.supports(sc, cls))
+            if sup is not None:
+                for name, (n, fl, sk, worst) in _inst.point_gaps(pobjs, sup).items():
+                    if n >= 3 and (fl + sk) > 0.05 * n:
+                        add("floating" if fl >= sk else "sunk", name, None, worst,
+                            f"{fl + sk}/{n} instance points {'above' if fl >= sk else 'inside'} the ground (worst "
+                            f"{worst:+.2f} m): instancing.drop_points")
+        if pobjs and cam is not None:                     # a scattered prop at the lens: an out-of-focus blob
+            from . import track as _tr
+            eyes = [_tr.camera_at(cam, f)[0].translation.copy() for f in range(f0, f1 + 1, 5)]
+            for name, idx in _inst.near_camera_points(pobjs, eyes, 2.5).items():
+                add("props_at_lens", name, None, len(idx), f"{len(idx)} scattered props within 2.5 m of the camera path "
+                    "(instancing.clear_near_camera)")
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: instance points check skipped ({type(e).__name__}: {e})")
+    try:                                                  # people sliced by the frame edge, or a body at the lens
+        from . import crowd as _crowd
+        for r in _crowd.frame_edge_people(sc, (f0, f1), cls):
+            fr = r["frames"][0] if r["frames"] else None
+            if r["problem"] == "lens":
+                add("people_at_lens", r["name"], fr, r["depth"], f"a person {r['depth']:.1f} m from the lens in frame: "
+                    "a blurred blob at the edge (crowd.clear_frame_edges, or move the camera)")
+            else:
+                add("people_cut", r["name"], fr, r["share"], f"cut by the {r['side'] or 'frame'} edge on "
+                    f"{100 * r['share']:.0f} % of the shot while big on screen" + ("" if r["free"] else
+                    " (parented or wk_keep_place: reframe)"))
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: frame-edge people check skipped ({type(e).__name__}: {e})")
     sc.frame_set(keep)
     # companion checks owned by other modules (each optional): world dressing (worldkit.worldqa), heroes
     # (worldkit.hero: a faint mark, a hero not its identity's size; its signature goes in the report for drift)
@@ -698,6 +774,13 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
             heroes = _hero.signature(sc)
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: hero checks skipped ({type(e).__name__}: {e})")
+    for fn in list(PROVIDERS):                           # checks registered by kits (sceneqa.register): e.g. monuments
+        try:
+            for it in fn(sc) or ():
+                add(it["kind"], it["object"], it.get("frame"), it.get("value"), it.get("hint", ""))
+        except Exception as e:                           # noqa: BLE001
+            log(f"sceneqa: {getattr(fn, '__module__', '?')}.{getattr(fn, '__name__', '?')} skipped "
+                f"({type(e).__name__}: {e})")
     # one row per (kind, object): worst value, first frame
     merged = {}
     for it in issues:
@@ -743,6 +826,14 @@ def horizon_centred(rows, band=0.08, share=0.5):
     ys = [horizon_y(r[3:6], r[6]) for r in rows]
     mid = [y for y in ys if abs(y - 0.5) < band]
     return bool(ys) and len(mid) / len(ys) > share, (round(sorted(ys)[len(ys) // 2], 3) if ys else None)
+
+
+def horizon_off(rows, want, band=0.08, share=0.5):
+    """True when the horizon is more than `band` away from the height the shot asks for (`want`, 0 = bottom) on
+    more than `share` of the frames (camera rows as horizon_centred)."""
+    ys = [horizon_y(r[3:6], r[6]) for r in rows]
+    off = [y for y in ys if abs(y - want) > band]
+    return bool(ys) and len(off) / len(ys) > share, (round(sorted(ys)[len(ys) // 2], 3) if ys else None)
 
 
 # ---------------------------------------------------------------- in-camera transitions across shots

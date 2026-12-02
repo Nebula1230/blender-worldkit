@@ -417,6 +417,35 @@ def boat(name, loc, heading, L=20.0, cargo=4, crew=5, sail=True, seed=0, white=T
         w = W * (math.sin(math.pi * u) ** 0.55) + 0.05
         z = Dp + 2.2 * (2 * u - 1) ** 6 * L * 0.05
         return w, z
+    if lines and deck is not None and deck.type == "MESH" and deck.data.vertices:
+        # the deck follows the hull's own plan (preview: a rectangular deck plate stuck out past the lofted
+        # hull at both ends, a ledge with a black wedge under it): rebuilt inside the sheer, 8 cm inboard
+        import bmesh as _bm
+        zs = [v.co.z for v in deck.data.vertices]
+        xs = [v.co.x for v in deck.data.vertices]
+        z1, z0 = max(zs), min(zs)
+        x0, x1 = min(xs), max(xs)
+        bm = _bm.new()
+        top, bot = [], []
+        for i in range(17):
+            x = x0 + (x1 - x0) * i / 16
+            u = min(1.0, max(0.0, x / L + 0.5))
+            w = max(0.05, sheer(u)[0] * 0.92 - 0.08)
+            top.append((x, w))
+        ring = top + [(x, -w) for x, w in reversed(top)]
+        vt = [bm.verts.new((x, y, z1)) for x, y in ring]
+        vb = [bm.verts.new((x, y, z0)) for x, y in ring]
+        bm.faces.new(vt)
+        bm.faces.new(list(reversed(vb)))
+        for k in range(len(ring)):
+            j = (k + 1) % len(ring)
+            bm.faces.new((vb[k], vb[j], vt[j], vt[k]))
+        mats = list(deck.data.materials)
+        bm.to_mesh(deck.data)
+        bm.free()
+        if not deck.data.materials:
+            for m in mats:
+                deck.data.materials.append(m)
     wood = rough_wood()
     for s in (-1, 1):                                        # gunwale rails
         pts = []

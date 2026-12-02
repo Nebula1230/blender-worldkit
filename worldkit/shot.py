@@ -32,7 +32,15 @@ Defaults right for any video (each one a bug class closed once):
     the lens stays physical: deep focus once the focus is far (camera.plausible_dof) and a shutter short enough
     that the near ground does not smear (camera.limit_motion_blur); cfg "lens_physics": False turns both off;
     cfg "subjects" (object names / patterns that must stay whole in frame) and "min_people" (readable people
-    the shot needs, on "min_people_share" of the sampled frames, default all) are stored on the scene for camera.finalize's log and worldkit.sceneqa's checks.
+    the shot needs, on "min_people_share" of the sampled frames, default all) are stored on the scene for camera.finalize's log and worldkit.sceneqa's checks;
+    props scattered as instance points (worldkit.instancing) are put back on the ground after the ground hook
+    (instancing.drop_points: a log does not float over a dip the relief made; cfg "drop_props": False turns it off);
+    scattered props (instance points) within 3 m of the camera path are hidden (instancing.clear_near_camera:
+    no out-of-focus blob at the lens; cfg "clear_near_props": metres, 0 off);
+    nobody near the camera is left sliced by the frame edge or at the lens: free people are moved sideways out of
+    (or into) frame once the camera is animated (crowd.clear_frame_edges; cfg "clear_edges": False turns it off);
+    cfg "horizon" says where the horizon belongs (default "thirds"; "centre" when the symmetry is meant, "free",
+    or a height 0..1): sceneqa checks it (camera.on_horizon / camera.fit(horizon=) place it).
 The stages run in this order; sky (cfg["sky"] -> worldkit.sky.apply) runs after after_shot, handheld
 (cfg["handheld"] -> finish.handheld) after dust, then the render preset; right after after_camera,
 camera.finalize applies a camera.Path's lens options and logs the framing of every screen track (over
@@ -165,8 +173,32 @@ def run(project, quality, args):
         camera.finalize(ctx.scene, log=ctx.log, window=ctx.cfg.get("frame_window"))
     except Exception as e:
         ctx.log(f"framing check skipped ({type(e).__name__}: {e})")
+    hz = ctx.cfg.get("horizon", "thirds")                   # the horizon rule sceneqa checks (thirds | centre | free | y)
+    ctx.scene["worldkit_horizon"] = float(hz) if isinstance(hz, (int, float)) else str(hz)
+    if ctx.cfg.get("clear_edges", True) and ctx.scene.camera is not None:   # nobody sliced by the frame edge
+        try:
+            from . import crowd
+            crowd.clear_frame_edges(ctx.scene, classify=classifier(project), log=ctx.log)
+        except Exception as e:                              # noqa: BLE001
+            ctx.log(f"frame-edge people skipped ({type(e).__name__}: {e})")
+    near = ctx.cfg.get("clear_near_props", 3.0)              # no prop blob at the lens
+    if near and ctx.scene.camera is not None:
+        try:
+            from . import instancing
+            instancing.clear_near_camera(ctx.scene, radius=float(near), log=ctx.log)
+        except Exception as e:                              # noqa: BLE001
+            ctx.log(f"near-camera props skipped ({type(e).__name__}: {e})")
     ctx.log("shot built")
     _hook(ctx, "ground")
+    if ctx.cfg.get("drop_props", True):                      # props scattered before the relief: back on it
+        try:
+            from . import instancing
+            objs = instancing.point_instancers(ctx.scene)
+            if objs:
+                n = instancing.drop_points(objs, instancing.supports(ctx.scene, classifier(project)))
+                ctx.log(f"props: {n} instance points put back on the ground ({len(objs)} instancers)")
+        except Exception as e:                              # noqa: BLE001
+            ctx.log(f"props drop skipped ({type(e).__name__}: {e})")
     _hook(ctx, "water")
     _hook(ctx, "detail")
     if ctx.cfg.get("scatter"):

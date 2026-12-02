@@ -2,6 +2,7 @@
 
     from worldkit.kits.medieval_cairo import street
     street.minaret("minaret", (9.0, 62.0, 0.0), height=42.0, seed=5)     # origin = centre of its base
+    street.ground("street", (-30, 30, -40, 2))                           # packed-earth street over the area
 
 A Mamluk minaret (14th-15th c., e.g. al-Mardani, Qaytbay): a square shaft, an octagonal second stage, a round third
 stage, each topped by a balcony on a corbelled (muqarnas-like) ring, then an open pavilion and a bulb finial.
@@ -95,3 +96,28 @@ def minaret(name, origin=(0.0, 0.0, 0.0), height=40.0, width=None, seed=1, mater
         ob["wk_class"] = "monument"
     root.matrix_world = Matrix.Translation(Vector(origin))
     return root
+
+
+def ground(name, area, z=0.012, cell=1.0, relief=0.03, seed=1, material="street"):
+    """The street surface over `area` (x0, x1, y0, y1): packed, trodden earth with a few centimetres of relief
+    (wheel ruts and footpaths are not modelled), in the kit's "street" material (CONFIG; configure(street=...)),
+    just above the scene's ground plane. A city street never shows the desert's wind ripples. Returns the object."""
+    from mathutils import noise
+    x0, x1, y0, y1 = area
+    nx, ny = max(1, int((x1 - x0) / cell)), max(1, int((y1 - y0) / cell))
+    bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=nx, y_segments=ny, size=0.5)
+    off = Vector((seed * 13.1, seed * 7.7, 0.0))
+    for v in bm.verts:
+        x, y = x0 + (v.co.x + 0.5) * (x1 - x0), y0 + (v.co.y + 0.5) * (y1 - y0)
+        v.co = (x, y, z + relief * noise.noise(Vector((x / 6.0, y / 6.0, 0.0)) + off))
+    for f in bm.faces:
+        f.smooth = True
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    me.materials.append(_mat(material, f"mc_{material}"))
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    ob["wk_class"] = "ground"
+    return ob

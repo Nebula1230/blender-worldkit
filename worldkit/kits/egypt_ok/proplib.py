@@ -237,8 +237,10 @@ def props():
     for f in ((0, 3, 2, 1), (0, 1, 4), (3, 5, 2), (0, 4, 5, 3), (1, 2, 5, 4)):
         bm.faces.new([vs[i] for i in f])
     items.append(("wedge", _obj("wedge", bm, wood)))
-    items.append(("jar", _obj("zir", _lathe_bm([(0.0, 0.0), (0.10, 0.0), (0.26, 0.22), (0.30, 0.45), (0.24, 0.70), (0.13, 0.80),
-                                                  (0.15, 0.86), (0.13, 0.86), (0.11, 0.80)]), jar, True)))
+    # zir (storage / water jar): narrow foot, full belly, a clear neck and a rolled rim (preview: a neckless egg)
+    items.append(("jar", _obj("zir", _lathe_bm([(0.0, 0.0), (0.05, 0.0), (0.20, 0.12), (0.28, 0.34), (0.28, 0.50),
+                                                  (0.21, 0.64), (0.115, 0.72), (0.095, 0.79), (0.10, 0.85), (0.135, 0.875),
+                                                  (0.13, 0.895), (0.09, 0.89), (0.08, 0.83)]), jar, True)))
     items.append(("jar", _obj("jug", _lathe_bm([(0.0, 0.0), (0.06, 0.0), (0.14, 0.12), (0.15, 0.26), (0.08, 0.36), (0.05, 0.42),
                                                   (0.065, 0.45), (0.05, 0.45)]), jar, True)))
     items.append(("basket", _obj("basket", _lathe_bm([(0.0, 0.0), (0.20, 0.0), (0.30, 0.10), (0.33, 0.24), (0.31, 0.24), (0.28, 0.11), (0.18, 0.02), (0.0, 0.02)], 20), reed, True)))
@@ -266,11 +268,21 @@ def props():
                 h = H_ + (0.25 if y < 0 else -0.05)
                 c = bmesh.ops.create_cone(bm, cap_ends=True, segments=8, radius1=0.06, radius2=0.05, depth=h)
                 bmesh.ops.translate(bm, verts=c["verts"], vec=(x, y, h / 2))
+        for y in (-D_ / 2, D_ / 2):                              # the two beams the mat lies on
+            c = bmesh.ops.create_cone(bm, cap_ends=True, segments=6, radius1=0.05, radius2=0.05, depth=W_ + 0.3)
+            bmesh.ops.rotate(bm, verts=c["verts"], cent=(0, 0, 0), matrix=Matrix.Rotation(math.pi / 2, 3, "Y"))
+            bmesh.ops.translate(bm, verts=c["verts"], vec=(0, y, H_ + (0.25 if y < 0 else -0.05) + 0.03))
         post_faces = len(bm.faces)
-        c = bmesh.ops.create_cube(bm, size=1.0)
-        bmesh.ops.scale(bm, verts=c["verts"], vec=(W_ + 0.6, D_ + 0.6, 0.06))
-        bmesh.ops.rotate(bm, verts=c["verts"], cent=(0, 0, 0), matrix=Matrix.Rotation(math.radians(6), 3, "X"))
-        bmesh.ops.translate(bm, verts=c["verts"], vec=(0, 0, H_ + 0.12))
+        # the reed mat: sagging between the beams, leaning to the back, frayed and uneven at its edges (preview:
+        # a flat tilted slab on four legs read as a picnic table / a solar panel from the crane)
+        g = bmesh.ops.create_grid(bm, x_segments=10, y_segments=7, size=0.5)
+        for v in g["verts"]:
+            u, w_ = v.co.x * 2, v.co.y * 2                           # -1..1
+            edge = max(abs(u), abs(w_)) > 0.99
+            x = u * (W_ + 0.7) / 2 + (rnd.uniform(-0.14, 0.14) if edge else 0.0)
+            y = w_ * (D_ + 0.6) / 2 + (rnd.uniform(-0.12, 0.12) if edge else 0.0)
+            sag = -0.14 * (1 - u * u) * (1 - min(1.0, (w_ * D_ / (D_ + 0.6)) ** 2))
+            v.co = (x, y, H_ + 0.13 - 0.15 * w_ + sag + rnd.uniform(-0.02, 0.02))
         for i, f in enumerate(bm.faces):
             f.material_index = 0 if i < post_faces else 1
         o = _obj("shelter", bm, bark)

@@ -6,6 +6,8 @@ stockpiles on log rollers with their tools, and pyramid courses laid as rings of
     col = core_set()                                                # 24 block shapes + 6 with masons' marks
     courses_object("Pyramid", [(z, h), ...], backing_mat, half=115.0, full_h=146.6, partial=True)
     ob = hero_block("hero", (1.3, 1.0, 0.85), seed=2560)              # close-up block: dense mesh, chisel marks
+    dress_to_slope(ob, 51.84)                                       # the same block set in a dressed casing face
+    pyramids: worldkit.kits.egypt_ok.pyramid (one builder, any stage); courses_object below is legacy
 
 Every block set is an instance collection in VSETS (built once per scene, seeded by name).
 """
@@ -193,6 +195,50 @@ def densify(bm, spacing, max_faces=400_000):
     return bm
 
 
+def hero_material(name="tura_hero", tex="rock_boulder_dry", tile=2.5, tint=(1.0, 0.97, 0.90), flat=0.72, grain=0.05,
+                  rough=0.55):
+    """The hero block's stone: fine white Tura limestone, the same in every shot. The scan is kept for its grain
+    only (`flat` of its contrast removed: no marble veins, no dirty patches), plus a fine grain noise; lookdev's
+    palette (rule tura*) sets its albedo like every other Tura stone. Not per-instance: one block, one look."""
+    m = bpy.data.materials.get(name)
+    if m:
+        return m
+    from ._base import pbr
+    from .detail import G, _base_col, _bsdf
+    m = pbr(name, tex, tile, tint=tint, tint_mix=0.45, bright=1.5, rough_add=0.0)
+    g = G(m.node_tree)
+    b = _bsdf(m)
+    tc = g.N.new("ShaderNodeTexCoord")
+    c = _base_col(b)
+    c = g.mix(flat, c, (0.80, 0.76, 0.68, 1.0))                     # keep the grain, drop the veins
+    fine = g.noise(tc.outputs["Object"], 45.0, 4.0)["Fac"]
+    c = g.mix(1.0, c, g.comb(*(g.rng(fine, 0.3, 0.7, 1 - grain, 1 + grain),) * 3), "MULTIPLY")
+    g.L.new(c, b.inputs["Base Color"])
+    r = g.m("ADD", rough, g.m("MULTIPLY", g.m("SUBTRACT", fine, 0.5), 0.12))
+    g.L.new(r, b.inputs["Roughness"])
+    m["wk_hero_material"] = 1
+    return m
+
+
+def dress_to_slope(ob, slope_deg, face="-Y", proud=0.003, band=0.35):
+    """Cut a box block's `face` to a casing slope (a block set in a dressed pyramid face): the face's vertices
+    move out so the face leans back at `slope_deg` from the horizontal, its top edge fixed, `proud` m in front
+    of the ideal plane so the stone reads as one block in the smooth casing. Only the front `band` m deforms;
+    the marked (opposite) face is untouched."""
+    me = ob.data
+    L, Dp, H = ob["dims"]
+    k = 1.0 / math.tan(math.radians(slope_deg))
+    ax, sg = {"-Y": (1, -1), "+Y": (1, 1), "-X": (0, -1), "+X": (0, 1)}[face]
+    half = (Dp if ax == 1 else L) / 2
+    for v in me.vertices:
+        d = v.co[ax] * sg                                           # distance toward the face
+        wgt = min(1.0, max(0.0, (d - (half - band)) / band))
+        v.co[ax] += sg * wgt * ((H - v.co.z) * k + proud)
+    me.update()
+    ob["dressed_slope"] = slope_deg
+    return ob
+
+
 def hero_block(name, size, seed=2560, mat=None, chips=(0, 1), chip=(0.03, 0.07), chisel=True, spacing=0.016,
                depth=0.0025, sharp=50.0):
     """A block built to be seen at 4K: the dressed-block shape (_block_bm, few chips; same shape as a plain block
@@ -201,7 +247,7 @@ def hero_block(name, size, seed=2560, mat=None, chips=(0, 1), chip=(0.03, 0.07),
     decal can sit on them). ~210k triangles (~75 MB on the GPU) for 1.3 x 1.0 x 0.85 m at 16 mm, 1.8 s.
     chisel=False or spacing=0: the plain low-poly block (bump only)."""
     L, Dp, H = size
-    base = mat or M_tura()
+    base = mat or hero_material()
     bm = _block_bm(L, Dp, H, random.Random(seed), chips=chips, chip=chip)
     dense = bool(chisel and spacing)
     if dense:
@@ -218,10 +264,12 @@ def hero_block(name, size, seed=2560, mat=None, chips=(0, 1), chip=(0.03, 0.07),
     ob = bpy.data.objects.new(name, me)
     ob["detailed"] = 1
     ob["dims"] = (L, Dp, H)
+    ob["wk_hero_seed"] = seed
     return ob
 
 
 # ---------------------------------------------------------------- pyramid courses
+# (legacy: worldkit.kits.egypt_ok.pyramid.build is the one pyramid builder; these stay for old projects)
 HC = (0.65, 0.95, 1.3)                  # block height classes (Giza courses are 0.55-1.42 m)
 LC = (1.05, 1.4, 1.8, 2.2)              # lengths
 DEPTH = 1.35

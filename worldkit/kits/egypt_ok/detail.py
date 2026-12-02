@@ -277,11 +277,14 @@ def _tilt_normal(g, bsdf, rand_col, amount):
 # ================================================================== 1. polished casing
 def casing(name="casing_hq", tex="rock_boulder_dry", tile=5.0, tint=(1.0, 0.96, 0.88), bright=1.35, course=1.15,
            length=1.8, irregular=0.25, joint=0.0015, wear=0.012, tone=0.05, polish=(0.14, 0.32), tilt=0.012,
-           dust=(0.66, 0.60, 0.50), disp=0.004, seed=0.0):
+           dust=(0.66, 0.60, 0.50), disp=0.004, seed=0.0, flat=0.55, joint_shadow=0.012, shadow=0.16, obj_tone=0.05):
     """Polished fine limestone casing laid in courses: offset courses of varying height, hairline joints with
     faint dust, per-block tone, polish and a hair of tilt (glints block by block), worn arrises. Courses are
     horizontal in object space; blocks run along each face (any slope). disp: inward displacement (m) of joints
-    and arrises where the mesh is dense (see refine_near). Returns the existing material when there is one."""
+    and arrises where the mesh is dense (see refine_near). Returns the existing material when there is one.
+    Read at every distance (no texture pop, no tiling): `flat` of the scan's contrast is removed (a polished fine
+    limestone, not terrazzo), a faint `joint_shadow` m band darkens each joint by `shadow` so courses read from
+    afar as from near, and each object gets its own tone (+-obj_tone: neighbouring monuments separate)."""
     m = bpy.data.materials.get(name)
     if m:
         return m
@@ -298,8 +301,13 @@ def casing(name="casing_hq", tex="rock_boulder_dry", tile=5.0, tint=(1.0, 0.96, 
     jl = g.rng(edge, joint * 0.5, joint * 1.5, 1.0, 0.0)              # the hairline
     wz = g.m("MULTIPLY", g.rng(edge, 0.0, wear, 1.0, 0.0, smooth=True), g.rng(fine, 0.42, 0.6))   # chipped arris
     col = _base_col(b)
+    col = g.mix(flat, col, (*tint, 1.0))                                                         # polished: no speckle
+    oi = g.N.new("ShaderNodeObjectInfo")
+    col = g.mix(1.0, col, g.comb(*(g.rng(oi.outputs["Random"], 0.0, 1.0, 1 - obj_tone, 1 + obj_tone),) * 3), "MULTIPLY")
     col = g.mix(1.0, col, g.comb(*(g.rng(idr["Y"], 0.0, 1.0, 1 - tone, 1 + tone),) * 3), "MULTIPLY")
     col = g.mix(g.m("MULTIPLY", idr["Z"], 0.35), col, (1.0, 0.94, 0.84), "MULTIPLY")              # warm/cool stones
+    js = g.rng(edge, joint_shadow * 0.3, joint_shadow, shadow, 0.0, smooth=True)                 # joints read far
+    col = g.mix(js, col, (0.55, 0.50, 0.44, 1.0), "MULTIPLY")
     col = g.mix(g.m("ADD", g.m("MULTIPLY", jl, 0.85), g.m("MULTIPLY", wz, 0.3), clamp=True), col, (*dust, 1.0))
     g.L.new(col, b.inputs["Base Color"])
     img_r = _linked(b.inputs["Roughness"])

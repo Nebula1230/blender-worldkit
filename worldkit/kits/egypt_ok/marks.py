@@ -12,7 +12,7 @@ import math
 
 from ... import decal
 
-OCHRE = ((0.30, 0.065, 0.03), (0.52, 0.12, 0.05))          # dark, light red ochre (decal.material colour)
+OCHRE = decal.OCHRE                                       # dark, light red ochre (decal.material colour)
 
 
 def _chick(S_, cx, cy):

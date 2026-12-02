@@ -10,7 +10,9 @@ CONFIG = {"pbr": None, "res": "2k",
           # textures without their own block pattern (each mesh stone is already a block)
           "rough": ("worn_rock_natural_01", 1.2, dict(tint=(0.93, 0.84, 0.68), tint_mix=0.5, bright=1.15, sat=0.7)),
           "white": ("sandstone_cracks", 1.4, dict(tint=(1.0, 0.97, 0.90), tint_mix=0.6, bright=1.35, sat=0.5)),
-          "mortar": ("white_rough_plaster", 1.0, dict(tint=(0.86, 0.74, 0.56), tint_mix=0.7, bright=1.0, sat=0.8))}   # beige lime
+          "mortar": ("white_rough_plaster", 1.0, dict(tint=(0.86, 0.74, 0.56), tint_mix=0.7, bright=1.0, sat=0.8)),   # beige lime
+          # the street: packed dry earth trodden flat (never the desert's wind-rippled sand)
+          "street": ("brown_mud_dry", 2.2, dict(tint=(0.80, 0.70, 0.56), tint_mix=0.5, bright=1.0, sat=0.7))}
 
 
 def configure(**kw):

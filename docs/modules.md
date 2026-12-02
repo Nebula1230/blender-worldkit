@@ -619,3 +619,32 @@ python3 post/realism.py accept OUT/<shot> --spec reel.json     # reference frame
   (`save_node`, `custom_nodes`). `preflight()` checks the server has every node class and model file before the first chunk.
 - **Library:** `realism_preset/<name>` units hold the look settings (no QA, no shot timing). `texture/ref_<video>_<shot>` holds the accepted reference frames.
 
+
+## Framing and dressing defaults (preview audit 2026-12-02, minor rows)
+
+```python
+tgt, lens, ok = camera.fit(eye, points, margin=0.06, horizon=2 / 3)   # pitch from the horizon rule, lens to fit
+keys = camera.on_horizon(keys, 2 / 3, move="eye")                    # crane the eye (aim kept) or move="aim"
+crowd.frame_edge_people(scene)                                       # who the frame edge slices / who is at the lens
+instancing.drop_points(instancing.point_instancers(), instancing.supports())   # props back on the relief
+```
+
+- **Horizon on a third** (`camera.horizon_pitch`, `horizon_height`, `on_horizon(keys, y, move="eye"|"aim", times=)`,
+  `fit(..., horizon=y)`). cfg `horizon` per shot: `"thirds"` (default), `"centre"` / `"free"` (symmetry meant), or a
+  height 0..1; `worldkit.shot` stores it, `sceneqa` reports `horizon_centre` / `horizon_off`.
+- **People sliced by the frame edge** (`camera.edge_state`, `camera.EDGE_RULE`, `camera.edge_verdict`: cut while
+  >= 8 % of the frame tall on more than half the shot, or while >= 25 % tall for 0.5 s in a row; in frame closer than
+  1.5 m to the lens). `crowd.clear_frame_edges` (run by `shot.run` after the camera; cfg `clear_edges`) slides free
+  people sideways out of (or into) frame, off solids, back on the ground; parented people and `wk_keep_place` ones are
+  only reported. sceneqa: `people_cut`, `people_at_lens`.
+- **Props on the ground**: `instancing.drop_points` puts instance points back on the surface under them after the
+  `ground` hook (cfg `drop_props`; original heights kept in attribute `z0`, idempotent); sceneqa reports instance
+  points off the ground as `floating` / `sunk`. `instancing.clear_near_camera` (cfg `clear_near_props`, metres) hides props within 3 m of the camera path; sceneqa `props_at_lens` (2.5 m).
+- **worldqa**: `clone_grid` (12+ identical pieces on a rigid grid; `lattice_regular`), `on_water` (instances standing
+  on open water > 3 m from the banks).
+- **fauna**: shaped two-face wings with a dihedral (`wing_points`), gliders keep flexing (`flap_keys`), matte egrets.
+- **camps**: water-station rows draw from the first `STATION_VARIANTS` jars at `STATION_SCALE`, uneven gaps, off the
+  line, gaps. **egypt_ok.proplib**: the zir has a neck and a rolled rim; reed shelters have a sagging, frayed, leaning
+  mat on two beams. **egypt_ok.boats**: with `lines=True` the deck is rebuilt inside the hull's plan.
+- **medieval_cairo.street.ground(name, area)**: packed-earth street surface (CONFIG `street`), never desert ripples.
+- Tests: `tests/test_framing_dressing.py`.

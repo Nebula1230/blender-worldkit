@@ -9,12 +9,44 @@ shown as a thin decal on one face of an object, optionally revealed stroke by st
 
 Helpers: `line(pts, w)`, `arc(cx, cy, rx, ry, a0, a1, n, w)` and `rounded_rect(...)` build stroke lists.
 Image and material are cached by name; the image is packed into the .blend (render jobs need no files).
+Readability guard: `contrast(material, base_albedo)` estimates the mark's Weber luminance contrast against the
+surface it is painted on, after opacity and wear (worldkit.hero.qa flags marks below hero.MIN_CONTRAST).
 """
 import math
 
-import bpy
+try:
+    import bpy
+except ImportError:                                      # contrast() / survival() run without Blender
+    bpy = None
 
 FPS = 30
+OCHRE = ((0.30, 0.065, 0.03), (0.52, 0.12, 0.05))      # dark, light red ochre (linear)
+
+
+def _lum(c):
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+
+def survival(wear, sd=0.075):
+    """Share of the paint left by material(wear=): the noise (mean ~0.5) must exceed ~0.40 + 0.3 * wear."""
+    if wear <= 0:
+        return 1.0
+    t = 0.40 + 0.3 * wear
+    return 0.5 * math.erfc((t - 0.5) / (sd * math.sqrt(2)))
+
+
+def contrast(m, base_albedo, coverage=1.0):
+    """Weber contrast (base - mark) / base of a decal material (made by material()) on a surface of linear
+    `base_albedo`: pigment luminance, opacity and wear survival. 0 = invisible; a fresh ochre mark on white
+    limestone ~0.6; >= 0.3 reads from a few metres."""
+    if m is None:
+        return 0.0
+    get = m.get if hasattr(m, "get") else (lambda k, d=None: d)
+    col = get("wk_colour") or OCHRE
+    paint = sum(_lum(c) for c in col) / len(col)
+    base = _lum(base_albedo) or 1e-6
+    a = float(get("wk_opacity", 0.93)) * survival(float(get("wk_wear", 0.0))) * coverage
+    return max(0.0, a * (base - paint) / base)
 
 
 def line(pts, w=11.0):
@@ -88,7 +120,7 @@ def image(name, strokes, size=(1024, 512), seed=4, dry=0.45):
     return img
 
 
-def material(name, img, colour=((0.30, 0.065, 0.03), (0.52, 0.12, 0.05)), roughness=0.88, opacity=0.93,
+def material(name, img, colour=OCHRE, roughness=0.88, opacity=0.93,
              reveal=None, fps=FPS, wear=0.0, wear_scale=9.0):
     """Paint material from a decal image. colour = (dark, light) pigment, varied by noise. reveal = (t0, t1):
     strokes appear in painting order between those times (seconds). wear 0..1: centuries of weathering, the
@@ -98,6 +130,9 @@ def material(name, img, colour=((0.30, 0.065, 0.03), (0.52, 0.12, 0.05)), roughn
     if m is not None:
         return m
     m = bpy.data.materials.new(key)
+    m["wk_colour"] = [list(c) for c in colour]
+    m["wk_opacity"] = float(opacity)
+    m["wk_wear"] = float(wear)
     m.use_nodes = True
     nt = m.node_tree
     b = nt.nodes["Principled BSDF"]
