@@ -442,7 +442,9 @@ def main():
         sh_out = out_of(cmd)
         if os.path.exists(os.path.join(sh_out, "scene.blend")) or sid in pending:
             return False
-        need = float(os.environ.get("WORLDKIT_PREBUILD_MIN_GB", "16"))
+        # RAM a build needs (its measured estimate from an earlier build of the shot, else 6 GB) + a 4 GB reserve,
+        # on top of the builds already running (their RAM is already counted out of MemAvailable)
+        need = float(os.environ.get("WORLDKIT_PREBUILD_MIN_GB", 0)) or (_build_ram_gb(sh_out) + 4.0)
         if _mem_available_gb() < need and not hw_profile:
             print(f"   prebuild of {sid} skipped: less than {need:.0f} GB of RAM free", flush=True)
             return False
@@ -454,6 +456,18 @@ def main():
         return True
 
     hw_profile = bool(os.environ.get("WORLDKIT_HW_PROFILE"))
+
+    def _build_ram_gb(sh_out):
+        try:
+            return max(2.0, json.load(open(os.path.join(sh_out, "scene.json"))).get("ram_estimate_mb", 6144) / 1024.0)
+        except (OSError, ValueError):
+            return 6.0
+
+    def _builds_cap(hw):
+        """Builds at once: cores / 2 (a build is mostly one Python thread plus Blender's evaluation threads), at least
+        1, at most WORLDKIT_MAX_BUILDS (default 4); RAM is checked per build in start_build."""
+        cap = int(os.environ.get("WORLDKIT_MAX_BUILDS", "4"))
+        return max(1, min(cap, int(hw.get("cpu_cores", 2)) // 2))
     lanes = gplan["lanes"]
     if lanes > 1 or (not explicit_lanes and hw["gpus"] and len(cmds) > 1):   # elastic: may grow from 1
         # several shots at once: a shot starts when its renders fit next to the running ones (estimate + live VRAM);
@@ -528,14 +542,21 @@ def main():
                     else:
                         done_builds.add(sid)
                     pending.pop(sid)
-            if prebuild and not pending:                     # one build at a time: the first unbuilt shot
+            # builds in parallel: a preview renders few frames, so building scenes (CPU) is most of the job; as many
+            # builds at once as cores, RAM and the CPU load allow (WORLDKIT_MAX_BUILDS caps it), unbuilt shots in order
+            if prebuild:
+                cap = _builds_cap(hw)
+                busy = cpu_meter.busy if hw["gpus"] else None
                 for i in queue:
-                    sid = cmds[i][0]
-                    if sid in built_skip or os.path.exists(os.path.join(out_of(cmds[i][2]), "scene.blend")):
-                        continue
-                    if start_build(i):
+                    if len(pending) >= cap or (pending and busy is not None and busy * 100 >= elastic.cpu_high):
                         break
-                    built_skip.add(sid)                      # cannot prebuild (RAM): it builds when it starts
+                    sid = cmds[i][0]
+                    if sid in pending or sid in built_skip or os.path.exists(os.path.join(out_of(cmds[i][2]), "scene.blend")):
+                        continue
+                    if not start_build(i):
+                        if not pending:
+                            built_skip.add(sid)              # cannot prebuild (RAM): it builds when it starts
+                        break
             blocked = any(r.get("block") for r in running)
             if queue and len(running) < lanes and not blocked:
                 n_run = n_workers

@@ -270,6 +270,7 @@ if a[:1] == ["--task"]:                       # a GPU side task (TRELLIS, foley.
     sys.exit(0)
 if tail[:1] == ["build"]:
     scene, out, quality, sargs = tail[1], tail[2], tail[3], tail[4:]
+    log("BSTART", os.path.basename(out), quality, time.time())
     time.sleep(float(os.environ.get("FAKE_BUILD_S", "0.3")))
     gate("BUILD")
     os.makedirs(os.path.join(out, "frames"), exist_ok=True)
@@ -1165,3 +1166,19 @@ def test_elastic_judges_bursty_utilisation_by_its_mean():
     for k in range(12):                                       # busy for real: mean ~95 %
         e2.feed(k, {0: 99.0 if k % 3 else 88.0}, 0.5)
     assert e2.step(11) == 0
+
+
+def test_fake_builds_run_in_parallel(fake):
+    """Previews render few frames: building scenes is most of the job, so several build at once (cores/2, RAM)."""
+    prof = dict(G.PROFILES["L4"], cpu_cores=8)
+    shots = [{"id": f"S{i}"} for i in range(1, 6)]
+    r, calls = fake(shots, profile=prof, est={s["id"]: 3000 for s in shots}, frames=2,
+                    env_extra={"FAKE_BUILD_S": "1.0", "FAKE_FRAME_S": "0.05", "WORLDKIT_PROBE": "0"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    ev = sorted(((float(p[3]), 1 if p[0] == "BSTART" else -1) for p in (c.split() for c in calls)
+                 if p[0] in ("BSTART", "BUILD")), key=lambda e: (e[0], e[1]))
+    live = peak = 0
+    for _, d in ev:
+        live += d
+        peak = max(peak, live)
+    assert peak >= 3, f"builds overlapped at most {peak}"   # 8 cores / 2 = 4 at once (the first shot builds alone)
