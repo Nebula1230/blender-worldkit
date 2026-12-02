@@ -233,7 +233,8 @@ def blend_material(name, layers, res="2k"):
     """Smoothly blended terrain material (no per-face edges): the first layer is the base, each next layer is
     mixed in by its mask. Layer keys: asset (Poly Haven texture), tile (m), tint, tint_mix, bright, sat,
     rough_add, mask = ("slope", nz_start, nz_full) | ("below", z_start, z_full) | ("noise", scale, lo, hi),
-    jitter (noise on the mask edge), macro (large tonal patches), ripples (wind-ripple bump, for sand)."""
+    jitter (noise on the mask edge), macro (large tonal patches + mid-scale breakup), ripples (wind-ripple bump,
+    for sand), antitile (default True: two rotated samples blended by noise, no visible repeat)."""
     from . import polyhaven as ph
     if name in bpy.data.materials:
         return bpy.data.materials[name]
@@ -278,9 +279,31 @@ def blend_material(name, layers, res="2k"):
         L.new(c, n.inputs[ib])
         return n.outputs[out]
 
-    def layer_nodes(ly):
+    def one(ly, co):
         return ph.box_layer(nt, ly["asset"], ly.get("tile", 2.0), res, tint=ly.get("tint", (1, 1, 1)), tint_mix=ly.get("tint_mix", 0.0),
-                            bright=ly.get("bright", 1.0), sat=ly.get("sat", 1.0), rough_add=ly.get("rough_add", 0.0), coord=coord)
+                            bright=ly.get("bright", 1.0), sat=ly.get("sat", 1.0), rough_add=ly.get("rough_add", 0.0), coord=co)
+
+    def layer_nodes(ly):
+        """One layer; antitile (default on): the texture sampled twice, the second copy rotated and shifted, the two
+        blended by slow noise, so a scan tiled over hundreds of metres never shows its repeat (a cliff read as
+        a tiled brick wall)."""
+        a = one(ly, coord)
+        if not ly.get("antitile", True):
+            return a
+        rot = N.new("ShaderNodeVectorRotate")
+        rot.rotation_type = "Z_AXIS"
+        rot.inputs["Angle"].default_value = 0.83 + 0.37 * len(N) % 1.0
+        L.new(coord, rot.inputs["Vector"])
+        sh = N.new("ShaderNodeVectorMath")
+        sh.inputs[1].default_value = (37.3 * ly.get("tile", 2.0), 11.9 * ly.get("tile", 2.0), 5.1)
+        L.new(rot.outputs["Vector"], sh.inputs[0])
+        bb = one(ly, sh.outputs["Vector"])
+        t = ly.get("tile", 2.0)
+        w = mrange(noise_fac(0.9 / max(t, 0.5), 3.0), 0.42, 0.58)
+        outs = []
+        for xa, xb, kind in zip(a, bb, ("RGBA", "FLOAT", "VECTOR")):
+            outs.append(None if xa is None or xb is None else mixer(kind, w, xa, xb))
+        return tuple(outs)
     base = layers[0]
     col, rough, nor = layer_nodes(base)
     if base.get("macro"):
@@ -297,6 +320,21 @@ def blend_material(name, layers, res="2k"):
         L.new(col, m.inputs[6])
         L.new(tone.outputs["Color"], m.inputs[7])
         col = m.outputs[2]
+        # mid-scale breakup (3-8 m): gravel spreads, wind-sorted paler sand, so ground seen from 20-200 m is never
+        # one flat colour between the texture's grain and the 50 m patches
+        mid = N.new("ShaderNodeValToRGB")
+        mid.color_ramp.elements[0].position = 0.3
+        mid.color_ramp.elements[0].color = (0.86, 0.82, 0.76, 1)
+        mid.color_ramp.elements[1].position = 0.7
+        mid.color_ramp.elements[1].color = (1.06, 1.03, 0.98, 1)
+        L.new(noise_fac(0.2, 6.0), mid.inputs["Fac"])
+        m2 = N.new("ShaderNodeMix")
+        m2.data_type = "RGBA"
+        m2.blend_type = "MULTIPLY"
+        m2.inputs["Factor"].default_value = 1.0
+        L.new(col, m2.inputs[6])
+        L.new(mid.outputs["Color"], m2.inputs[7])
+        col = m2.outputs[2]
     ripple_mask = None
     for ly in layers[1:]:
         c2, r2, n2 = layer_nodes(ly)
@@ -349,6 +387,146 @@ def blend_material(name, layers, res="2k"):
     if nor is not None:
         L.new(nor, b.inputs["Normal"])
     return mat
+
+
+def add_tracks(mat, paths, width=6.0, cell=0.25, gauge=0.84, name=None, max_px=4096):
+    """Trodden haul tracks on an existing terrain material (any blend_material, or any material whose objects
+    sit at the world origin): along each path (a polyline of (x, y)) a band `width` m wide of compacted, darker,
+    smoother ground with no wind ripples, scored by sledge-runner grooves `gauge` m apart (many passages, so
+    several offset pairs) and fading out at its edges. A busy work site is never pristine ripple sand.
+    Baked once into a small mask image (R: track, G: lateral offset), packed into the .blend. Returns the image."""
+    import numpy as np
+    segs = []
+    for pts in paths:
+        segs += [((float(a[0]), float(a[1])), (float(b[0]), float(b[1]))) for a, b in zip(pts[:-1], pts[1:])]
+    if not segs:
+        return None
+    pad = width * 1.5
+    x0 = min(min(a[0], b[0]) for a, b in segs) - pad
+    x1 = max(max(a[0], b[0]) for a, b in segs) + pad
+    y0 = min(min(a[1], b[1]) for a, b in segs) - pad
+    y1 = max(max(a[1], b[1]) for a, b in segs) + pad
+    c = max(cell, (x1 - x0) / max_px, (y1 - y0) / max_px)
+    nx, ny = int(math.ceil((x1 - x0) / c)), int(math.ceil((y1 - y0) / c))
+    X, Y = np.meshgrid(x0 + (np.arange(nx) + 0.5) * c, y0 + (np.arange(ny) + 0.5) * c)
+    best = np.full(X.shape, 1e9, np.float32)
+    lat = np.zeros(X.shape, np.float32)
+    for (ax, ay), (bx, by) in segs:
+        dx, dy = bx - ax, by - ay
+        L2 = max(dx * dx + dy * dy, 1e-9)
+        u = np.clip(((X - ax) * dx + (Y - ay) * dy) / L2, 0.0, 1.0)
+        px, py = X - (ax + u * dx), Y - (ay + u * dy)
+        d = np.hypot(px, py)
+        side = np.sign(px * -dy + py * dx)
+        nearer = d < best
+        best = np.where(nearer, d, best)
+        lat = np.where(nearer, d * side, lat)
+    hw = width / 2
+    t = np.clip((best - hw * 0.7) / (hw * 0.6), 0.0, 1.0)
+    mask = 1.0 - t * t * (3 - 2 * t)
+    rgba = np.zeros((ny, nx, 4), np.float32)
+    rgba[..., 0] = mask
+    rgba[..., 1] = np.clip(lat / (2 * width) + 0.5, 0.0, 1.0)
+    rgba[..., 3] = 1.0
+    name = name or f"wk_tracks_{mat.name}"
+    img = bpy.data.images.get(name)
+    if img is not None:
+        bpy.data.images.remove(img)
+    img = bpy.data.images.new(name, nx, ny, alpha=False)
+    img.colorspace_settings.name = "Non-Color"
+    img.pixels.foreach_set(rgba.ravel())
+    img.pack()
+    nt = mat.node_tree
+    N, L = nt.nodes, nt.links
+    b = next(n for n in N if n.bl_idname == "ShaderNodeBsdfPrincipled")
+    tc = N.new("ShaderNodeTexCoord")
+    mp = N.new("ShaderNodeMapping")
+    mp.inputs["Location"].default_value = (-x0 / (nx * c), -y0 / (ny * c), 0.0)
+    mp.inputs["Scale"].default_value = (1.0 / (nx * c), 1.0 / (ny * c), 1.0)
+    L.new(tc.outputs["Object"], mp.inputs["Vector"])
+    tex = N.new("ShaderNodeTexImage")
+    tex.image = img
+    tex.extension = "CLIP"
+    tex.interpolation = "Linear"
+    L.new(mp.outputs["Vector"], tex.inputs["Vector"])
+    sep = N.new("ShaderNodeSeparateColor")
+    L.new(tex.outputs["Color"], sep.inputs["Color"])
+    nz = N.new("ShaderNodeTexNoise")                       # trampling is patchy
+    nz.inputs["Scale"].default_value = 0.6
+    L.new(tc.outputs["Object"], nz.inputs["Vector"])
+    mk = N.new("ShaderNodeMath")
+    mk.operation = "MULTIPLY"
+    mk.use_clamp = True
+    L.new(sep.outputs["Red"], mk.inputs[0])
+    mr = N.new("ShaderNodeMapRange")
+    mr.inputs["To Min"].default_value = 0.65
+    mr.inputs["To Max"].default_value = 1.25
+    L.new(nz.outputs["Fac"], mr.inputs["Value"])
+    L.new(mr.outputs["Result"], mk.inputs[1])
+    m = mk.outputs[0]
+    for wv in [n for n in N if n.bl_idname == "ShaderNodeTexWave"]:           # no wind ripples on the track
+        for lk in list(wv.outputs["Fac"].links):
+            inv = N.new("ShaderNodeMath")
+            inv.operation = "SUBTRACT"
+            inv.use_clamp = True
+            inv.inputs[0].default_value = 1.0
+            L.new(m, inv.inputs[1])
+            mul = N.new("ShaderNodeMath")
+            mul.operation = "MULTIPLY"
+            L.new(wv.outputs["Fac"], mul.inputs[0])
+            L.new(inv.outputs[0], mul.inputs[1])
+            L.new(mul.outputs[0], lk.to_socket)
+    sock = b.inputs["Base Color"]
+    if sock.is_linked:
+        mix = N.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.blend_type = "MULTIPLY"
+        L.new(sock.links[0].from_socket, mix.inputs[6])
+        mix.inputs[7].default_value = (0.80, 0.76, 0.70, 1.0)              # compacted, a little darker and greyer
+        mf = N.new("ShaderNodeMath")
+        mf.operation = "MULTIPLY"
+        L.new(m, mf.inputs[0])
+        mf.inputs[1].default_value = 0.8
+        L.new(mf.outputs[0], mix.inputs["Factor"])
+        L.new(mix.outputs[2], sock)
+    # runner grooves: pairs `gauge` apart, several offset passages, broken along their length
+    off = N.new("ShaderNodeMath")
+    off.operation = "MULTIPLY_ADD"
+    L.new(sep.outputs["Green"], off.inputs[0])
+    off.inputs[1].default_value = 2 * width / (gauge * 0.5)
+    off.inputs[2].default_value = 0.37
+    fr = N.new("ShaderNodeMath")
+    fr.operation = "PINGPONG"
+    fr.inputs[1].default_value = 0.5
+    L.new(off.outputs[0], fr.inputs[0])
+    gr = N.new("ShaderNodeMapRange")
+    gr.interpolation_type = "SMOOTHSTEP"
+    gr.inputs["From Min"].default_value = 0.08
+    gr.inputs["From Max"].default_value = 0.0
+    L.new(fr.outputs[0], gr.inputs["Value"])
+    brk = N.new("ShaderNodeTexNoise")
+    brk.inputs["Scale"].default_value = 0.25
+    L.new(tc.outputs["Object"], brk.inputs["Vector"])
+    g1 = N.new("ShaderNodeMath")
+    g1.operation = "MULTIPLY"
+    L.new(gr.outputs["Result"], g1.inputs[0])
+    L.new(m, g1.inputs[1])
+    g2 = N.new("ShaderNodeMath")
+    g2.operation = "MULTIPLY"
+    L.new(g1.outputs[0], g2.inputs[0])
+    L.new(brk.outputs["Fac"], g2.inputs[1])
+    bp = N.new("ShaderNodeBump")
+    bp.invert = True
+    bp.inputs["Strength"].default_value = 0.6
+    bp.inputs["Distance"].default_value = 0.02
+    L.new(g2.outputs[0], bp.inputs["Height"])
+    nsock = b.inputs["Normal"]
+    if nsock.is_linked:
+        L.new(nsock.links[0].from_socket, bp.inputs["Normal"])
+    L.new(bp.outputs["Normal"], nsock)
+    mat["wk_tracks"] = len(paths)
+    print(f"TERRAIN tracks on {mat.name}: {len(paths)} path(s), {len(segs)} segments, mask {nx}x{ny} @ {c:.2f} m", flush=True)
+    return img
 
 
 def _scaled(nt, v, k, sock=None):

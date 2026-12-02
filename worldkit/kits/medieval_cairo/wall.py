@@ -10,7 +10,7 @@ CONFIG = {"pbr": None, "res": "2k",
           # textures without their own block pattern (each mesh stone is already a block)
           "rough": ("worn_rock_natural_01", 1.2, dict(tint=(0.93, 0.84, 0.68), tint_mix=0.5, bright=1.15, sat=0.7)),
           "white": ("sandstone_cracks", 1.4, dict(tint=(1.0, 0.97, 0.90), tint_mix=0.6, bright=1.35, sat=0.5)),
-          "mortar": ("white_rough_plaster", 1.0, dict(tint=(0.90, 0.85, 0.75), tint_mix=0.4, bright=1.0, sat=0.6))}
+          "mortar": ("white_rough_plaster", 1.0, dict(tint=(0.86, 0.74, 0.56), tint_mix=0.7, bright=1.0, sat=0.8))}   # beige lime
 
 
 def configure(**kw):
@@ -92,10 +92,21 @@ def wall(name, length=12.0, height=6.0, origin=(0.0, 0.0, 0.0), facing=0.0, seed
             x1 = min(length, x + L)
             xc, zc = (x + x1) / 2, z + h / 2
             hb = hero_box
-            overlaps_hero = not (x1 <= hb[0] - 0.02 or x >= hb[1] + 0.02 or z + h <= hb[2] - 0.02 or z >= hb[3] + 0.02)
-            if not overlaps_hero and not in_arch(xc, zc):
+            g = 0.012                                        # a mortar joint around the hero, as between stones
+            overlaps_hero = not (x1 <= hb[0] - g or x >= hb[1] + g or z + h <= hb[2] - g or z >= hb[3] + g)
+            if overlaps_hero and not in_arch(xc, zc):        # dress the stone around the hero (no oversized socket)
+                for (a0, a1, b0, b1) in ((x, hb[0] - g, z, z + h), (hb[1] + g, x1, z, z + h),
+                                         (max(x, hb[0] - g), min(x1, hb[1] + g), z, hb[2] - g),
+                                         (max(x, hb[0] - g), min(x1, hb[1] + g), hb[3] + g, z + h)):
+                    a0, a1, b0, b1 = max(a0, x), min(a1, x1), max(b0, z), min(b1, z + h)
+                    if a1 - a0 > 0.1 and b1 - b0 > 0.08:
+                        _stone_bm(bm_rough, a0 + 0.01, a1 - 0.01, b0 + 0.01, b1 - 0.01, rnd.uniform(0.02, 0.05), rnd)
+                        n_rough += 1
+            elif not in_arch(xc, zc):
                 if rnd.random() < spolia and h > 0.38:          # a reused casing block: bigger, smooth, white
                     W = min(length - x, rnd.uniform(0.9, 1.5))
+                    if not (x + W <= hb[0] - g or x >= hb[1] + g or z + h <= hb[2] - g or z >= hb[3] + g):
+                        W = max(0.35, hb[0] - g - x)            # never over the hero
                     _stone_bm(bm_white, x + 0.015, x + W - 0.015, z + 0.015, z + h - 0.015, rnd.uniform(0.02, 0.05), rnd, rough=False)
                     n_white += 1
                     x1 = x + W

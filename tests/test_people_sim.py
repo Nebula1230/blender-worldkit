@@ -262,3 +262,23 @@ def test_motionqa_overlaps_and_twins_counts():
     pos = {"a": (0, 0), "b": (1, 0), "c": (2, 0), "d": (20, 0), "e": (0.5, 0)}
     assert QA.twins(asg, pos, radius=3.0, phase_tol=0.05) == 1            # a-b; a-c 0.12 apart; d far; e other clip
     assert QA.twins(asg, pos, radius=3.0, phase_tol=0.2) == 3             # + a-c (cyclic), b-c
+
+
+# ------------------------------------------------------------------ converging streams
+
+def test_streams_converge_and_are_not_a_grid():
+    goal = (0.0, 290.0)
+    src = [(-250.0, 520.0), (150.0, 290.0), (260.0, 480.0), (-60.0, 560.0)]
+    u = CS.streams(goal, src, spacing=14.0, seed=4)
+    assert len(u) > 40
+    for x, y, h, k in u:                                   # everyone heads (roughly) toward the goal
+        to = math.atan2(goal[1] - y, goal[0] - x)
+        assert abs((h - to + math.pi) % (2 * math.pi) - math.pi) < math.radians(60)
+    for i, a in enumerate(u):                              # merging streams keep units apart
+        for b in u[i + 1:]:
+            assert math.dist(a[:2], b[:2]) >= 7.0 - 1e-6
+    # not a parade ground: headings differ between streams, spacing is irregular
+    assert len({round(h, 1) for _, _, h, _ in u}) > 10
+    assert CS.streams(goal, src, spacing=14.0, seed=4) == u            # deterministic
+    assert all(not (-50 < x < 50 and 250 < y < 330) for x, y, _, _ in
+               CS.streams(goal, src, spacing=14.0, seed=4, avoid=lambda x, y: -50 < x < 50 and 250 < y < 330))

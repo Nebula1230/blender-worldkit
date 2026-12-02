@@ -26,6 +26,13 @@ and optional hooks, each called as hook(ctx) when present (ctx.seg, ctx.quality,
     dust(ctx, name)  one dust source per name in cfg["dust"]
     preset           after finish.render_preset: per-project render settings (tessellation bounds...)
     atmosphere       aerial perspective, shafts, mist (worldkit.atmosphere)
+Defaults right for any video (each one a bug class closed once):
+    people placed inside solids (a pyramid, a wall) are moved to free ground around them (crowd.evict_buried;
+    cfg "evict_buried": False turns it off; project CLASS_RULES say what is a monument);
+    the lens stays physical: deep focus once the focus is far (camera.plausible_dof) and a shutter short enough
+    that the near ground does not smear (camera.limit_motion_blur); cfg "lens_physics": False turns both off;
+    cfg "subjects" (object names / patterns that must stay whole in frame) and "min_people" (readable people
+    the shot needs, on "min_people_share" of the sampled frames, default all) are stored on the scene for camera.finalize's log and worldkit.sceneqa's checks.
 The stages run in this order; sky (cfg["sky"] -> worldkit.sky.apply) runs after after_shot, handheld
 (cfg["handheld"] -> finish.handheld) after dust, then the render preset; right after after_camera,
 camera.finalize applies a camera.Path's lens options and logs the framing of every screen track (over
@@ -87,6 +94,34 @@ def default_camera(ctx):
         sc.view_settings.exposure = ctx.expo[0][1]
 
 
+def classifier(project):
+    """class_of(ob) with the project's CLASS_RULES first (what is a monument, the hero...), then the defaults."""
+    from . import passes
+    rules = tuple(getattr(project, "CLASS_RULES", ()) or ()) + tuple(passes.DEFAULT_CLASS_RULES)
+    rules = tuple((c, tuple(p)) for c, p in rules)
+    return lambda ob: passes.class_of(ob, rules=rules)
+
+
+def lens_physics(ctx, cls=None):
+    """Deep focus for far focus distances and an operator's shutter on fast low moves (camera DOF_RULE,
+    SMEAR_RULE): after the whole shot is built, so the near ground is known."""
+    sc = ctx.scene
+    if sc.camera is None:
+        return
+    camera.plausible_dof(sc, log=ctx.log)
+    bvh = None
+    try:
+        from . import sceneqa
+        cls = cls or classifier(ctx.project)
+        ground = [o for o in sc.objects if o.type == "MESH" and not o.hide_render and cls(o) in ("ground", "monument")]
+        bvh = sceneqa._ground_bvh(ground) if ground else None
+    except Exception as e:                                   # noqa: BLE001
+        ctx.log(f"lens: ground for the smear check skipped ({type(e).__name__}: {e})")
+    rep = camera.limit_motion_blur(sc, bvh=bvh, z0=ctx.cfg.get("ground_z", 0.0), log=ctx.log)
+    if rep and not rep.get("frames"):
+        ctx.log(f"lens: near-ground smear up to {rep['worst_px']:.0f} px (limit {camera.SMEAR_RULE['max_px']:.0f})")
+
+
 def run(project, quality, args):
     seg = seg_from(args, next(iter(project.SPANS)))
     ctx = Ctx(project, seg, quality, args)
@@ -98,6 +133,17 @@ def run(project, quality, args):
     else:
         ctx.keys = out
     _hook(ctx, "after_shot")
+    import json
+    ctx.scene["worldkit_subjects"] = json.dumps(list(ctx.cfg.get("subjects", ())))
+    ctx.scene["worldkit_min_people"] = int(ctx.cfg.get("min_people", 0))
+    ctx.scene["worldkit_min_people_share"] = float(ctx.cfg.get("min_people_share", 1.0))
+    if ctx.cfg.get("evict_buried", True):                   # nobody stands inside a pyramid or a wall
+        try:
+            from . import crowd
+            crowd.evict_buried(ctx.scene, classify=classifier(project), log=ctx.log,
+                               frames=(round(ctx.span[0] * ctx.fps), round(ctx.span[1] * ctx.fps)))
+        except Exception as e:                              # noqa: BLE001
+            ctx.log(f"evict buried people skipped ({type(e).__name__}: {e})")
     # light continuity: a sequence's shots share one light (cfg["light"]: mood or asset, sun elevation and
     # irradiance, exposure); each shot keeps only its sun azimuth (the art direction of its framing)
     light = ctx.cfg.get("light") or {}
@@ -158,5 +204,10 @@ def run(project, quality, args):
             lookdev.calibrate_scene(pal[0], pal[1], log=ctx.log)
         except Exception as e:
             ctx.log(f"palette skipped ({type(e).__name__}: {e})")
+    if ctx.cfg.get("lens_physics", True):
+        try:
+            lens_physics(ctx)
+        except Exception as e:                              # noqa: BLE001
+            ctx.log(f"lens physics skipped ({type(e).__name__}: {e})")
     ctx.log(f"ready: frames {sc.frame_start}-{sc.frame_end}")
     return sc

@@ -12,16 +12,44 @@ Checks (each issue: kind, object, frame, value, hint):
   plain_material    visible meshes with no material, or a Principled BSDF left at Blender's default grey/white
                     with nothing linked to Base Color (an unfinished placeholder)
   emissive_visible  emissive materials on camera-visible objects (lamps, glows, light cards left visible)
-  camera_inside     the camera inside a solid object's bounds (near-plane cuts) or inside a dense volume
-                    (a white-out), sampled frames
+  buried            people and props more than `bury_m` inside a solid (classed monument: a pyramid, a wall): placed
+                    in its footprint (a placement bug, not a foot offset); deeper under the terrain stays "sunk"
+  camera_inside     the camera inside a solid object's bounds (near-plane cuts) or inside a volume whose optical
+                    depth along the view exceeds `od_max` (a white-out), sampled frames
+  volume_edge       volumes with a hard boundary (a constant or noise-only density in a box): their box outline
+                    shows. worldkit.volumes tags its soft volumes (edge falloff or ellipsoids)
+  sky_mood          the photographed sky breaks its mood's rules (worldkit.sky: cloudy "golden hour"...)
+  sky_fill          the sky's fill light above sky.MAX_FILL x the sun (a hazy photo multiplied up: washed out)
+  light_strobe      the sun (lamp or Nishita sky node) swings back and forth or jumps during the shot
+  dof_miniature     a far focus (deep-focus shot) with an aperture that blurs the horizon or the near ground:
+                    the tilt-shift miniature look (worldkit.camera DOF_RULE)
+  motion_smear      the nearest ground smears more than SMEAR_RULE max_px during the shutter
+  subject_occluded  people or props between the lens and the shot's subject (the focus object: a hero's mark),
+                    ray tests on sampled points of it
+  subject_cut       a subject listed in the shot (scene["worldkit_subjects"]) not whole in frame
+  light_card_off    a light card no longer at its placed distance from its subject (it jumped when parented)
+  light_spill       a light card (area, spot, point) lights another surface in frame > 2x more than its subject
+  hero_framing      the hero's screen track leaves the safe frame (camera.finalize numbers)
+  volume_veil       one volume veils > 20 % of the frame with optical depth > 0.3 (a sheet, a disc, "glass")
+  haze_dense        the volumes' mean optical depth along the view is above 0.35 (milky veil, grey shadows)
+  horizon_centre    the horizon sits mid-frame on most frames (rule of thirds)
+  few_people        fewer readable people (>= `person_px` tall, in frame) than the shot asks for
+                    (scene["worldkit_min_people"]); counts per sampled frame are always reported
+The report also carries the camera per frame (position, view direction, lens), so `compare_cameras` /
+`python3 -m worldkit.sceneqa overlap OUT_A OUT_B` checks that two shots sharing an in-camera transition match.
 Classes come from worldkit.passes: the scene's assigned class ids when the class pass ran, else class_of().
 Run by worldkit.render's build step (WORLDKIT_SCENEQA=0 turns it off).
 """
 import json
+import math
 import os
+import sys
 
-import bpy
-from mathutils import Vector
+try:                                                    # compare_cameras / the CLI run without Blender
+    import bpy
+    from mathutils import Vector
+except ImportError:                                     # pragma: no cover
+    bpy = Vector = None
 
 PEOPLE_LIKE = ("people", "props", "hero")
 GROUND_LIKE = ("ground", "monument")
@@ -107,7 +135,296 @@ def _emissive(m):
     return best
 
 
-def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print):
+def _volume_material(ob):
+    for s in ob.material_slots:
+        m = s.material
+        if m and m.use_nodes and m.node_tree and any(n.bl_idname.startswith("ShaderNodeVolume") for n in m.node_tree.nodes):
+            return m
+    return None
+
+
+def _volume_density(m):
+    """Peak density per metre of a volume material (worldkit tag, else the Principled Volume's own value)."""
+    if m.get("worldkit_volume") is not None:
+        return float(m["worldkit_volume"])
+    pv = next((n for n in m.node_tree.nodes if n.bl_idname == "ShaderNodeVolumePrincipled"), None)
+    if pv is None or pv.inputs["Density"].is_linked:
+        return None                                      # a driven density (smoke, fire): not measurable here
+    return float(pv.inputs["Density"].default_value)
+
+
+def _box_exit(ob, origin, direction, far=10000.0):
+    """Distance from origin (inside ob's bounds) to where the ray leaves its local bounding box."""
+    Mi = ob.matrix_world.inverted()
+    o = Mi @ origin
+    d = (Mi.to_3x3() @ direction)
+    lo = Vector(map(min, *[Vector(c) for c in ob.bound_box]))
+    hi = Vector(map(max, *[Vector(c) for c in ob.bound_box]))
+    t = far
+    for i in range(3):
+        if abs(d[i]) > 1e-9:
+            t = min(t, ((hi[i] if d[i] > 0 else lo[i]) - o[i]) / d[i])
+    w = (ob.matrix_world.to_3x3() @ (d * max(t, 0.0))).length
+    return w
+
+
+def _is_soft(ob, m):
+    return bool(m.get("worldkit_soft_edge") or ob.get("worldkit_atmos") or ob.get("worldkit_soft_edge"))
+
+
+def _sun_series(sc):
+    """Per-frame sun elevation (deg) from the keyed sun lamps and Nishita sky nodes; {source: [el, ...]}."""
+    from mathutils import Euler, Quaternion
+    from . import track
+    out = {}
+    frames = range(sc.frame_start, sc.frame_end + 1)
+    for o in sc.objects:
+        if o.type != "LIGHT" or o.data.type != "SUN" or o.hide_render:
+            continue
+        fcs = track.fcurves(o)
+        if fcs is None:
+            continue
+        q = [fcs.find("rotation_quaternion", index=i) for i in range(4)]
+        e = [fcs.find("rotation_euler", index=i) for i in range(3)]
+        if not any(q) and not any(e):
+            continue
+        els = []
+        for f in frames:
+            if any(q):
+                r = Quaternion([q[i].evaluate(f) if q[i] else o.rotation_quaternion[i] for i in range(4)]).to_matrix()
+            else:
+                r = Euler([e[i].evaluate(f) if e[i] else o.rotation_euler[i] for i in range(3)], o.rotation_mode
+                          if o.rotation_mode in ("XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX") else "XYZ").to_matrix()
+            d = r @ Vector((0, 0, 1))
+            els.append(math.degrees(math.asin(max(-1.0, min(1.0, d.z)))))
+        out[o.name] = els
+    w = sc.world
+    if w and w.use_nodes:
+        fcs = track.fcurves(w.node_tree)
+        if fcs is not None:
+            for fc in fcs:
+                if fc.data_path.endswith(".sun_elevation"):
+                    out["world:" + fc.data_path.split('"')[1]] = [math.degrees(fc.evaluate(f)) for f in frames]
+    return out
+
+
+def _chord(ob, origin, direction, far=20000.0):
+    """Length of the ray's path through ob's bounding box (world metres) before `far` m, slab method."""
+    Mi = ob.matrix_world.inverted()
+    o = Mi @ origin
+    d = Mi.to_3x3() @ direction
+    far = far / max(d.length, 1e-9)                       # world metres -> the local ray's parameter
+    bb = [Vector(c) for c in ob.bound_box]
+    lo, hi = Vector(map(min, *bb)), Vector(map(max, *bb))
+    t0, t1 = 0.0, far
+    for i in range(3):
+        if abs(d[i]) < 1e-12:
+            if not (lo[i] <= o[i] <= hi[i]):
+                return 0.0
+            continue
+        a, b = (lo[i] - o[i]) / d[i], (hi[i] - o[i]) / d[i]
+        a, b = min(a, b), max(a, b)
+        t0, t1 = max(t0, a), min(t1, b)
+        if t0 >= t1:
+            return 0.0
+    return (ob.matrix_world.to_3x3() @ (d * (t1 - t0))).length
+
+
+def haze_depth(sc, cam, vols, uv=((0.5, 0.5), (0.3, 0.35), (0.7, 0.35), (0.3, 0.7), (0.7, 0.7)), frame=None):
+    """Mean optical depth of the volumes [(object, material)] along a few view rays at `frame` (default the current
+    one; an ellipsoid counts 2/3 of its box chord): above ~0.35 the image is veiled (milky, grey shadows)."""
+    r = haze_rays(sc, cam, vols, uv, frame)
+    return sum(r) / len(r)
+
+
+GRID5 = tuple(((i + 0.5) / 5, (j + 0.5) / 5) for i in range(5) for j in range(5))
+
+
+def haze_rays(sc, cam, vols, uv=GRID5, frame=None):
+    """Optical depth of the volumes along each view ray (frame points uv), stopped at the first solid."""
+    from . import camera as _camera
+    out = []
+    f = sc.frame_current if frame is None else frame
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+    except Exception:                                      # noqa: BLE001
+        dg = None
+    skip = {ob for ob, _ in vols} | {o for o in sc.objects if o.type == "MESH" and _volume_material(o) is not None}
+    for u, v in uv:
+        o, d = _camera._frame_ray(sc, cam, f, u, v)
+        far = 20000.0
+        if dg is not None:                                 # the ray stops at the first solid surface
+            org, left = o.copy(), 20000.0
+            for _ in range(4):
+                hit, loc, nrm, idx, hob, mat = sc.ray_cast(dg, org, d, distance=left)
+                if not hit:
+                    break
+                if hob in skip or hob.original in skip:
+                    step = (loc - org).length + 0.01
+                    org, left = loc + d * 0.01, left - step
+                    continue
+                far = (loc - o).length
+                break
+        tot = 0.0
+        for ob, m in vols:
+            k = 0.67 if ob.get("worldkit_atmos") else 1.0
+            tot += (_volume_density(m) or 0.0) * k * _chord(ob, o, d, far)
+        out.append(tot)
+    return out
+
+
+def light_spill(sc, dg, cam, light, n=96, reach=60.0):
+    """A local light (area, spot, point: a light card) that lights something else much more than its subject: the
+    brightest irradiance (cos x cos / r^2, sampled over its emission cone) on any other surface the camera sees,
+    over the irradiance on its subject (light["worldkit_card_subject"], else the first surface along its axis).
+    Returns (ratio, object name of the hot spot) or None."""
+    import random as _r
+    from . import track
+    M = light.matrix_world
+    p0 = M.translation
+    axis = (M.to_3x3() @ Vector((0, 0, -1))).normalized()
+    ld = light.data
+    if ld.type == "AREA":
+        half = min(math.pi / 2, getattr(ld, "spread", math.pi) / 2)
+    elif ld.type == "SPOT":
+        half = ld.spot_size / 2
+    else:
+        half = math.pi
+    subj_name = light.get("worldkit_card_subject")
+
+    vol = {o for o in sc.objects if o.type == "MESH" and _volume_material(o) is not None}
+
+    def shoot(d):
+        org, left = p0 + d * 0.02, reach
+        for _ in range(6):                                # through haze volumes: they are not surfaces
+            hit, loc, nrm, idx, ob, mat = sc.ray_cast(dg, org, d, distance=left)
+            if not hit:
+                return None
+            if ob in vol or ob.original in vol:
+                left -= (loc - org).length + 0.01
+                org = loc + d * 0.01
+                continue
+            break
+        else:
+            return None
+        r = max((loc - p0).length, 0.05)
+        e = max(0.0, d.dot(axis)) if ld.type == "AREA" else 1.0
+        return ob, loc, max(0.0, -d.dot(nrm)) * e / (r * r)
+    first = shoot(axis)
+    subj = None
+    if subj_name and subj_name in bpy.data.objects:
+        subj = bpy.data.objects[subj_name]
+    elif first is not None:
+        subj = first[0]
+    rnd = _r.Random(7)
+    best_s, best_o, hot = 0.0, 0.0, None
+    a = axis
+    t = a.orthogonal().normalized()
+    b = a.cross(t)
+    for _ in range(n):
+        ct = 1 - rnd.random() * (1 - math.cos(half))
+        st, ph = math.sqrt(max(0.0, 1 - ct * ct)), rnd.random() * 2 * math.pi
+        d = (a * ct + t * (st * math.cos(ph)) + b * (st * math.sin(ph))).normalized()
+        h = shoot(d)
+        if h is None:
+            continue
+        ob, loc, irr = h
+        same = subj is not None and (ob == subj or ob.parent == subj or subj.parent == ob or ob == getattr(subj, "parent", None))
+        if same:
+            best_s = max(best_s, irr)
+        elif irr > best_o:
+            pr = track.project(sc, cam, sc.frame_current, loc) if cam is not None else None
+            if pr is not None and 0 <= pr[0] <= 1 and 0 <= pr[1] <= 1:
+                best_o, hot = irr, ob.name
+    if hot is None:
+        return None
+    if subj is not None:                                  # the subject facing the card at its distance (a floor)
+        c = subj.matrix_world @ (sum((Vector(v) for v in subj.bound_box), Vector()) / 8)
+        best_s = max(best_s, 0.5 / max((c - p0).length_squared, 1e-4))
+    return best_o / max(best_s, 1e-9), hot
+
+
+def volume_veils(sc, cam, vols, frame, n=7, od=0.3, share=0.2):
+    """Volumes that read as a surface: the share of an n x n grid of view rays along which one volume alone has an
+    optical depth above `od` (ray stopped at the first solid). Returns [(name, share)] above `share`."""
+    from . import camera as _camera
+    dg = bpy.context.evaluated_depsgraph_get()
+    skip = {o for o in sc.objects if o.type == "MESH" and _volume_material(o) is not None}
+    hits = {}
+    for i in range(n):
+        for j in range(n):
+            o, d = _camera._frame_ray(sc, cam, frame, (i + 0.5) / n, (j + 0.5) / n)
+            far, org, left = 20000.0, o.copy(), 20000.0
+            for _ in range(4):
+                hit, loc, nrm, idx, hob, mat = sc.ray_cast(dg, org, d, distance=left)
+                if not hit:
+                    break
+                if hob in skip or hob.original in skip:
+                    left -= (loc - org).length + 0.01
+                    org = loc + d * 0.01
+                    continue
+                far = (loc - o).length
+                break
+            for ob, m in vols:
+                dens = _volume_density(m)
+                if dens and dens * (0.67 if ob.get("worldkit_atmos") else 1.0) * _chord(ob, o, d, far) > od:
+                    hits[ob.name] = hits.get(ob.name, 0) + 1
+    return sorted(((k, round(v / (n * n), 2)) for k, v in hits.items() if v / (n * n) > share), key=lambda r: -r[1])
+
+
+def _people_visible(sc, cam, f, objs, cls, min_px):
+    """People (class people, unparented, rendered) whose base is in frame and who stand >= min_px tall on screen."""
+    from . import track
+    n = 0
+    r = sc.render
+    span = r.resolution_y
+    for o in objs:
+        p = o.matrix_world.translation
+        pr = track.project(sc, cam, f, p)
+        if pr is None:
+            continue
+        x, y, depth, f_px = pr
+        if not (0 <= x <= 1 and 0 <= y <= 1):
+            continue
+        h = 1.7 * max(o.matrix_world.to_scale())
+        if h * f_px / depth * 1920.0 / span >= min_px:
+            n += 1
+    return n
+
+
+def _occlusion(sc, dg, cam_pos, subject, cls, samples=5):
+    """Share of sample points of `subject` (its bounds' centre and four inset face points) hidden from the camera
+    by an object classed people or props."""
+    M = subject.matrix_world
+    bb = [Vector(c) for c in subject.bound_box]
+    lo = Vector(map(min, *bb))
+    hi = Vector(map(max, *bb))
+    c = (lo + hi) / 2
+    pts = [c]
+    for a, b in ((0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)):
+        q = c.copy()
+        # spread over the two largest extents (a decal is a flat card)
+        ax = sorted(range(3), key=lambda i: hi[i] - lo[i])[1:]
+        q[ax[0]] = lo[ax[0]] + (hi[ax[0]] - lo[ax[0]]) * a
+        q[ax[1]] = lo[ax[1]] + (hi[ax[1]] - lo[ax[1]]) * b
+        pts.append(q)
+    hidden, who = 0, None
+    for q in pts[:samples]:
+        w = M @ q
+        d = w - cam_pos
+        dist = d.length
+        if dist < 1e-3:
+            continue
+        hit, loc, nrm, idx, ob, mat = sc.ray_cast(dg, cam_pos, d / dist, distance=dist - 0.05)
+        if hit and ob is not None and ob != subject and ob != subject.parent:
+            k = cls(ob) or cls(ob.parent) if ob.parent else cls(ob)
+            if k in ("people", "props"):
+                hidden += 1
+                who = ob.name
+    return hidden / max(1, len(pts[:samples])), who
+
+
+def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, od_max=0.15, person_px=6.0):
     sc = scene or bpy.context.scene
     cls = _classifier(sc)
     issues = []
@@ -125,6 +442,10 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print):
     for o in sc.objects:
         if o.type != "MESH" or o.hide_render or not getattr(o, "visible_camera", True):
             continue
+        vm = _volume_material(o)
+        if vm is not None and not _is_soft(o, vm) and len(o.data.vertices) <= 8:
+            add("volume_edge", o.name, None, f"{vm.name} density {_volume_density(vm)}",
+                "a box volume with no edge falloff: its outline shows (use worldkit.volumes, soft by default)")
         ms = [s.material for s in o.material_slots if s.material]
         if not ms and o.data and len(o.data.polygons) > 0 and not o.name.startswith(("atmos", "WK_", "wk_")):
             add("plain_material", o.name, None, "no material", "renders Blender's default grey")
@@ -136,17 +457,63 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print):
             if e > 0.5 and m.name not in seen_emit:
                 seen_emit.add(m.name)
                 add("emissive_visible", o.name, None, f"{m.name} strength {e:.1f}", "a glow the camera sees")
+    # the sky and the light over the whole shot (F-curves only: no frame_set)
+    try:
+        si = json.loads(sc.get("worldkit_sky", "{}"))
+        if si.get("problems"):
+            add("sky_mood", si.get("asset"), None, "; ".join(si["problems"]),
+                f"sky chosen for mood {si.get('mood')!r} breaks it (worldkit.sky.MOOD_RULES)")
+        from . import sky as _sky0
+        if si.get("fill") is not None and si["fill"] > _sky0.MAX_FILL * 1.05:
+            add("sky_fill", si.get("asset"), None, si["fill"],
+                f"the sky's fill is {si['fill']:.2f} x the sun (> {_sky0.MAX_FILL}): a washed-out, flat frame")
+    except ValueError:
+        pass
+    try:
+        from . import sky as _sky
+        for src, els in _sun_series(sc).items():
+            st = _sky.strobe(els, fps=sc.render.fps)
+            if st["problems"]:
+                add("light_strobe", src, None, "; ".join(st["problems"]),
+                    "use worldkit.sky.timelapse (a monotonic, eased sun) for a time-lapse")
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: light check skipped ({type(e).__name__}: {e})")
     # geometry over the shot's frames
     f0, f1 = sc.frame_start, sc.frame_end
     frames = frames or sorted({f0, (f0 + f1) // 2, f1})
     keep = sc.frame_current
     ground = [o for o in sc.objects if o.type == "MESH" and cls(o) in GROUND_LIKE]
-    movers = [o for o in sc.objects if o.parent is None and cls(o) in PEOPLE_LIKE
+    movers = [o for o in sc.objects if o.parent is None and cls(o) in PEOPLE_LIKE and not o.hide_render
               and (o.type == "MESH" or (o.type == "EMPTY" and o.instance_collection))]
+    # people: the outermost object classed people (a hauler parented to a team root counts; a body mesh parented
+    # to its own rig does not count twice)
+    people = [o for o in sc.objects if not o.hide_render and cls(o) == "people" and o.type in ("MESH", "ARMATURE", "EMPTY")
+              and (o.parent is None or cls(o.parent) != "people")]
     cam = sc.camera
+    focus = bpy.data.objects.get(sc.get("worldkit_focus", "")) if sc.get("worldkit_focus") else None
+    visible = {}
+    camera_rows = {}
+    try:
+        from . import camera as _camera, track as _track
+        for f in range(f0, f1 + 1):
+            if cam is None:
+                break
+            m, lens = _track.camera_at(cam, f)
+            dvec = m.to_3x3() @ Vector((0, 0, -1))
+            camera_rows[f] = [round(v, 3) for v in (*m.translation, *dvec)] + [round(lens, 3)]
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: camera samples skipped ({type(e).__name__}: {e})")
+    if camera_rows:
+        centred, ymed = horizon_centred(list(camera_rows.values()))
+        if centred:
+            add("horizon_centre", cam.name, None, ymed, "the horizon splits the frame in half: put it on a third")
+    smear_bvh = None
+    solids = [o for o in ground if cls(o) == "monument"]
     for f in frames:
         sc.frame_set(f)
         bvh = _ground_bvh(ground) if ground else None
+        sbvh = _ground_bvh(solids) if solids else None
+        smear_bvh = smear_bvh or bvh
         if bvh is not None:
             for o in movers:
                 if o.type == "EMPTY":
@@ -165,6 +532,14 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print):
                 gap = base.z - hit[0].z
                 if gap > tol_m:
                     add("floating", o.name, f, round(gap, 2), f"{cls(o)} {gap:.2f} m above the ground")
+                elif gap < -bury_m:
+                    sh = sbvh.ray_cast(Vector((base.x, base.y, base.z + 0.05)), Vector((0, 0, 1)), 500.0) if sbvh else (None,)
+                    if sh[0] is not None and sh[1].z > 0:       # under the top of a solid, seen from inside it
+                        add("buried", o.name, f, round(gap, 2),
+                            f"{cls(o)} inside a solid ({-gap:.1f} m under its top): placed in its footprint")
+                    else:
+                        add("sunk", o.name, f, round(gap, 2),
+                            f"{cls(o)} {-gap:.2f} m under the terrain: not dropped onto the ground")
                 elif gap < -tol_m:
                     add("sunk", o.name, f, round(gap, 2), f"{cls(o)} {-gap:.2f} m below the ground")
         if cam is not None:
@@ -181,10 +556,148 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print):
                     n.bl_idname.startswith("ShaderNodeVolume") for n in s.material.node_tree.nodes)
                     for s in o.material_slots)
                 if vol:
-                    add("camera_inside", o.name, f, "volume", "camera inside a volume: haze/white-out risk")
+                    vm = _volume_material(o)
+                    fwd = cam.matrix_world.to_3x3() @ Vector((0, 0, -1))
+                    dens = _volume_density(vm) if vm is not None else None
+                    od = (dens if dens is not None else 0.1) * _box_exit(o, cp, fwd)
+                    if od > od_max:
+                        add("camera_inside", o.name, f, round(od, 3),
+                            f"camera inside a volume, optical depth {od:.2f} along the view: haze/white-out")
                 elif max(hi - lo) < 50.0 and cls(o) not in ("ground", "sky", "water"):
                     add("camera_inside", o.name, f, "solid", "camera inside the object's bounds: near-plane cut")
+    # people readable on screen, and the subject not hidden by people (quartile frames)
+    qframes = sorted({f0, f0 + (f1 - f0) // 4, (f0 + f1) // 2, f0 + 3 * (f1 - f0) // 4, f1})
+    min_people = int(sc.get("worldkit_min_people", 0) or 0)
+    dg = bpy.context.evaluated_depsgraph_get()
+    vols = [(o, _volume_material(o)) for o in sc.objects if o.type in ("MESH",) and not o.hide_render
+            and _volume_material(o) is not None]
+    haze_worst = (0.0, None)
+    for f in qframes:
+        if cam is None:
+            break
+        sc.frame_set(f)
+        if vols:
+            hz = haze_depth(sc, cam, vols)
+            if hz > haze_worst[0]:
+                haze_worst = (hz, f)
+        visible[f] = _people_visible(sc, cam, f, people, cls, person_px)
+        if focus is not None and not focus.hide_render:
+            share, who = _occlusion(sc, dg, cam.matrix_world.translation.copy(), focus, cls)
+            if share >= 0.4:
+                add("subject_occluded", focus.name, f, round(share, 2), f"{who} stands between the lens and the subject")
+    try:                                                  # light cards lighting the set instead of their subject
+        mid = (f0 + f1) // 2
+        sc.frame_set(mid)
+        dg = bpy.context.evaluated_depsgraph_get()
+        for L in sc.objects:
+            if L.type == "LIGHT" and L.get("worldkit_card_subject") and L.get("worldkit_card_dist"):
+                subj = bpy.data.objects.get(L["worldkit_card_subject"])
+                if subj is not None:
+                    c = subj.matrix_world @ (sum((Vector(v) for v in subj.bound_box), Vector()) / 8)
+                    dd = (L.matrix_world.translation - c).length
+                    want = L["worldkit_card_dist"]
+                    if abs(dd - want) > 0.5 * want + 0.3:
+                        add("light_card_off", L.name, mid, round(dd, 2),
+                            f"the card is {dd:.1f} m from {subj.name}, placed {want:.1f} m away: it moved (parenting)")
+            if L.type == "LIGHT" and L.data.type in ("AREA", "SPOT", "POINT") and not L.hide_render and L.data.energy > 0:
+                r = light_spill(sc, dg, cam, L)
+                if r is not None and r[0] > 2.0:
+                    add("light_spill", L.name, mid, round(r[0], 1),
+                        f"lights {r[1]} {r[0]:.1f}x more than its subject: a hot pool in frame (narrow its spread)")
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: light spill check skipped ({type(e).__name__}: {e})")
+    try:                                                  # a volume that covers the frame like a sheet
+        if vols and cam is not None:
+            mid = (f0 + f1) // 2
+            sc.frame_set(mid)
+            for name, sh in volume_veils(sc, cam, vols, mid):
+                add("volume_veil", name, mid, sh, f"this volume alone veils {100 * sh:.0f} % of the frame (optical "
+                    "depth > 0.3): it reads as a milky sheet, a disc or glass; thin or soften it")
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: volume veil check skipped ({type(e).__name__}: {e})")
+    if min_people and visible:
+        need = float(sc.get("worldkit_min_people_share", 1.0) or 1.0)
+        ok = [f for f, n in visible.items() if n >= min_people]
+        if len(ok) / len(visible) < need - 1e-6:
+            low = min(visible, key=visible.get)
+            add("few_people", f"frame {low}", low, visible[low],
+                f"{min_people}+ readable people (>= {person_px:.0f} px tall) on {len(ok)}/{len(visible)} sampled frames, "
+                f"the shot asks for {100 * need:.0f} %")
+    if haze_worst[0] > 0.35:
+        add("haze_dense", "volumes", haze_worst[1], round(haze_worst[0], 2),
+            f"the volumes' optical depth across the view is {haze_worst[0]:.2f}: a milky veil, grey shadows")
+    # lens: deep-focus plausibility and near-ground smear (every 10th frame, F-curves + the ground BVH)
+    try:
+        from . import camera as _camera, track as _track
+        d = cam.data if cam is not None else None
+        worst_dof, worst_sm = (0.0, None), (0.0, None)
+        for f in range(f0, f1 + 1, 10):
+            if cam is None:
+                break
+            _, lens = _track.camera_at(cam, f)
+            if d.dof.use_dof:
+                fs = _track.fcurves(d)
+                fcn = fs.find("dof.aperture_fstop") if fs is not None else None
+                n = fcn.evaluate(f) if fcn is not None else d.dof.aperture_fstop
+                s_m = _camera._focus_distance(cam, f)
+                if s_m >= _camera.DOF_RULE["far"]:
+                    b = _camera.dof_blur_px(lens, n, s_m, float("inf"), d.sensor_height)
+                    if b > worst_dof[0]:
+                        worst_dof = (b, f)
+            if sc.render.use_motion_blur:
+                fs = _track.fcurves(sc)
+                fsh = fs.find("render.motion_blur_shutter") if fs is not None else None
+                sh = fsh.evaluate(f) if fsh is not None else sc.render.motion_blur_shutter
+                sm = _camera.smear_px(sc, cam, f, _camera.near_points(sc, cam, f, smear_bvh), sh)
+                if sm > worst_sm[0]:
+                    worst_sm = (sm, f)
+        if worst_dof[0] > 1.5 * _camera.DOF_RULE["max_px"]:
+            add("dof_miniature", cam.name, worst_dof[1], round(worst_dof[0], 1),
+                f"focus far away but the horizon blurs {worst_dof[0]:.0f} px: miniature look (camera.plausible_dof)")
+        if worst_sm[0] > 1.25 * _camera.SMEAR_RULE["max_px"]:
+            add("motion_smear", cam.name, worst_sm[1], round(worst_sm[0], 1),
+                f"the near ground smears {worst_sm[0]:.0f} px in one shutter (camera.limit_motion_blur)")
+        subj = json.loads(sc.get("worldkit_subjects", "[]") or "[]")
+        if subj and cam is not None:
+            for name, r in _camera.subjects_check(sc, subj, range(f0, f1 + 1, 5)).items():
+                if r["share"] is None:
+                    add("subject_cut", name, None, "missing", "a subject the shot lists is not in the scene")
+                elif r["share"] < 1.0:
+                    add("subject_cut", name, None, f"whole in frame on {100 * r['share']:.0f} % of frames, worst "
+                        f"{100 * r['worst']:.0f} % of its outline", f"cut by the frame edge on {', '.join(r['frames_cut'][:4])}")
+        for name, r in json.loads(sc.get("worldkit_framing", "{}") or "{}").items():
+            if r.get("share") is not None and r["share"] < 0.9:
+                add("hero_framing", name, None, f"{100 * r['share']:.0f} % of frames in the safe zone",
+                    f"outside on {', '.join(r.get('outside', [])[:4])}")
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: lens/framing checks skipped ({type(e).__name__}: {e})")
     sc.frame_set(keep)
+    # companion checks owned by other modules (each optional): world dressing (worldkit.worldqa), heroes
+    # (worldkit.hero: a faint mark, a hero not its identity's size; its signature goes in the report for drift)
+    heroes = None
+    try:
+        from . import worldqa
+        worldqa.run(sc, add=add, frames=frames, log=log)
+    except ImportError:
+        pass
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: worldqa skipped ({type(e).__name__}: {e})")
+    try:                                                 # people: twins, gestures, people inside solids, crowding,
+        from . import peopleqa                           # hands off ropes, kilts not following the pose
+        for it in peopleqa.run(sc, frames=frames, log=log).get("issues", []):
+            add(it["kind"], it["object"], it.get("frame"), it.get("value"), it.get("hint", ""))
+    except ImportError:
+        pass
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: peopleqa skipped ({type(e).__name__}: {e})")
+    try:
+        from . import hero as _hero
+        if hasattr(_hero, "qa"):
+            for it in _hero.qa(sc):
+                add(it["kind"], it["object"], it["frame"], it["value"], it["hint"])
+            heroes = _hero.signature(sc)
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: hero checks skipped ({type(e).__name__}: {e})")
     # one row per (kind, object): worst value, first frame
     merged = {}
     for it in issues:
@@ -200,7 +713,12 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print):
             + (f" (frames {frames})" if rows else ""))
         for it in rows[:max_rows]:
             log(f"  sceneqa {it['kind']:16} {it['object']} @ {it['frame']}: {it['hint']}")
-    return {"frames": frames, "counts": counts, "issues": rows}
+    if visible:
+        log("sceneqa: readable people in frame " + ", ".join(f"{f}: {n}" for f, n in sorted(visible.items())))
+    rep = {"frames": frames, "counts": counts, "issues": rows, "people_visible": visible, "camera": camera_rows}
+    if heroes is not None:
+        rep["heroes"] = heroes
+    return rep
 
 
 def write(out_dir, rep):
@@ -209,3 +727,59 @@ def write(out_dir, rep):
     with open(p, "w") as fh:
         json.dump(rep, fh, indent=1, default=str)
     return p
+
+
+def horizon_y(direction, lens, sensor=36.0):
+    """Height of the horizon on screen (0 = bottom, 1 = top) for a level (Track To, no roll) camera looking along
+    `direction` with a vertical sensor fit."""
+    dx, dy, dz = direction
+    pitch = math.atan2(dz, math.hypot(dx, dy))
+    return 0.5 - math.tan(pitch) * lens / sensor
+
+
+def horizon_centred(rows, band=0.08, share=0.5):
+    """True when the horizon sits within `band` of the frame's middle on more than `share` of the frames (camera
+    rows: x, y, z, dx, dy, dz, lens): the frame splits in two halves, the eye has no anchor (rule of thirds)."""
+    ys = [horizon_y(r[3:6], r[6]) for r in rows]
+    mid = [y for y in ys if abs(y - 0.5) < band]
+    return bool(ys) and len(mid) / len(ys) > share, (round(sorted(ys)[len(ys) // 2], 3) if ys else None)
+
+
+# ---------------------------------------------------------------- in-camera transitions across shots
+def compare_cameras(a, b, pos_tol=0.05, ang_tol_deg=0.2, lens_tol=0.05):
+    """Two sceneqa reports (or their "camera" dicts) of shots that overlap in time (an in-camera dissolve, wipe
+    or flash): over the frames both cover, the cameras must be the same. Returns dict(frames, pos_max, ang_max_deg,
+    lens_max, ok, problems)."""
+    ca = a.get("camera", a) if isinstance(a, dict) else a
+    cb = b.get("camera", b) if isinstance(b, dict) else b
+    common = sorted(set(map(int, ca)) & set(map(int, cb)))
+    pm = am = lm = 0.0
+    for f in common:
+        p, q = ca.get(f, ca.get(str(f))), cb.get(f, cb.get(str(f)))
+        pm = max(pm, math.dist(p[:3], q[:3]))
+        dot = sum(x * y for x, y in zip(p[3:6], q[3:6])) / max(1e-9, math.hypot(*p[3:6]) * math.hypot(*q[3:6]))
+        am = max(am, math.degrees(math.acos(max(-1.0, min(1.0, dot)))))
+        lm = max(lm, abs(p[6] - q[6]))
+    probs = []
+    if common and pm > pos_tol:
+        probs.append(f"camera positions differ by up to {pm:.2f} m over the overlap")
+    if common and am > ang_tol_deg:
+        probs.append(f"view directions differ by up to {am:.2f} deg")
+    if common and lm > lens_tol:
+        probs.append(f"lenses differ by up to {lm:.2f} mm")
+    return {"frames": [common[0], common[-1]] if common else [], "pos_max": round(pm, 3), "ang_max_deg": round(am, 3),
+            "lens_max": round(lm, 3), "ok": not probs, "problems": probs}
+
+
+def _cli(argv):
+    if len(argv) >= 3 and argv[0] == "overlap":
+        a, b = (json.load(open(os.path.join(p, "sceneqa.json") if os.path.isdir(p) else p)) for p in argv[1:3])
+        r = compare_cameras(a, b)
+        print(json.dumps(r, indent=1))
+        return 0 if r["ok"] else 1
+    print("usage: python3 -m worldkit.sceneqa overlap OUT_A OUT_B")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(_cli(sys.argv[1:]))

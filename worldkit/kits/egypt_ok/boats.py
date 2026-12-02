@@ -95,6 +95,7 @@ def _oar_mesh(name, length, blade=1.1, bw=0.22, r=0.04, back=0.3):
     for k in range(seg):
         bm.faces.new((rings[0][k], rings[0][(k + 1) % seg], rings[1][(k + 1) % seg], rings[1][k]))
     bm.faces.new(list(reversed(rings[0])))
+    bm.faces.new(rings[1])                                         # the loom's end inside the blade: closed
     prof = []
     for i in range(9):
         u = i / 8
@@ -223,11 +224,160 @@ def hull(name, loc, heading, L=20.0, cargo=4, crew=5, sail=False, seed=0, white=
     return root
 
 
+# ---------------------------------------------------------------- hull shape and planking
+def hull_sections(L, W, Dp):
+    """Half-beam w(u) and sheer height z(u) at u in 0..1 (stern to bow), keel depth k(u): the boat's lines.
+    The ends sweep up and narrow to posts, as on the Khufu boat."""
+    def at(u):
+        w = W * (math.sin(math.pi * u) ** 0.55) + 0.05
+        z = Dp + 2.2 * (2 * u - 1) ** 6 * L * 0.05
+        k = -Dp * (math.sin(math.pi * u) ** 0.8)
+        return w, z, k
+    return at
+
+
+def hull_mesh(name, L, W, Dp, stations=40, girth=12):
+    """A smooth lofted hull: a rounded bilge flaring out to the sheer (no slab sides), the sheer sweeping up
+    to stem and stern posts, ends closed. UV map 'planking' in metres: U along the hull, V along the girth
+    from the keel, so the planking material lays its strakes along the sheer (edge-joined, as Egyptian hulls
+    were built), never as vertical fence boards."""
+    at = hull_sections(L, W, Dp)
+    bm = bmesh.new()
+    uv = bm.loops.layers.uv.new("planking")
+    rows, vgirth = [], []
+    for i in range(stations + 1):
+        u = i / stations
+        x = -L / 2 + L * u
+        w, zs, k = at(u)
+        ring, arc, prev = [], [], None
+        for j in range(-girth, girth + 1):
+            th = (j / girth) * math.pi / 2
+            sn = math.sin(abs(th))
+            y = math.copysign(w * sn ** 0.7 * (1.0 + 0.05 * sn), th)
+            z = k + (zs - k) * (1.0 - math.cos(th))
+            p = Vector((x, y, z))
+            ring.append(bm.verts.new(p))
+            arc.append(0.0 if prev is None else arc[-1] + (p - prev).length)
+            prev = p
+        mid = arc[girth]
+        rows.append(ring)
+        vgirth.append([a - mid for a in arc])
+    for i in range(stations):
+        for j in range(2 * girth):
+            f = bm.faces.new((rows[i][j], rows[i + 1][j], rows[i + 1][j + 1], rows[i][j + 1]))
+            xs = (-L / 2 + L * i / stations, -L / 2 + L * (i + 1) / stations)
+            for lp, (a, b) in zip(f.loops, ((0, j), (1, j), (1, j + 1), (0, j + 1))):
+                lp[uv].uv = (xs[a], abs(vgirth[i + a][b]))
+            f.smooth = True
+    for ring in (rows[0], rows[-1]):                  # close the stem and stern posts
+        f = bm.faces.new(ring if ring is rows[-1] else list(reversed(ring)))
+        f.smooth = False
+    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    bottom = min(bm.faces, key=lambda f: f.calc_center_median().z)
+    if bottom.normal.z > 0:                           # outward: the keel faces look down
+        bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    return me
+
+
+def hull_planking(water_z=None):
+    """Hull planking on the 'planking' UV map: strakes ~0.3 m wide running along the sheer, staggered butt
+    joints, per-plank tone, wood grain along the planks, darker wet wood below the waterline."""
+    m = bpy.data.materials.get("hull_strakes")
+    if m is not None:
+        return m
+    m = bpy.data.materials.new("hull_strakes")
+    m.use_nodes = True
+    nt = m.node_tree
+    N, Lk = nt.nodes, nt.links
+
+    def mth(op, a, b=None):
+        n = N.new("ShaderNodeMath")
+        n.operation = op
+        for k, v in enumerate((a, b)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                n.inputs[k].default_value = v
+            else:
+                Lk.new(v, n.inputs[k])
+        return n.outputs[0]
+    bsdf = N["Principled BSDF"]
+    uvn = N.new("ShaderNodeUVMap")
+    uvn.uv_map = "planking"
+    sep = N.new("ShaderNodeSeparateXYZ")
+    Lk.new(uvn.outputs["UV"], sep.inputs[0])
+    u, v = sep.outputs["X"], sep.outputs["Y"]
+    sw = 0.30                                          # strake width (m)
+    sv = mth("DIVIDE", v, sw)
+    strake = mth("FLOOR", sv)
+    fv = mth("FRACT", sv)
+    wn = N.new("ShaderNodeTexWhiteNoise")              # one random per strake: tone and butt-joint offset
+    wn.noise_dimensions = "1D"
+    Lk.new(strake, wn.inputs["W"])
+    rnd = wn.outputs["Value"]
+    pl = 3.6                                           # plank length (m)
+    pu = mth("ADD", mth("DIVIDE", u, pl), rnd)
+    plank = mth("FLOOR", pu)
+    fu = mth("FRACT", pu)
+    wn2 = N.new("ShaderNodeTexWhiteNoise")
+    wn2.noise_dimensions = "1D"
+    Lk.new(mth("ADD", mth("MULTIPLY", plank, 7.13), strake), wn2.inputs["W"])
+    tone = wn2.outputs["Value"]
+    seam_v = mth("LESS_THAN", mth("MINIMUM", fv, mth("SUBTRACT", 1.0, fv)), 0.045)
+    seam_u = mth("LESS_THAN", mth("MINIMUM", fu, mth("SUBTRACT", 1.0, fu)), 0.004)
+    seam = mth("MAXIMUM", seam_v, seam_u)
+    cmb = N.new("ShaderNodeCombineXYZ")                # grain: stretched along the plank
+    Lk.new(mth("MULTIPLY", u, 0.7), cmb.inputs[0])
+    Lk.new(mth("ADD", mth("MULTIPLY", v, 14.0), mth("MULTIPLY", tone, 40.0)), cmb.inputs[1])
+    gr = N.new("ShaderNodeTexNoise")
+    gr.inputs["Scale"].default_value = 1.0
+    gr.inputs["Detail"].default_value = 8.0
+    gr.inputs["Distortion"].default_value = 0.6
+    Lk.new(cmb.outputs[0], gr.inputs["Vector"])
+    ramp = N.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].position = 0.3
+    ramp.color_ramp.elements[0].color = (0.20, 0.135, 0.08, 1)        # weathered acacia/cedar, sun-bleached
+    ramp.color_ramp.elements[1].position = 0.75
+    ramp.color_ramp.elements[1].color = (0.46, 0.33, 0.20, 1)
+    Lk.new(mth("ADD", mth("MULTIPLY", gr.outputs["Fac"], 0.8), mth("MULTIPLY", tone, 0.35)), ramp.inputs["Fac"])
+    col = ramp.outputs["Color"]
+    if water_z is not None:                            # wet, darker wood below the waterline (+ a splash band)
+        tc = N.new("ShaderNodeTexCoord")
+        sz = N.new("ShaderNodeSeparateXYZ")
+        Lk.new(tc.outputs["Object"], sz.inputs[0])
+        wet = mth("LESS_THAN", sz.outputs["Z"], water_z + 0.18)
+        dk = N.new("ShaderNodeMix")
+        dk.data_type = "RGBA"
+        dk.blend_type = "MULTIPLY"
+        Lk.new(mth("MULTIPLY", wet, 0.6), dk.inputs[0])
+        Lk.new(col, dk.inputs[6])
+        dk.inputs[7].default_value = (0.45, 0.42, 0.38, 1)
+        col = dk.outputs[2]
+    sm = N.new("ShaderNodeMix")
+    sm.data_type = "RGBA"
+    Lk.new(mth("MULTIPLY", seam, 0.85), sm.inputs[0])
+    Lk.new(col, sm.inputs[6])
+    sm.inputs[7].default_value = (0.03, 0.02, 0.012, 1)
+    Lk.new(sm.outputs[2], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = 0.72
+    bp = N.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = 0.5
+    bp.inputs["Distance"].default_value = 0.01
+    Lk.new(mth("ADD", mth("MULTIPLY", seam, -1.0), mth("MULTIPLY", gr.outputs["Fac"], 0.15)), bp.inputs["Height"])
+    Lk.new(bp.outputs["Normal"], bsdf.inputs["Normal"])
+    return m
+
+
 # ---------------------------------------------------------------- the boat
-def boat(name, loc, heading, L=20.0, cargo=4, crew=5, sail=True, seed=0, white=True, base=None):
+def boat(name, loc, heading, L=20.0, cargo=4, crew=5, sail=True, seed=0, white=True, base=None, lines=True):
     """The full boat. `base` (else CONFIG boat_base, else hull()) builds hull, deck, cargo and deck crew with
     sail=False; this adds planking, rails, steering oars, rowers and oars, the rig and sail, the cabin, and
-    the float's motion. Returns the root (its "wk_boat" property describes the hull for water and wakes)."""
+    the float's motion. lines=True replaces the base's <name>_hull mesh by the kit's lofted hull (hull_mesh:
+    rounded, flaring, closed, strakes along the sheer); False keeps the base's own hull shape.
+    Returns the root (its "wk_boat" property describes the hull for water and wakes)."""
     rnd = random.Random(seed + 101)
     base = base or CONFIG["boat_base"] or hull
     root = base(name, (0, 0, 0), 0.0, L=L, cargo=cargo, crew=max(1, crew // 2), sail=False, seed=seed, white=white)
@@ -247,12 +397,18 @@ def boat(name, loc, heading, L=20.0, cargo=4, crew=5, sail=True, seed=0, white=T
                 ch.instance_collection = idle[rnd.randrange(len(idle))]
     hull_o, deck = bpy.data.objects.get(f"{name}_hull"), bpy.data.objects.get(f"{name}_deck")
     if hull_o:
-        hull_o.data.materials.clear()
-        hull_o.data.materials.append(planks())
+        if lines:
+            hull_o.data = hull_mesh(f"{name}_hull", L, W, Dp)
+            hull_o.data.materials.append(hull_planking(WATER_Z))
+        else:
+            hull_o.data.materials.clear()
+            hull_o.data.materials.append(planks())
         for p in hull_o.data.polygons:
             p.use_smooth = True
         sol = hull_o.modifiers.new("planks", "SOLIDIFY")
-        sol.thickness = 0.06
+        sol.thickness = 0.07
+        sol.offset = -1.0                                 # the planks' thickness goes inboard: the lines stay true
+        sol.use_rim = True
     if deck:
         deck.data.materials.clear()
         deck.data.materials.append(planks())
@@ -294,7 +450,14 @@ def boat(name, loc, heading, L=20.0, cargo=4, crew=5, sail=True, seed=0, white=T
             _noise(so, "rotation_euler", 2, 0.12, 140.0, ph, base=e.z)                 # yaw about the thole
             _noise(so, "rotation_euler", 0, 0.10, 90.0, ph + 31, base=e.x)             # blade twist
     # rowing stations: a rower standing on deck facing the stern, an oar from his hands through a rope thole
-    n_oars = max(2, int(L / 4.5))
+    # as many stations as the hull holds with rowers never touching each other or the next oar (agents.crew_spacing
+    # of the rowing role, sideways = along the hull), at most one per 4.5 m as before
+    try:
+        from worldkit import agents as _AG
+        pitch = max(4.5 * 0.42, _AG.crew_spacing("row", axis="side") + 0.35) if "row" in _AG.LIB else 1.9
+    except Exception:                                        # noqa: BLE001  (no agent library: the old pitch)
+        pitch = 1.9
+    n_oars = max(2, min(int(L / 4.5), int(L * 0.42 / pitch) + 1))
     xm = L * 0.12                                            # bipod mast step
     for i in range(n_oars):
         u = 0.36 + 0.42 * i / max(1, n_oars - 1)
@@ -376,10 +539,21 @@ def _rig(name, fl, L, W, Dp, xm, sheer, wood, rnd):
         cyl(f"{name}_rung", a, b, 0.045, wood, fl, 6)
     zt, zb = Dp + Hm - 0.45, Dp + 1.9
     Hs = zt - zb
-    Ws = min(0.5 * Hs, 1.8 * wm)
-    xs = xm + 0.30
-    cyl(f"{name}_yard", (xs, -Ws / 2 - 0.35, zt), (xs, Ws / 2 + 0.35, zt), 0.075, wood, fl, 8)
-    cyl(f"{name}_boom", (xs, -Ws / 2 - 0.35, zb), (xs, Ws / 2 + 0.35, zb), 0.075, wood, fl, 8)
+    Ws = min(0.5 * Hs, 1.8 * wm) * rnd.uniform(0.88, 1.0)
+    # the yard is braced round to the wind: every boat its own angle, never a sail square to the camera
+    brace = rnd.uniform(0.15, 0.5) * rnd.choice((-1, 1))
+    piv = bpy.data.objects.new(f"{name}_brace", None)
+    bpy.context.scene.collection.objects.link(piv)
+    piv.parent = fl
+    piv.location = (xm, 0.0, 0.0)
+    piv.rotation_euler = (0.0, 0.0, brace)
+    Rb = Matrix.Translation((xm, 0.0, 0.0)) @ Matrix.Rotation(brace, 4, "Z") @ Matrix.Translation((-xm, 0.0, 0.0))
+
+    def R(p):                                                     # a point on the braced yard, in boat space
+        return tuple(Rb @ Vector(p))
+    xs = 0.30                                                     # (pivot space: x from the mast step)
+    cyl(f"{name}_yard", (xs, -Ws / 2 - 0.35, zt), (xs, Ws / 2 + 0.35, zt), 0.085, wood, piv, 8)
+    cyl(f"{name}_boom", (xs, -Ws / 2 - 0.35, zb), (xs, Ws / 2 + 0.35, zb), 0.085, wood, piv, 8)
     # the sail: a grid between yard and boom, billowing forward (+X); breathing = two shape keys
     nu, nv = 10, 16
     bm = bmesh.new()
@@ -400,7 +574,7 @@ def _rig(name, fl, L, W, Dp, xm, sheer, wood, rnd):
         p.use_smooth = True
     sl = bpy.data.objects.new(f"{name}_sail", me)
     bpy.context.scene.collection.objects.link(sl)
-    sl.parent = fl
+    sl.parent = piv
 
     def belly(co):
         u = (co.y + Ws / 2) / Ws
@@ -436,16 +610,17 @@ def _rig(name, fl, L, W, Dp, xm, sheer, wood, rnd):
     # rigging
     lines = []
     lines.append([tuple(apex), (L * 0.47, 0.0, sheer(0.97)[1] + 0.1)])                     # forestay
+    xw = xm + xs                                                  # yard and boom points in boat space: R(...)
     for s in (-1, 1):
         w, z = sheer(0.16)
         lines.append([tuple(apex), (-L * 0.34, s * w * 0.85, z + 0.1)])                     # backstays
-        lines.append([(xs, s * (Ws / 2 + 0.3), zt), (-L * 0.36, s * w * 0.7, z + 0.4)])     # braces
+        lines.append([R((xw, s * (Ws / 2 + 0.3), zt)), (-L * 0.36, s * w * 0.7, z + 0.4)])  # braces
         w2, z2 = sheer(0.38)
-        lines.append([(xs, s * (Ws / 2 + 0.3), zb), (-L * 0.12, s * w2 * 0.85, z2 + 0.3)])  # sheets
+        lines.append([R((xw, s * (Ws / 2 + 0.3), zb)), (-L * 0.12, s * w2 * 0.85, z2 + 0.3)])   # sheets
     for k in range(6):                                                                      # lifts
         y = -Ws / 2 - 0.2 + (Ws + 0.4) * k / 5
-        lines.append([tuple(apex + Vector((0.05, 0, -0.1))), (xs, y, zb + 0.05)])
-    lines.append([tuple(apex + Vector((0.05, 0, -0.05))), (xs, 0.0, zt + 0.05)])           # halyard
+        lines.append([tuple(apex + Vector((0.05, 0, -0.1))), R((xw, y, zb + 0.05))])
+    lines.append([tuple(apex + Vector((0.05, 0, -0.05))), R((xw, 0.0, zt + 0.05))])        # halyard
     for k, pts in enumerate(lines):
         r = rope(f"{name}_rig{k}", pts, radius=0.016)
         r.parent = fl

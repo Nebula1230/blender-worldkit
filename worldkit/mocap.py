@@ -354,6 +354,50 @@ def trim(clip, start, end, name=None):
     return out
 
 
+def arms_up(clip, margin=0.03, spread=0.75, level=0.09):
+    """Per-frame gesture flags: both hands above the head by `margin` of the performer's height (waving,
+    cheering), or both arms spread level like a T (hands more than `spread` x height apart, each within
+    `level` x height of its shoulder)."""
+    rest = clip["rest"]
+    zs = [m.translation.z for m in rest.values()]
+    h = max(1e-6, max(zs) - min(zs))
+    need = ("LeftHand", "RightHand", "Head")
+    out = []
+    for f in clip["frames"]:
+        if not all(n in f for n in need):
+            out.append(False)
+            continue
+        lh, rh = f["LeftHand"].translation, f["RightHand"].translation
+        hz = f["Head"].translation.z + margin * h
+        up = lh.z > hz and rh.z > hz
+        t = ("LeftArm" in f and "RightArm" in f and (lh - rh).length > spread * h
+             and abs(lh.z - f["LeftArm"].translation.z) < level * h and abs(rh.z - f["RightArm"].translation.z) < level * h)
+        out.append(up or t)
+    return out
+
+
+def calm(clip, margin=0.03, pad=10, min_share=0.2):
+    """The longest span of `clip` in which the hands never both go above the head nor spread level like a T (no
+    waving, cheering or T-pose in a working role, arms_up()), `pad` frames clear of any gesture; the clip itself when it has none (so nothing changes for
+    clips that never wave). Falls back to the whole clip when the calm span is shorter than `min_share` of it."""
+    up = arms_up(clip, margin)
+    if not any(up):
+        return clip
+    n = len(up)
+    best, a = (0, 0), None
+    for i, u in enumerate(up + [True]):
+        if not u and a is None:
+            a = i
+        elif u and a is not None:
+            lo, hi = (a + pad if a > 0 else a), (i - pad if i < n else i)
+            if hi - lo > best[1] - best[0]:
+                best = (lo, hi)
+            a = None
+    if best[1] - best[0] < min_share * n:
+        return clip
+    return trim(clip, best[0], best[1], name=f"{clip['name']}~calm[{best[0]}:{best[1]}]")
+
+
 def layer(base, over, bones, base_frame=None, mode="world", name=None):
     """`base` with `bones` (and everything below them) moving like `over`.
 
@@ -617,7 +661,7 @@ def _leg_gap(x, a, b, r, skip=0.15):
 
 def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90.0, damping=6.0,
                wind=(0.0, 0.0, 0.0), gravity=0.35, inward=0.03, laps=3, substeps=4, stretch=1.15, iterations=3,
-               margin=0.0, project=False):
+               margin=0.0, project=False, hang=0.0):
     """Simulate the skirt `bones` (children of `root`, see add_skirt_bones) over `frames` of `action`
     (one loop of a cycle) and key their rotations into `action`, looping seamlessly.
 
@@ -630,6 +674,10 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
     between the simulated points (panel middles, the chord between two bones) clears the legs too.
     project: after the loop is closed, push every keyed frame's panels out of the capsules once more (the
     seam correction can pull a hem back into a thigh on deep strides).
+    hang: 0..1, how much each panel's rest target hangs from its head under gravity instead of following the
+    hips rigidly (0: rigid on the pelvis, the old behaviour; 1: hangs plumb with its rest flare). Cloth hangs:
+    when the wearer bends over, a rigid skirt sticks out behind like a bucket; 0.8 makes it fall from the
+    belt as linen does.
     Returns stats: hem displacement from the rigid pose ("max_swing", "mean_swing", m) and the deepest
     remaining leg penetration of the keyed cloth: lower panels (70 % down and the hem) and the hem chords
     between bones, against the leg capsules without their hip-joint end ("max_depth", and "p95_depth" over
@@ -651,6 +699,23 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
     wind = Vector(wind)
     G = Vector((0.0, 0.0, -9.81))
     g_rest = db[root].matrix_local.to_3x3().inverted() @ G               # gravity seen from the hips at rest
+    rest_dir = {b: (tail0[b] - head0[b]) for b in bones}                 # root space
+    arm_dir = {b: db[b].tail_local - db[b].head_local for b in bones}    # armature space (z up)
+    rest_out = {b: Vector((arm_dir[b].x, arm_dir[b].y, 0.0)).length for b in bones}
+    rest_down = {b: -arm_dir[b].z for b in bones}
+
+    def _hung(Mr, R3, b):
+        """Target of panel b: its rest direction in the hips frame, blended toward hanging plumb from its head
+        (keeping its rest outward flare, horizontal, away from the hips axis)."""
+        head = Mr @ head0[b]
+        rigid = R3 @ rest_dir[b]
+        o = R3 @ out_n[b]
+        o = Vector((o.x, o.y, 0.0))
+        o = o.normalized() if o.length > 1e-6 else Vector((0.0, 0.0, 0.0))
+        plumb = o * rest_out[b] + Vector((0.0, 0.0, -max(rest_down[b], 1e-3)))
+        d = rigid.normalized().slerp(plumb.normalized(), hang) if rigid.length > 1e-6 else plumb.normalized()
+        return head + d * length[b]
+
     n, dt = len(frames), 1.0 / fps
     h = dt / substeps
     M0 = track[0][root]
@@ -668,7 +733,7 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
                         for a, c, r in colliders]
                 g_acc = (G - R3 @ g_rest) * gravity
                 for b in bones:
-                    target = Mr @ tail0[b]
+                    target = _hung(Mr, R3, b) if hang else Mr @ tail0[b]
                     acc = (target - p[b]) * stiffness - v[b] * damping + wind + g_acc
                     v[b] = v[b] + acc * h
                     p[b] = p[b] + v[b] * h
@@ -681,7 +746,7 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
                             p[a], p[c] = p[a] - corr, p[c] + corr
                     for b in bones:
                         head = Mr @ head0[b]
-                        target = Mr @ tail0[b]
+                        target = _hung(Mr, R3, b) if hang else Mr @ tail0[b]
                         q = p[b]
                         o = (R3 @ out_n[b]).normalized()                 # never fold inside the body
                         lim = (target - head).dot(o) - inward

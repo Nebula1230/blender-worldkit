@@ -115,22 +115,23 @@ def town(ctx, center, rows, cols, seed, props_name):
     return EK.scatter_town_props(props_name)
 
 
-@register("egypt_ok.pyramid", doc="A stepped pyramid of real block courses around a backing core (stone.courses_object), "
-          "complete, under construction (height < full height, partial top) or ruined.",
-          params={"name": P("str", "pyramid"), "half": P("float", 115.0, doc="base half-width (m)"),
+@register("egypt_ok.pyramid", doc="A pyramid at any construction stage (pyramid.build, the kit's one pyramid builder): "
+          "instanced block courses (one seeded course table for every stage), undressed white casing ring, casing "
+          "dressed from the top down, capstone, construction ramp, or today's ruin; far courses as one shaded mesh.",
+          params={"name": P("str", "pyramid"), "half": P("float", 115.165, doc="base half-width (m)"),
                   "full_h": P("float", 146.6, doc="apex height (m)"), "height": P("float", None, doc="built so far (m)"),
-                  "center": P("vec2", [0.0, 0.0]), "material": P("str", "core", choices=MATS), "partial": P("bool", False),
-                  "ruin": P("bool", False), "seed": P("int", 0)},
-          cost="cpu-heavy", licence=LIC, example={"height": 60, "partial": True})
-def pyramid(ctx, name, half, full_h, height, center, material, partial, ruin, seed):
-    from worldkit.kits import egypt_ok as EK
-    hs = EK.course_heights(height or full_h, ctx.rng(seed))
-    z, courses = 0.0, []
-    for h in hs:
-        courses.append((z, h))
-        z += h
-    return EK.courses_object(name, courses, _mat(material), half, full_h, cx=center[0], cy=center[1], partial=partial,
-                             ruin=ruin, seed=seed)
+                  "center": P("vec2", [0.0, 0.0]), "ring": P("str", "casing", choices=("casing", "core")),
+                  "dressed_from": P("float", None, doc="faces dressed smooth above this height (m)"),
+                  "ramp": P("bool", False), "ruin": P("bool", False, doc="today's state: casing gone, top missing"),
+                  "today_h": P("float", None, doc="height of the ruin (m)"), "near": P("list", None, doc="points where courses are real blocks"),
+                  "near_dist": P("float", 220.0), "seed": P("int", 0), "partial": P("bool", True)},
+          cost="cpu-heavy", licence=LIC, example={"height": 60, "ramp": True})
+def pyramid(ctx, name, half, full_h, height, center, ring, dressed_from, ramp, ruin, today_h, near, near_dist, seed, partial):
+    from worldkit.kits.egypt_ok import pyramid as PY
+    spec = PY.Spec(base=2 * half, apex=full_h, today=today_h, seed=seed, name=name)
+    st = PY.Stage.today_of(spec) if ruin else PY.Stage(reached=height, ring=ring, dressed_from=dressed_from, ramp=ramp,
+                                                       partial=partial)
+    return PY.build(name, spec, st, at=(center[0], center[1], 0.0), near=near, near_dist=near_dist)
 
 
 @register("egypt_ok.crew_mark", kind="strokes", doc="A work gang's painted mark (stylised hieratic gang name, Khufu's "

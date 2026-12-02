@@ -19,7 +19,7 @@ from mathutils import Matrix, Vector, noise
 
 from ... import camps, instancing
 from ._base import CONFIG, FOOTPRINTS, VSETS, log, mat_basic, rng
-from .materials import M_bark, M_core, M_gypsum, M_jar, M_reed, M_wood
+from .materials import M_bark, M_core, M_gypsum, M_jar, M_reed, M_wood, rope_fibre
 
 instancer = instancing.instancer
 _gn_group = instancing.group_with_base
@@ -44,7 +44,8 @@ def _lathe_bm(prof, segs=16):
     return bm
 
 
-def _tube_bm(bm, pts, r, sides=6):
+def _tube_bm(bm, pts, r, sides=6, caps=True):
+    """A tube of radius r along pts; caps=True closes both ends (an open end seen end-on reads as a hollow pipe)."""
     pts = [Vector(p) for p in pts]
     rings = []
     for i, p in enumerate(pts):
@@ -59,6 +60,9 @@ def _tube_bm(bm, pts, r, sides=6):
     for ra, rb in zip(rings[:-1], rings[1:]):
         for k in range(sides):
             bm.faces.new((ra[k], ra[(k + 1) % sides], rb[(k + 1) % sides], rb[k]))
+    if caps and len(rings) > 1 and (pts[0] - pts[-1]).length > r:
+        bm.faces.new(list(reversed(rings[0])))
+        bm.faces.new(rings[-1])
 
 
 def _cyl_bm(L, r, segs=10, axis="X"):
@@ -108,6 +112,11 @@ POLYHAVEN_PROPS = {"basket": ["wicker_basket_01", "wicker_basket_02"],
                    "brush": ["dry_branches_medium_01"]}
 
 
+# real models whose shape fits the period but whose finish does not (Poly Haven's vases are white glazed
+# porcelain): their materials are replaced by the kit's period material for the kind
+PERIOD_MATERIALS = {"jar": M_jar}
+
+
 def _polyhaven_props():
     """Poly Haven models (CC0), each joined into one mesh at the origin, sitting on z = 0. Skipped offline."""
     wanted = POLYHAVEN_PROPS
@@ -153,6 +162,11 @@ def _polyhaven_props():
             bm.free()
             for m in mats:
                 me.materials.append(m)
+            if kind in PERIOD_MATERIALS:                       # glazed / modern finishes -> period ones
+                me.materials.clear()
+                me.materials.append(PERIOD_MATERIALS[kind]())
+                for p in me.polygons:
+                    p.material_index = 0
             o = bpy.data.objects.new(aid, me)
             if len(me.polygons) > 4000:
                 tmpc = bpy.context.scene.collection
@@ -197,15 +211,19 @@ def props():
     rnd = rng("props")
     wood, bark, reed, jar = M_wood(), M_bark(), M_reed(), M_jar()
     items = []                                                  # (kind, object)
-    for _ in range(2):                                          # rope coils
+    for _ in range(2):                                          # rope coils: loose, uneven, a loop piled on top
         bm = bmesh.new()
         pts, turns = [], rnd.uniform(3.0, 4.5)
-        for i in range(int(turns * 24)):
+        off = Vector((rnd.uniform(0, 50), rnd.uniform(0, 50), 0.0))
+        nt_ = int(turns * 24)
+        for i in range(nt_):
             a = i / 24 * 2 * math.pi
-            r = 0.1 + 0.22 * i / (turns * 24)
-            pts.append((r * math.cos(a), r * math.sin(a), 0.022 + 0.03 * (i % 24 == 0)))
-        _tube_bm(bm, pts, 0.02)
-        items.append(("coil", _obj("coil", bm, bpy.data.materials.get("rope") or mat_basic("rope", (0.45, 0.36, 0.22), 0.9), True)))
+            r = (0.1 + 0.22 * i / nt_) * (1.0 + 0.18 * noise.noise(Vector((math.cos(a), math.sin(a), i / 40.0)) + off))
+            z = 0.024 + 0.035 * max(0.0, noise.noise(Vector((i / 9.0, 0.0, 0.0)) + off)) + 0.045 * (i > nt_ - 30)
+            pts.append((r * math.cos(a), r * math.sin(a), z))
+        pts.append((pts[-1][0] * 1.6 + 0.1, pts[-1][1] * 1.6, 0.025))    # the free end runs off along the ground
+        _tube_bm(bm, pts, 0.022, 7)
+        items.append(("coil", _obj("coil", bm, rope_fibre(), True)))
     for L in (3.2, 3.9):                                        # levers (lying)
         items.append(("lever", _obj("lever", _cyl_bm(L, 0.065), wood, True)))
     for L in (2.0, 2.6):                                        # log rollers

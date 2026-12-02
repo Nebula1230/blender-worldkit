@@ -78,6 +78,102 @@ def M_tafla():                    # ramp surfacing: tafla clay, dried and cracke
     return _mat("tafla", "mud_cracked_dry_03", 2.5, (0.86, 0.72, 0.55), 0.5, 1.0)
 
 
+def M_rubble():                   # quarry floors, haul ramps out of a pit, spoil: packed limestone chips and dust
+    return _mat("limestone_rubble", "sandy_gravel", 1.4, (1.0, 0.95, 0.86), 0.55, 1.1, sat=0.55)
+
+
+def timber():
+    """Worked hardwood (acacia, sycamore): sledge runners and beams, adze-dressed and dark with use."""
+    return _mat("sledge_timber", "rough_wood", 0.9, (0.66, 0.50, 0.34), 0.45, 1.15, per_instance=True)
+
+
+def rope_fibre():
+    """Twisted palm-fibre / halfa-grass rope: tan-brown, a strand twist (bump and tone bands along any tube, no
+    UVs needed), fibre sheen. Never a plain cream: a pale smooth rope reads as a plastic pipe or hose."""
+    m = bpy.data.materials.get("rope_fibre")
+    if m is not None:
+        return m
+    m = bpy.data.materials.new("rope_fibre")
+    m.use_nodes = True
+    nt = m.node_tree
+    N, L = nt.nodes, nt.links
+    b = N["Principled BSDF"]
+    b.inputs["Roughness"].default_value = 0.92
+    b.inputs["Sheen Weight"].default_value = 0.4
+    tc = N.new("ShaderNodeTexCoord")
+    w = N.new("ShaderNodeTexWave")                          # the strands' twist: diagonal bands in object space
+    w.wave_type = "BANDS"
+    w.bands_direction = "DIAGONAL"
+    w.inputs["Scale"].default_value = 38.0
+    w.inputs["Distortion"].default_value = 1.5
+    w.inputs["Detail"].default_value = 2.0
+    L.new(tc.outputs["Object"], w.inputs["Vector"])
+    nz = N.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 9.0
+    nz.inputs["Detail"].default_value = 6.0
+    L.new(tc.outputs["Object"], nz.inputs["Vector"])
+    ramp = N.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].color = (0.20, 0.14, 0.075, 1)
+    ramp.color_ramp.elements[1].color = (0.46, 0.36, 0.21, 1)
+    mixf = N.new("ShaderNodeMath")
+    mixf.operation = "MULTIPLY_ADD"
+    L.new(w.outputs["Fac"], mixf.inputs[0])
+    mixf.inputs[1].default_value = 0.55
+    L.new(nz.outputs["Fac"], mixf.inputs[2])
+    L.new(mixf.outputs[0], ramp.inputs["Fac"])
+    L.new(ramp.outputs["Color"], b.inputs["Base Color"])
+    bp = N.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = 0.6
+    bp.inputs["Distance"].default_value = 0.004
+    L.new(w.outputs["Fac"], bp.inputs["Height"])
+    L.new(bp.outputs["Normal"], b.inputs["Normal"])
+    return m
+
+
+def wet_sand(base=None, darken=0.55, rough=0.45, name="wet_sand_hq"):
+    """Sand soaked with water: the dry sand's own texture, darker (water fills the pores: albedo x ~0.5) and
+    satin, not a mirror (roughness ~0.45 with a few glossier film patches). base: the dry sand material to copy
+    (its colour graph is kept), else plain sand. Wet ground is never brighter than the dry ground around it."""
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    if base is not None:
+        m = base.copy()
+        m.name = name
+    else:
+        m = bpy.data.materials.new(name)
+        m.use_nodes = True
+        m.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.55, 0.45, 0.32, 1)
+    nt = m.node_tree
+    N, L = nt.nodes, nt.links
+    b = next(n for n in N if n.bl_idname == "ShaderNodeBsdfPrincipled")
+    sock = b.inputs["Base Color"]
+    dk = N.new("ShaderNodeHueSaturation")                   # darker and a little more saturated
+    dk.inputs["Value"].default_value = darken
+    dk.inputs["Saturation"].default_value = 1.15
+    if sock.is_linked:
+        L.new(sock.links[0].from_socket, dk.inputs["Color"])
+    else:
+        dk.inputs["Color"].default_value = tuple(sock.default_value)
+    L.new(dk.outputs["Color"], sock)
+    rs = b.inputs["Roughness"]
+    if rs.is_linked:
+        L.remove(rs.links[0])
+    tc = N.new("ShaderNodeTexCoord")
+    nz = N.new("ShaderNodeTexNoise")                        # satin, with a few glossier film patches
+    nz.inputs["Scale"].default_value = 1.2
+    L.new(tc.outputs["Object"], nz.inputs["Vector"])
+    mr = N.new("ShaderNodeMapRange")
+    mr.inputs["To Min"].default_value = rough + 0.12
+    mr.inputs["To Max"].default_value = max(0.12, rough - 0.14)
+    L.new(nz.outputs["Fac"], mr.inputs["Value"])
+    L.new(mr.outputs["Result"], rs)
+    b.inputs["Transmission Weight"].default_value = 0.0
+    b.inputs["Emission Strength"].default_value = 0.0
+    m["wk_wet"] = 1
+    return m
+
+
 def M_gypsum():
     return _mat("gypsum", "white_rough_plaster", 1.5, (1.0, 0.97, 0.92), 0.4, 1.2, per_instance=True)
 
@@ -145,9 +241,29 @@ def linen():
         m.use_nodes = True
         nt = m.node_tree
         b = nt.nodes["Principled BSDF"]
-        b.inputs["Base Color"].default_value = (0.84, 0.78, 0.64, 1)
+        b.inputs["Base Color"].default_value = (0.70, 0.64, 0.52, 1)     # weathered linen, never paper-white
         b.inputs["Roughness"].default_value = 0.8
         b.inputs["Sheen Weight"].default_value = 0.35
+        oi = nt.nodes.new("ShaderNodeObjectInfo")              # every sail its own age: tone and stains
+        tcs = nt.nodes.new("ShaderNodeTexCoord")
+        st = nt.nodes.new("ShaderNodeTexNoise")
+        st.inputs["Scale"].default_value = 0.35
+        st.inputs["Detail"].default_value = 4.0
+        nt.links.new(tcs.outputs["Object"], st.inputs["Vector"])
+        ad = nt.nodes.new("ShaderNodeMath")
+        ad.operation = "MULTIPLY_ADD"
+        nt.links.new(st.outputs["Fac"], ad.inputs[0])
+        ad.inputs[1].default_value = 0.35
+        nt.links.new(oi.outputs["Random"], ad.inputs[2])
+        tone = nt.nodes.new("ShaderNodeMapRange")
+        tone.inputs["From Max"].default_value = 1.35
+        tone.inputs["To Min"].default_value = 0.78
+        tone.inputs["To Max"].default_value = 1.06
+        nt.links.new(ad.outputs[0], tone.inputs["Value"])
+        hv = nt.nodes.new("ShaderNodeHueSaturation")
+        hv.inputs["Color"].default_value = (0.70, 0.64, 0.52, 1)
+        nt.links.new(tone.outputs["Result"], hv.inputs["Value"])
+        nt.links.new(hv.outputs["Color"], b.inputs["Base Color"])
         w = nt.nodes.new("ShaderNodeTexWave")                 # the weave and seams of sewn linen strips
         w.wave_type = "BANDS"
         w.bands_direction = "Z"
@@ -158,7 +274,7 @@ def linen():
         nt.links.new(w.outputs["Fac"], bp.inputs["Height"])
         nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
         tl = nt.nodes.new("ShaderNodeBsdfTranslucent")         # thin linen: the sun glows through it
-        tl.inputs["Color"].default_value = (0.95, 0.80, 0.55, 1)
+        tl.inputs["Color"].default_value = (0.80, 0.66, 0.44, 1)
         mix = nt.nodes.new("ShaderNodeMixShader")
         mix.inputs[0].default_value = 0.3
         nt.links.new(b.outputs[0], mix.inputs[1])

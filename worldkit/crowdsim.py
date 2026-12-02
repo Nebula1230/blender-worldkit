@@ -16,6 +16,11 @@ off it), adds a short-range separation and a time-to-collision avoidance push fr
 whoever blocks it, accelerates / decelerates within limits, and finally overlaps are resolved by projection
 (standing agents are pushed less than walkers), so agents always keep r1 + r2 apart and stay out of obstacles.
 Agents before their start_frame stand still at `pos` (they still occupy their place).
+
+Converging traffic (work crews, caravans, pilgrims) is placed along streams, not on a grid:
+
+    units = CS.streams(goal=(0, 290), sources=[(-200, 520), (150, 290), (260, 480)], spacing=14, seed=4)
+    for x, y, heading, k in units: ...                # heading toward the goal along the stream, k = stream index
 """
 import heapq
 import math
@@ -517,3 +522,60 @@ def lean(track, fps, max_deg=8.0, smooth_s=0.3):
     for v in raw:
         pre.append(pre[-1] + v)
     return [(pre[min(n, k + w + 1)] - pre[max(0, k - w)]) / (min(n, k + w + 1) - max(0, k - w)) for k in range(n)]
+
+
+# ---------------------------------------------------------------- converging streams (work traffic, caravans)
+def streams(goal, sources, spacing=12.0, jitter=0.3, lateral=2.5, bend=0.25, stop=20.0, seed=0, avoid=None,
+            min_gap=None, phase=True):
+    """Units (sledge teams, porters, camels...) strung along curved streams from each source to `goal`, as traffic
+    converging on one place reads (not a parade ground): each stream is a quadratic curve bent sideways by up to
+    `bend` x its length, units every `spacing` m along it (+- `jitter` x spacing), offset sideways by up to
+    `lateral` m, facing along the stream toward the goal; they stop `stop` m short of it. avoid(x, y) -> True
+    skips a spot (a house, a monument); min_gap (default spacing / 2) keeps units of merging streams apart.
+    Returns [(x, y, heading, stream index)], heading in radians (0 = +X, crowdsim convention)."""
+    rnd = random.Random(seed)
+    gx, gy = goal
+    gap = spacing / 2 if min_gap is None else min_gap
+    out = []
+    cell = {}
+
+    def free(x, y):
+        cx, cy = int(math.floor(x / gap)), int(math.floor(y / gap))
+        for i in (-1, 0, 1):
+            for j in (-1, 0, 1):
+                for (px, py) in cell.get((cx + i, cy + j), ()):
+                    if (px - x) ** 2 + (py - y) ** 2 < gap * gap:
+                        return False
+        return True
+    for k, (sx, sy) in enumerate(sources):
+        dx, dy = gx - sx, gy - sy
+        L = math.hypot(dx, dy)
+        if L <= stop + spacing:
+            continue
+        nx, ny = -dy / L, dx / L
+        b = rnd.uniform(-bend, bend) * L
+        cx, cy = (sx + gx) / 2 + nx * b, (sy + gy) / 2 + ny * b          # the curve's control point
+
+        def at(t):
+            u = 1 - t
+            return (u * u * sx + 2 * u * t * cx + t * t * gx, u * u * sy + 2 * u * t * cy + t * t * gy)
+        pts = [at(i / 200) for i in range(201)]                           # arc length table
+        acc = [0.0]
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            acc.append(acc[-1] + math.hypot(bx - ax, by - ay))
+        total = acc[-1]
+        s = rnd.uniform(0, spacing) if phase else 0.0
+        while s < total - stop:
+            i = next((j for j in range(1, len(acc)) if acc[j] >= s), len(acc) - 1)
+            (ax, ay), (bx, by) = pts[i - 1], pts[i]
+            seg = max(acc[i] - acc[i - 1], 1e-9)
+            w = (s - acc[i - 1]) / seg
+            x, y = ax + (bx - ax) * w, ay + (by - ay) * w
+            hx, hy = (bx - ax) / seg, (by - ay) / seg
+            off = rnd.uniform(-lateral, lateral)
+            x, y = x - hy * off, y + hx * off
+            if (avoid is None or not avoid(x, y)) and free(x, y):
+                out.append((x, y, math.atan2(hy, hx), k))
+                cell.setdefault((int(math.floor(x / gap)), int(math.floor(y / gap))), []).append((x, y))
+            s += spacing * (1 + rnd.uniform(-jitter, jitter))
+    return out

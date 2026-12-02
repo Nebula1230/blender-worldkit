@@ -172,7 +172,7 @@ def palm(seed):
             for k in range(3):
                 for s in (-1, 1):
                     d = (side * s * 0.8 + t * (0.25 + 0.1 * k) + Vector((0, 0, 0.35 - 0.08 * k))).normalized()
-                    _leaf(bm, prev + (p - prev) * ((k + 0.5) / 3), d, t * 0.5, ll * (1.0 - 0.06 * k), 0.04, 1)
+                    _leaf(bm, prev + (p - prev) * ((k + 0.5) / 3), d, t * 0.5, ll * (1.0 - 0.06 * k), 0.06, 1)
     for f in range(rnd.randint(5, 12)):                                          # dead fronds hanging down
         az = rnd.uniform(0, 6.28)
         dirh = Vector((math.cos(az), math.sin(az), 0.0))
@@ -230,17 +230,23 @@ def tree(seed, kind="acacia"):
     branch(base, Vector((rnd.uniform(-0.1, 0.1), rnd.uniform(-0.1, 0.1), 1)).normalized(), trunk_h, r0, 3)
     leaves = leaf_material(kind)
     top = max(t.z for t in tips)
+    # foliage: every branch tip carries a cluster of small, irregular clumps (5-9) spread around it, with gaps
+    # between clusters where the limbs and the sky show through; one smooth ball per tip read as a lollipop
     for t in tips:
-        r = rnd.uniform(0.9, 1.6) if acacia else rnd.uniform(1.4, 2.4)
-        res = bmesh.ops.create_icosphere(bm, subdivisions=2, radius=r)
-        s_ = rnd.uniform(0, 50)
-        for v in res["verts"]:
-            v.co.z *= 0.45 if acacia else 0.8
-            v.co *= 1.0 + 0.3 * noise.noise(v.co * 1.5 + Vector((s_, 0, 0)))
-            v.co += Vector((t.x, t.y, (top - 0.2) if acacia else t.z))
-        for fc in {f for v in res["verts"] for f in v.link_faces}:
-            fc.material_index = 1
-            fc.smooth = True
+        R = rnd.uniform(1.0, 1.7) if acacia else rnd.uniform(1.5, 2.5)
+        c0 = Vector((t.x, t.y, (top - 0.25 + rnd.uniform(-0.25, 0.15)) if acacia else t.z))
+        for _ in range(rnd.randint(5, 9)):
+            off = Vector((rnd.gauss(0, 0.55), rnd.gauss(0, 0.55), rnd.gauss(0, 0.25 if acacia else 0.45))) * R
+            r = R * rnd.uniform(0.32, 0.55)
+            res = bmesh.ops.create_icosphere(bm, subdivisions=1, radius=r)
+            s_ = rnd.uniform(0, 50)
+            for v in res["verts"]:
+                v.co.z *= 0.5 if acacia else 0.8
+                v.co *= 1.0 + 0.45 * noise.noise(v.co * 2.2 + Vector((s_, 0, 0)))
+                v.co += c0 + off
+            for fc in {f for v in res["verts"] for f in v.link_faces}:
+                fc.material_index = 1
+                fc.smooth = False
     return _obj(f"{kind}{seed}", bm, [bark_material(), leaves])
 
 
@@ -265,8 +271,9 @@ def papyrus(seed):
                                        _principled("papyrus_head", (0.3, 0.38, 0.12), 0.6, sss=0.1, vary=0.2)])
 
 
-CROPS = {"wheat_ripe": ((0.78, 0.64, 0.30), (0.75, 1.05), True), "wheat_green": ((0.30, 0.45, 0.12), (0.6, 0.95), True),
-         "young": ((0.33, 0.52, 0.14), (0.15, 0.35), False), "flax": ((0.28, 0.42, 0.16), (0.5, 0.8), False)}
+# linear albedos of the plants (a lit green leaf is ~0.1, not the 0.3-0.5 lime of a lawn in sRGB terms)
+CROPS = {"wheat_ripe": ((0.50, 0.40, 0.19), (0.75, 1.05), True), "wheat_green": ((0.10, 0.155, 0.045), (0.6, 0.95), True),
+         "young": ((0.12, 0.18, 0.055), (0.15, 0.35), False), "flax": ((0.09, 0.13, 0.05), (0.5, 0.8), False)}
 
 
 def crop_patch(seed, kind="wheat_ripe", size=2.5, rows=True):
@@ -369,3 +376,219 @@ def cover(obj, rules, kinds, roi=None, patch=2.5, seed=0, z_offset=0.0):
                 y += patch
             x += patch
     return pts
+
+
+# ---------------------------------------------------------------- farmland
+# (material name, crop colour, cover 0..1 (soil shows between the rows), row spacing m, weight). Linear albedos:
+# a green cereal canopy is dark (~0.1), never the lime of a lawn; fallow is ploughed silt.
+FIELD_KINDS = [("crop_green", (0.075, 0.115, 0.035), 0.92, 0.25, 5), ("crop_young", (0.10, 0.15, 0.045), 0.45, 0.35, 3),
+               ("crop_ripe", (0.40, 0.31, 0.14), 0.95, 0.22, 2), ("silt", (0.15, 0.11, 0.075), 0.0, 0.7, 2),
+               ("crop_dark", (0.05, 0.085, 0.03), 0.95, 0.3, 2)]
+SOIL = (0.16, 0.115, 0.08)
+
+
+def crop_material(name, rgb, cover=0.9, rows=0.3, soil=SOIL):
+    """A field seen from 20 m to 3 km: crop rows over silt (cover = how much of the soil the crop hides), a
+    per-parcel tone and row direction (face attribute 'shade'), slow patches of lusher and thinner growth,
+    fine leaf noise, furrow bump. Object-space, no UVs."""
+    m = bpy.data.materials.get(name)
+    if m is not None and m.get("wk_crop"):
+        return m
+    m = m or bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes, nt.links
+    out = N.new("ShaderNodeOutputMaterial")
+    b = N.new("ShaderNodeBsdfPrincipled")
+    L.new(b.outputs[0], out.inputs["Surface"])
+    tc = N.new("ShaderNodeTexCoord")
+    sh = N.new("ShaderNodeAttribute")
+    sh.attribute_name = "shade"
+
+    def mth(op, a, c=None):
+        n = N.new("ShaderNodeMath")
+        n.operation = op
+        for k, v in enumerate((a, c)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                n.inputs[k].default_value = v
+            else:
+                L.new(v, n.inputs[k])
+        return n.outputs[0]
+
+    def nz(scale, detail=4.0, vec=None):
+        n = N.new("ShaderNodeTexNoise")
+        n.inputs["Scale"].default_value = scale
+        n.inputs["Detail"].default_value = detail
+        L.new(vec or tc.outputs["Object"], n.inputs["Vector"])
+        return n.outputs["Fac"]
+    # rows: along x or y per parcel (shade > 1 -> along y), spacing `rows`
+    rot = N.new("ShaderNodeVectorRotate")
+    rot.rotation_type = "Z_AXIS"
+    L.new(tc.outputs["Object"], rot.inputs["Vector"])
+    L.new(mth("MULTIPLY", mth("GREATER_THAN", sh.outputs["Fac"], 1.0), math.pi / 2), rot.inputs["Angle"])
+    wv = N.new("ShaderNodeTexWave")
+    wv.wave_type = "BANDS"
+    wv.bands_direction = "X"
+    wv.inputs["Scale"].default_value = 1.0 / max(0.05, rows)
+    wv.inputs["Distortion"].default_value = 0.4
+    wv.inputs["Detail Scale"].default_value = 2.0
+    L.new(rot.outputs["Vector"], wv.inputs["Vector"])
+    row = wv.outputs["Fac"]
+    patch = nz(0.045, 3.0)                                       # 20-40 m patches: lusher / thinner
+    cov = mth("ADD", mth("MULTIPLY", mth("SUBTRACT", patch, 0.5), 0.6), cover)
+    crop_here = N.new("ShaderNodeMapRange")                      # crop where the row profile beats (1 - cover)
+    L.new(row, crop_here.inputs["Value"])
+    L.new(mth("SUBTRACT", 1.0, cov), crop_here.inputs["From Min"])
+    L.new(mth("ADD", mth("SUBTRACT", 1.0, cov), 0.12), crop_here.inputs["From Max"])
+    fine = nz(6.0, 6.0)
+    ccol = N.new("ShaderNodeHueSaturation")                      # crop colour x tone (parcel, patches, leaves)
+    ccol.inputs["Color"].default_value = (*rgb, 1)
+    tone = mth("MULTIPLY", mth("ADD", mth("MULTIPLY", mth("FRACT", sh.outputs["Fac"]), 0.35), 0.82),
+               mth("ADD", mth("MULTIPLY", patch, 0.35), mth("ADD", mth("MULTIPLY", fine, 0.25), 0.62)))
+    L.new(tone, ccol.inputs["Value"])
+    scol = N.new("ShaderNodeHueSaturation")
+    scol.inputs["Color"].default_value = (*soil, 1)
+    L.new(mth("ADD", mth("MULTIPLY", nz(1.5, 5.0), 0.4), 0.8), scol.inputs["Value"])
+    mix = N.new("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    L.new(crop_here.outputs["Result"], mix.inputs[0])
+    L.new(scol.outputs["Color"], mix.inputs[6])
+    L.new(ccol.outputs["Color"], mix.inputs[7])
+    L.new(mix.outputs[2], b.inputs["Base Color"])
+    b.inputs["Roughness"].default_value = 0.85
+    b.inputs["Sheen Weight"].default_value = 0.3 if cover > 0 else 0.0
+    bp = N.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = 0.35
+    bp.inputs["Distance"].default_value = 0.06
+    L.new(mth("ADD", row, mth("MULTIPLY", fine, 0.3)), bp.inputs["Height"])
+    L.new(bp.outputs["Normal"], b.inputs["Normal"])
+    m["wk_crop"] = 1
+    return m
+
+
+def rect_minus(r, holes):
+    """Axis-aligned rectangle r (x0, x1, y0, y1) minus the rectangles `holes`: a list of disjoint rectangles."""
+    out = [r]
+    for h in holes:
+        nxt = []
+        for (x0, x1, y0, y1) in out:
+            hx0, hx1, hy0, hy1 = max(x0, h[0]), min(x1, h[1]), max(y0, h[2]), min(y1, h[3])
+            if hx0 >= hx1 or hy0 >= hy1:
+                nxt.append((x0, x1, y0, y1))
+                continue
+            if y0 < hy0:
+                nxt.append((x0, x1, y0, hy0))
+            if hy1 < y1:
+                nxt.append((x0, x1, hy1, y1))
+            if x0 < hx0:
+                nxt.append((x0, hx0, hy0, hy1))
+            if hx1 < x1:
+                nxt.append((hx1, x1, hy0, hy1))
+        out = nxt
+    return [q for q in out if q[1] - q[0] > 0.5 and q[3] - q[2] > 0.5]
+
+
+def water_rects(scene=None, pad=3.0, match=None):
+    """World-space bounds (x0, x1, y0, y1), grown by `pad`, of the scene's water surfaces: objects with a
+    'wk_river' property, or whose first material name matches match(name) (default: water/river/nile/canal/sea)."""
+    from mathutils import Vector as V
+    scene = scene or bpy.context.scene
+    match = match or (lambda n: any(k in n.lower() for k in ("water", "river", "nile", "canal", "sea", "lake")))
+    out = []
+    for o in scene.objects:
+        if o.type != "MESH" or o.name.endswith(("_bank", "_wake", "_wetbank", "_reeds")):
+            continue
+        m = o.active_material
+        if o.get("wk_river") is None and not (m and match(m.name)):
+            continue
+        cs = [o.matrix_world @ V(c) for c in o.bound_box]
+        out.append((min(c.x for c in cs) - pad, max(c.x for c in cs) + pad, min(c.y for c in cs) - pad, max(c.y for c in cs) + pad))
+    return out
+
+
+def fields(name, area, seed=0, keep_out=(), z=0.15, kinds=None, parcel=(30.0, 80.0), depth=(22.0, 48.0),
+           path=(0.8, 2.0), base=True):
+    """Irregular farmland parcels over `area` (x0, x1, y0, y1) as one mesh, never inside `keep_out` rectangles
+    (water, monuments: parcels are trimmed, not dropped). Material slots follow `kinds` (FIELD_KINDS: crop,
+    young crop, ripe, fallow silt, dark); base=True also lays bare silt (slot 3) between the parcels, so paths
+    and ditches read as farm earth, not desert. Face attribute 'shade': parcel tone (fraction) and row
+    direction (> 1: rows along y)."""
+    kinds = kinds or FIELD_KINDS
+    rnd = random.Random(seed + int(area[0]) * 7 + int(area[2]))
+    bm = bmesh.new()
+    shade = bm.faces.layers.float.new("shade")
+
+    def quad(x0, x1, y0, y1, zz, mi, sv, jit=0.0):
+        js = [(rnd.uniform(0, jit), rnd.uniform(0, jit)) for _ in range(4)]
+        vs = [bm.verts.new(v) for v in ((x0 + js[0][0], y0 + js[0][1], zz), (x1 - js[1][0], y0 + js[1][1], zz),
+                                        (x1 - js[2][0], y1 - js[2][1], zz), (x0 + js[3][0], y1 - js[3][1], zz))]
+        f = bm.faces.new(vs)
+        f.material_index = mi
+        f[shade] = sv
+        return f
+    weights = [k[4] for k in kinds]
+    y = area[2]
+    n = 0
+    while y < area[3]:
+        dy = min(rnd.uniform(*depth), area[3] - y)
+        x = area[0]
+        while x < area[1]:
+            dx = min(rnd.uniform(*parcel), area[1] - x)
+            g = rnd.uniform(*path)
+            mi = rnd.choices(range(len(kinds)), weights=weights)[0]
+            sv = rnd.uniform(0.0, 0.99) + (1.0 if rnd.random() < 0.5 else 0.0)
+            for (a0, a1, b0, b1) in rect_minus((x + g / 2, x + dx - g / 2, y + g / 2, y + dy - g / 2), keep_out):
+                if a1 - a0 > 2.0 and b1 - b0 > 2.0:
+                    quad(a0, a1, b0, b1, z, mi, sv, jit=min(2.5, 0.06 * min(a1 - a0, b1 - b0)))
+                    n += 1
+            x += dx
+        y += dy
+    if base:                                                     # farm earth under the paths and ditches
+        for (a0, a1, b0, b1) in rect_minus(tuple(area), keep_out):
+            quad(a0, a1, b0, b1, z - 0.04, 3, 0.5)
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    for k in kinds:
+        me.materials.append(crop_material(k[0], k[1], cover=k[2], rows=k[3]))
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    ob["wk_fields"] = list(area)
+    print(f"BIOME fields {name}: {n} parcels over {tuple(round(v) for v in area)}, {len(keep_out)} keep-out", flush=True)
+    return ob
+
+
+def clip_fields(ob, keep_out):
+    """Trim an existing fields mesh (axis-aligned quads) out of `keep_out` rectangles (e.g. water added after
+    the fields). Returns the number of faces changed."""
+    if not keep_out:
+        return 0
+    M = ob.matrix_world
+    inv = M.inverted()
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    sl = bm.faces.layers.float.get("shade")
+    changed, new = [], []
+    for f in list(bm.faces):
+        ws = [M @ v.co for v in f.verts]
+        r = (min(v.x for v in ws), max(v.x for v in ws), min(v.y for v in ws), max(v.y for v in ws))
+        if not any(h[0] < r[1] and h[1] > r[0] and h[2] < r[3] and h[3] > r[2] for h in keep_out):
+            continue
+        zz = sum(v.z for v in ws) / len(ws)
+        for q in rect_minus(r, keep_out):
+            new.append((q, zz, f.material_index, f[sl] if sl else 0.0))
+        changed.append(f)
+    bmesh.ops.delete(bm, geom=changed, context="FACES")
+    sl = sl or bm.faces.layers.float.new("shade")
+    for (x0, x1, y0, y1), zz, mi, sv in new:
+        vs = [bm.verts.new(inv @ Vector(p)) for p in ((x0, y0, zz), (x1, y0, zz), (x1, y1, zz), (x0, y1, zz))]
+        nf = bm.faces.new(vs)
+        nf.material_index = mi
+        nf[sl] = sv
+    bm.to_mesh(ob.data)
+    bm.free()
+    ob.data.update()
+    return len(changed)

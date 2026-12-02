@@ -11,6 +11,9 @@ Soft, homogeneous ellipsoids (cheap on the GPU: no ray marching, invisible edges
     volumes.soft_volume("blob", center, radii, density)
 worldkit.atmosphere.apply() places these per shot, with the compositor's aerial perspective.
 
+Box volumes (haze_box, shaft_box, dust_plume, river_mist) fade out at their sides and top (`edge`, a fraction of
+their size; EDGE by default, 0.5 for plumes), so no box outline shows; the soft ellipsoids need none.
+
 Never use a *world* volume outdoors: its infinite extent attenuates everything (a known black-frame
 failure). Keep boxes just larger than what the camera sees through. Volumes need
 `scene.cycles.volume_bounces >= 1` (the gpu_* presets) to scatter sunlight; on CPU/Eevee previews
@@ -35,6 +38,22 @@ def set_quality(factor):
                 m.node_tree.nodes["Principled Volume"].inputs["Density"].default_value = d
 
 
+def scale_density(ob, k):
+    """Multiply a worldkit volume's density by k (its tag, the density node or the Principled Volume)."""
+    for slot in ob.material_slots:
+        m = slot.material
+        if m is None or m.get("worldkit_volume") is None:
+            continue
+        m["worldkit_volume"] = m["worldkit_volume"] * k
+        node = next((n for n in m.node_tree.nodes if n.get("worldkit_density_node")), None)
+        if node is not None:
+            node.inputs[1].default_value *= k
+        else:
+            pv = next((n for n in m.node_tree.nodes if n.bl_idname == "ShaderNodeVolumePrincipled"), None)
+            if pv is not None and not pv.inputs["Density"].is_linked:
+                pv.inputs["Density"].default_value *= k
+
+
 def _box(name, bounds):
     x0, x1, y0, y1, z0, z1 = bounds
     bm = bmesh.new()
@@ -52,7 +71,48 @@ def _box(name, bounds):
     return ob
 
 
-def _material(name, density, color, anisotropy, noise_scale, noise_amount, falloff_height=None):
+# box volumes fade out over this fraction of their size at the sides and the top (the bottom sits on the ground):
+# a constant density stopping at a box face draws the box's outline in the image (a straight edge in the haze)
+EDGE = 0.25
+
+
+def _edge_falloff(nt, edge):
+    """Node output (0..1): smoothstep from each side face (x, y) and the top face (z) of the object's bounds over
+    `edge` of its size; 1 inside."""
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(tc.outputs["Generated"], sep.inputs["Vector"])
+    out = None
+    for axis, both in (("X", True), ("Y", True), ("Z", False)):
+        inv = nt.nodes.new("ShaderNodeMath")
+        inv.operation = "SUBTRACT"
+        inv.inputs[0].default_value = 1.0
+        nt.links.new(sep.outputs[axis], inv.inputs[1])
+        if both:
+            d = nt.nodes.new("ShaderNodeMath")
+            d.operation = "MINIMUM"
+            nt.links.new(sep.outputs[axis], d.inputs[0])
+            nt.links.new(inv.outputs[0], d.inputs[1])
+            src = d.outputs[0]
+        else:
+            src = inv.outputs[0]
+        mr = nt.nodes.new("ShaderNodeMapRange")
+        mr.interpolation_type = "SMOOTHSTEP"
+        mr.inputs["From Min"].default_value = 0.0
+        mr.inputs["From Max"].default_value = edge
+        nt.links.new(src, mr.inputs["Value"])
+        if out is None:
+            out = mr.outputs["Result"]
+        else:
+            mul = nt.nodes.new("ShaderNodeMath")
+            mul.operation = "MULTIPLY"
+            nt.links.new(out, mul.inputs[0])
+            nt.links.new(mr.outputs["Result"], mul.inputs[1])
+            out = mul.outputs[0]
+    return out
+
+
+def _material(name, density, color, anisotropy, noise_scale, noise_amount, falloff_height=None, edge=EDGE):
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
@@ -95,6 +155,17 @@ def _material(name, density, color, anisotropy, noise_scale, noise_amount, fallo
             dens = mul.outputs[0]
         else:
             dens = e.outputs[0]
+    if edge and edge > 0:                                  # soft sides and top: no box outline
+        e = _edge_falloff(nt, edge)
+        if dens is not None:
+            mul = nt.nodes.new("ShaderNodeMath")
+            mul.operation = "MULTIPLY"
+            nt.links.new(dens, mul.inputs[0])
+            nt.links.new(e, mul.inputs[1])
+            dens = mul.outputs[0]
+        else:
+            dens = e
+        m["worldkit_soft_edge"] = True
     if dens is not None:
         scale = nt.nodes.new("ShaderNodeMath")
         scale.operation = "MULTIPLY"
@@ -106,35 +177,44 @@ def _material(name, density, color, anisotropy, noise_scale, noise_amount, fallo
     return m
 
 
-def haze_box(name, bounds, density=0.003, color=(0.92, 0.86, 0.76), anisotropy=0.6, falloff_height=25.0):
+def haze_box(name, bounds, density=0.003, color=(0.92, 0.86, 0.76), anisotropy=0.6, falloff_height=25.0, edge=EDGE):
     """Aerial-perspective haze over a landscape: bounds (x0, x1, y0, y1, z0, z1) in metres.
 
     density is per metre: 0.002-0.006 reads as a hot dusty day over a few hundred metres.
     """
     ob = _box(name, bounds)
-    ob.data.materials.append(_material(name, density, color, anisotropy, 0, 0, falloff_height))
+    ob.data.materials.append(_material(name, density, color, anisotropy, 0, 0, falloff_height, edge))
     return ob
 
 
-def shaft_box(name, bounds, density=0.012, color=(1.0, 0.93, 0.82), anisotropy=0.75):
+def shaft_box(name, bounds, density=0.012, color=(1.0, 0.93, 0.82), anisotropy=0.75, edge=EDGE):
     """Dusty air in a pit, a hall or a street: sunlight entering it draws visible shafts."""
     ob = _box(name, bounds)
-    ob.data.materials.append(_material(name, density, color, anisotropy, 0.15, 0.6))
+    ob.data.materials.append(_material(name, density, color, anisotropy, 0.15, 0.6, edge=edge))
     return ob
 
 
-def dust_plume(name, base, radius=3.0, height=2.5, density=0.25, color=(0.78, 0.68, 0.55)):
-    """A local, noisy dust cloud (sledge runners, a dropped block, a crowd walking)."""
+# a plume is a cloud, not a sheet: at most this optical depth across it, and at least this height / radius
+PLUME_OD, PLUME_ASPECT = 0.6, 0.6
+
+
+def dust_plume(name, base, radius=3.0, height=2.5, density=0.25, color=(0.78, 0.68, 0.55), edge=0.5):
+    """A local, noisy dust cloud (sledge runners, a dropped block, a crowd walking). Kept a cloud: never flatter
+    than PLUME_ASPECT (height / radius) and never denser than PLUME_OD across its width (a dense flat plume reads
+    as a white sheet or disc on the ground)."""
     x, y, z = base
+    height = max(height, PLUME_ASPECT * radius)
+    if density * 2 * radius > PLUME_OD:
+        density = PLUME_OD / (2 * radius)
     ob = _box(name, (x - radius, x + radius, y - radius, y + radius, z, z + height))
-    ob.data.materials.append(_material(name, density, color, 0.3, 0.6, 0.9, falloff_height=height / 2))
+    ob.data.materials.append(_material(name, density, color, 0.3, 0.6, 0.9, falloff_height=height / 2, edge=edge))
     return ob
 
 
-def river_mist(name, bounds, density=0.02, color=(0.85, 0.9, 0.95)):
+def river_mist(name, bounds, density=0.02, color=(0.85, 0.9, 0.95), edge=EDGE):
     """Low mist over water at dawn (a slab a few metres thick)."""
     ob = _box(name, bounds)
-    ob.data.materials.append(_material(name, density, color, 0.5, 0.05, 0.7, falloff_height=2.0))
+    ob.data.materials.append(_material(name, density, color, 0.5, 0.05, 0.7, falloff_height=2.0, edge=edge))
     return ob
 
 
@@ -175,6 +255,7 @@ def _homogeneous(name, density, color, anisotropy):
     pv.inputs["Density"].default_value = density * _SCALE["density"]
     nt.links.new(pv.outputs[0], nt.nodes["Material Output"].inputs["Volume"])
     m["worldkit_volume"] = density                       # set_quality() scales it like the other volumes
+    m["worldkit_soft_edge"] = True                       # an ellipsoid: the optical depth tapers to 0 at its rim
     if hasattr(m, "cycles"):
         m.cycles.homogeneous_volume = True
     return m

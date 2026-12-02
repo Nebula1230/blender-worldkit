@@ -1,62 +1,156 @@
-"""The hauling sledge: two rounded runners with upswept prows, lashed crossbars, a block roped down.
+"""The hauling sledge: two squared timber runners with upswept, capped prows, squared crossbeams lashed on
+top, the block roped down over its real bounds. One design for every shot (close-ups and crowds alike).
 
     root = sledge("s1", (x, y, 0), facing=0.0, block_size=(1.3, 1.0, 0.85), block_mat=M_tura())
     root["front"]                       # local point where the hauling ropes attach (faces +Y)
+    lash(root, block)                   # after swapping the cargo for another block: refit the ropes to it
+
+Every part is a closed solid (no open tube ends: seen end-on an open tube reads as a drainpipe), in timber and
+fibre-rope materials (materials.timber, materials.rope_fibre). After the sledges of the Lisht and Dahshur finds
+and the Djehutihotep hauling scene: no rollers under a sledge on wetted ground. The load sits at z = DECK
+(0.26 m) on the crossbeams.
 """
 import math
 
 import bmesh
 import bpy
+from mathutils import Vector
 
-from ._base import link, mat_basic
-from .materials import M_bark, M_wood
-from .proplib import _obj, _tube_bm
+from ._base import link
+from .materials import rope_fibre, timber
+from .proplib import _obj
 from .stone import block_obj
+
+RUNNER_W, RUNNER_H = 0.16, 0.16                   # squared runner section (m)
+BEAM_W, BEAM_H = 0.13, 0.10                       # crossbeams
+DECK = RUNNER_H + BEAM_H                          # the load's underside
+GAUGE = 0.42                                      # runner centre lines at +-GAUGE
+ROPE_R = 0.022
+
+
+def _prism(bm, pts, half_w, h, taper=None):
+    """A closed squared beam along `pts` (x, y, z of its underside), width 2*half_w, height h, ends capped."""
+    pts = [Vector(p) for p in pts]
+    rings = []
+    for i, p in enumerate(pts):
+        t = (pts[min(i + 1, len(pts) - 1)] - pts[max(i - 1, 0)]).normalized()
+        side = t.cross(Vector((0, 0, 1)))
+        side = side.normalized() if side.length > 1e-4 else Vector((1, 0, 0))
+        up = side.cross(t).normalized()
+        k = taper(i / (len(pts) - 1)) if taper else 1.0
+        rings.append([bm.verts.new(p + side * sx * half_w * k + up * sz * h * k) for sx, sz in ((-1, 0), (1, 0), (1, 1), (-1, 1))])
+    for ra, rb in zip(rings[:-1], rings[1:]):
+        for q in range(4):
+            bm.faces.new((ra[q], ra[(q + 1) % 4], rb[(q + 1) % 4], rb[q]))
+    bm.faces.new(list(reversed(rings[0])))
+    bm.faces.new(rings[-1])
+    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+
+
+def _rope_bm(bm, pts, r=ROPE_R, sides=6):
+    """A rope tube along pts, both ends capped."""
+    pts = [Vector(p) for p in pts]
+    rings = []
+    for i, p in enumerate(pts):
+        t = (pts[min(i + 1, len(pts) - 1)] - pts[max(i - 1, 0)]).normalized()
+        a = t.cross(Vector((0, 0, 1)))
+        if a.length < 1e-4:
+            a = t.cross(Vector((1, 0, 0)))
+        a.normalize()
+        b = t.cross(a)
+        rings.append([bm.verts.new(p + (a * math.cos(2 * math.pi * k / sides) + b * math.sin(2 * math.pi * k / sides)) * r)
+                      for k in range(sides)])
+    for ra, rb in zip(rings[:-1], rings[1:]):
+        for k in range(sides):
+            bm.faces.new((ra[k], ra[(k + 1) % sides], rb[(k + 1) % sides], rb[k]))
+    bm.faces.new(list(reversed(rings[0])))
+    bm.faces.new(rings[-1])
+
+
+def _local_bounds(root, block):
+    """The block's bounds in the sledge's local frame (x0, x1, y0, y1, z0, z1)."""
+    M = root.matrix_world.inverted() @ block.matrix_world
+    cs = [M @ Vector(c) for c in block.bound_box]
+    return (min(c.x for c in cs), max(c.x for c in cs), min(c.y for c in cs), max(c.y for c in cs),
+            min(c.z for c in cs), max(c.z for c in cs))
+
+
+def lash(root, block=None, size=None):
+    """(Re)build the ropes that hold the load: two lashings, each from one runner up the block's side, over its
+    top edges (rounded, a few cm proud of the stone, so dressed or chiselled faces never poke through) and down
+    to the other runner, tied off with a hanging tail. Measured from `block` (a mesh parented to the sledge,
+    e.g. after a cargo swap) or from `size` (bx, by, bz) sitting on the deck."""
+    old = bpy.data.objects.get(root.name + "_ropes")
+    if old is not None:
+        bpy.data.objects.remove(old, do_unlink=True)
+    if block is not None:
+        bpy.context.view_layer.update()
+        x0, x1, y0, y1, z0, z1 = _local_bounds(root, block)
+    else:
+        bx, by, bz = size
+        x0, x1, y0, y1, z0, z1 = -bx / 2, bx / 2, -by / 2, by / 2, DECK, DECK + bz
+    off = 0.04 + ROPE_R
+    bm = bmesh.new()
+    for f in (0.27, 0.73):
+        yy = y0 + (y1 - y0) * f
+        xl, xr, zt = x0 - off, x1 + off, z1 + off
+        c = 0.07                                   # the rope rounds the top edges
+        pts = [(-GAUGE, yy, DECK - BEAM_H * 0.5), (xl, yy, DECK + 0.03), (xl, yy, zt - c)]
+        pts += [(xl + c * (1 - math.cos(a)), yy, zt - c + c * math.sin(a)) for a in (0.5, 1.0, 1.4)]
+        pts += [(0.5 * (xl + xr), yy, zt + 0.004)]
+        pts += [(xr - c * (1 - math.cos(a)), yy, zt - c + c * math.sin(a)) for a in (1.4, 1.0, 0.5)]
+        pts += [(xr, yy, zt - c), (xr, yy, DECK + 0.03), (GAUGE, yy, DECK - BEAM_H * 0.5)]
+        _rope_bm(bm, pts)
+        for s in (-1, 1):                          # tie-offs: a short tail hanging beside the runner
+            _rope_bm(bm, [(s * GAUGE, yy, DECK - BEAM_H * 0.5), (s * (GAUGE + RUNNER_W * 0.5 + 0.04), yy + 0.03, RUNNER_H * 0.6),
+                          (s * (GAUGE + RUNNER_W * 0.5 + 0.06), yy + 0.05, 0.05)], ROPE_R * 0.8)
+    rp = link(_obj(root.name + "_ropes", bm, rope_fibre(), True))
+    rp.parent = root
+    return rp
 
 
 def sledge(name, loc, facing=0.0, block_size=(1.3, 1.0, 0.85), block_mat=None):
-    """Two rounded runners with upswept prows, lashed crossbars, the block roped down. Faces +Y."""
+    """Two squared runners with upswept, capped prows, squared crossbeams lashed on top, the block roped down.
+    Faces +Y. root["front"]: where the hauling ropes attach; root["wk_sledge"]: length, deck height, gauge."""
     root = bpy.data.objects.new(name, None)
     link(root)
-    bark, wood = M_bark(), M_wood()
+    wood, rope_m = timber(), rope_fibre()
     L = block_size[1] + 1.2
-    rope_m = bpy.data.materials.get("rope") or mat_basic("rope", (0.45, 0.36, 0.22), 0.9)
     for s in (-1, 1):
         bm = bmesh.new()
         pts = []
-        for i in range(13):
-            y = -L / 2 + L * i / 12
-            lift = max(0.0, (y - (L / 2 - 0.45)) / 0.45) ** 2 * 0.32
-            pts.append((s * 0.42, y, 0.09 + lift))
-        _tube_bm(bm, pts, 0.09, 8)
-        o = link(_obj(name + f"_runner{s}", bm, wood, True))
+        for i in range(15):
+            y = -L / 2 + L * i / 14
+            u = max(0.0, (y - (L / 2 - 0.5)) / 0.5)
+            pts.append((s * GAUGE, y, 0.40 * u * u))
+        _prism(bm, pts, RUNNER_W / 2, RUNNER_H, taper=lambda u: 1.0 - 0.35 * max(0.0, (u - 0.75) / 0.25))
+        o = link(_obj(name + f"_runner{s}", bm, wood))
         o.parent = root
     bm = bmesh.new()
-    for i in range(5):
-        y = -L / 2 + 0.3 + i * (L - 0.6) / 4
-        _tube_bm(bm, [(-0.58, y, 0.21), (0.58, y, 0.21)], 0.055, 8)
-    cb = link(_obj(name + "_bars", bm, bark, True))
+    n_beams = 4 if L < 2.6 else 5
+    beams_y = [-L / 2 + 0.25 + i * (L - 0.85) / (n_beams - 1) for i in range(n_beams)]
+    for y in beams_y:                              # crossbeams on the runners, overhanging a little
+        _prism(bm, [(-GAUGE - 0.13, y, RUNNER_H), (GAUGE + 0.13, y, RUNNER_H)], BEAM_W / 2, BEAM_H)
+    cb = link(_obj(name + "_bars", bm, wood))
     cb.parent = root
-    bm = bmesh.new()                                            # lashings where bars cross the runners
-    for i in range(5):
-        y = -L / 2 + 0.3 + i * (L - 0.6) / 4
+    bm = bmesh.new()                               # tight wraps where each beam crosses a runner
+    hx = RUNNER_W / 2 + ROPE_R * 0.7
+    for y in beams_y:
         for s in (-1, 1):
-            ring = [(s * 0.42 + 0.13 * math.cos(a), y + 0.02 * math.sin(3 * a), 0.16 + 0.11 * math.sin(a))
-                    for a in [k * 2 * math.pi / 12 for k in range(13)]]
-            _tube_bm(bm, ring, 0.013, 5)
+            for k in range(3):
+                dy = (k - 1) * 0.034
+                z0, z1 = 0.025, DECK + ROPE_R * 0.7
+                loop = [(s * GAUGE - hx, y + dy, z0), (s * GAUGE - hx, y + dy, z1), (s * GAUGE + hx, y + dy + 0.008, z1),
+                        (s * GAUGE + hx, y + dy + 0.008, z0), (s * GAUGE - hx * 0.6, y + dy + 0.016, z0 - 0.004)]
+                _rope_bm(bm, loop, ROPE_R * 0.7, 5)
     la = link(_obj(name + "_lash", bm, rope_m, True))
     la.parent = root
     bx, by, bz = block_size
-    blk = block_obj("Cube_" + name, -bx / 2, bx / 2, -by / 2, by / 2, 0.26, 0.26 + bz, block_mat)
+    blk = block_obj("Cube_" + name, -bx / 2, bx / 2, -by / 2, by / 2, DECK, DECK + bz, block_mat)
     blk.parent = root
-    bm = bmesh.new()                                            # two ropes over the block, tied to the runners
-    for yy in (-by * 0.28, by * 0.28):
-        _tube_bm(bm, [(-0.42, yy, 0.22), (-bx / 2 - 0.03, yy, 0.3), (-bx / 2 - 0.03, yy, 0.26 + bz),
-                      (-bx / 2 + 0.05, yy, 0.29 + bz), (bx / 2 - 0.05, yy, 0.29 + bz), (bx / 2 + 0.03, yy, 0.26 + bz),
-                      (bx / 2 + 0.03, yy, 0.3), (0.42, yy, 0.22)], 0.016, 6)
-    rp = link(_obj(name + "_ropes", bm, rope_m, True))
-    rp.parent = root
     root.location = loc
     root.rotation_euler = (0, 0, facing)
+    lash(root, size=block_size)
     root["front"] = [0, L / 2, 0.35]
+    root["wk_sledge"] = dict(L=L, deck=DECK, gauge=GAUGE)
     return root

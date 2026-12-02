@@ -43,10 +43,15 @@ Roles (the dict values; every key optional except clip / fbx):
     offsets   None: random phases, or (base, per phase, per body) frames (deterministic, rope crews)
     yaw       instance turn added to `facing` (pi: MPFB characters face -Y)
     grip      hands whose fingers close around a handle (("Right", "Left")), grip_amount (1.25)
+    gesture   True: arms overhead / waving is the role's job (cheer); overhead=True: maul swings (peopleqa).
+              Other roles play mocap.calm(clip): the longest span where the hands never both pass the head
+              (calm=False keeps the whole clip)
+    rope      True: the hands hold a rope (Mixamo rope roles are tagged automatically; peopleqa)
     props     hand props, in attach order: dict(mesh=<costume prop name>, mode=..., hand="Right"|"Left", key=...)
               modes: work (tool tip tracks a point under the hand: chisel, writes col[key+"_tip"]),
                      strike (mallet hitting the top of the other hand's work tool, col["strike_gap"]),
-                     lever (pole on a fulcrum ahead, tip near the ground, col[key+"_tip"]), pen (brush),
+                     lever (pole on a fulcrum ahead, tip near the ground, col[key+"_tip"]; the costume's
+                     "fulcrum" mesh, if any, is set under it: fulcrum_mesh=None to skip), pen (brush),
                      staff (upright, down to the ground), upright (pot held level), shoulder (sack), head (jar)
               cmu_mb rig only (hand frames use its finger bones).
 
@@ -57,15 +62,24 @@ optional; `body` is a dict: rig, mesh, parts, spec, name, seed, dom, hv, center,
     dress(body) -> dict(skirt=[bone names], colliders=[(bone_a, bone_b, radius)], clothes=[objects])
     bake(body, rig, action, frames, walker) -> {"max_swing", "max_depth"} | None   (baked cloth sway)
     prop_mesh(name, length=None) -> mesh
+    signature(spec, seed) -> str            what tells two people apart at a glance (head, tone, garment)
 Without a costume the bodies get a plain skin and no clothes, heads or props.
 
-Placement: an instance never shows the same body as anyone placed within 2 m (same parent) nor as the last
+Placement: an instance never shows the same body as anyone placed within 3 m (same parent), the same look
+(signature) as a neighbour within 1.6 m, nor the same body as the last
 few people placed (the no-twins rule). POOL caps the distinct agents used per role (None = all).
     person(role, loc, facing, cast="leader")     a pinned identity across shots (CAST table: body, head, roles)
     person(role, loc, facing, look_at=(x, y, z)) the head turned toward a target (nearest look variant)
     person("walk", loc, facing, speed=0.35)      feet planted at any speed: stride change or time-warp
     pts = rope_points(inst, along=d); rope = <curve through pts>; hook_rope(rope)   rope held in both hands
     slide_stats(col), grips(col)                 foot slide per step, measured hand grips (checks, ropes)
+    crew_spacing(role), body_capsules(col)       closest two people of a role can stand without touching
+    sag(points), boxes_of(objs)                  sagging rope points; obstacle boxes for free_spot
+    SPACE_M (0.55 m)                             person() never places anyone closer to someone (same parent)
+    clear_people(people, obstacles, within=deck) nobody left standing inside cargo, cabins or blocks
+    solid_boxes(), drop_to_ground(ground, roots=) obstacle boxes of a whole scene; people back on a changed ground
+    crowd_field(..., solids="auto", ground=terrain)  crowds kept out of solids, standing on the relief
+    signature(col)                               look signature (costume.signature): no look-alikes within LOOK_M
     crowd_field(area, density, roles, camera=cam)   thousands of people (or rope_team units), distance LOD
     to_library("egypt_v6"); assemble("crowd_role/egypt_v6_mason", register_as="mason")   asset-library units
 """
@@ -621,6 +635,16 @@ def _prop_lever(p, rig, col, act, frames, geo, costume):
     tc = ob.constraints.new("DAMPED_TRACK")
     tc.target = _target(f"{rig.name}_fulcrum", rig, col, geo["fulcrum"])
     tc.track_axis = "TRACK_NEGATIVE_Z"
+    fm = p.get("fulcrum_mesh", "fulcrum")                                      # the block the pole rests on
+    if fm:
+        try:
+            me = costume.prop_mesh(fm, geo["fulcrum"].z - 0.035)
+        except KeyError:
+            me = None
+        if me is not None:
+            fo = _new_obj(f"{rig.name}_{fm}", me, col)
+            fo.parent = rig
+            fo.location = (geo["fulcrum"].x, geo["fulcrum"].y, 0.0)
     col[f"{p.get('key', p['mesh'])}_tip"] = tuple(geo["tip"])
     return ob
 
@@ -768,6 +792,20 @@ def rope_points(inst, along=None, sides=("Left", "Right"), body_pass=0.32):
     if along is not None:
         a = Vector(along)
         out.sort(key=lambda p: p.dot(a))
+    return out
+
+
+def sag(points, depth=0.05, min_span=0.5):
+    """Rope points with a sagging midpoint added on every span longer than `min_span` m (depth m per metre of
+    span, at most 0.12 m): a rope between two people hangs a little instead of running ruler-straight. The
+    original points are kept as they are (hand points stay hookable by hook_rope)."""
+    pts = [Vector(p) for p in points]
+    out = pts[:1]
+    for a, b in zip(pts[:-1], pts[1:]):
+        L = (b - a).length
+        if L > min_span:
+            out.append((a + b) / 2 - Vector((0.0, 0.0, min(0.12, depth * L))))
+        out.append(b)
     return out
 
 
@@ -1070,12 +1108,26 @@ def _look_track(rig, yaw, frames):
         st.action_slot = act.slots[0]
 
 
-def _tag(col, kind, body, spec, walker_v=None):
+def _tag(col, kind, body, spec, walker_v=None, role=None, sig=None):
     col["kind"], col["body"] = kind, body
     if spec and spec.get("head"):
         col["head"] = spec["head"]
     if walker_v is not None:
         col["walk_speed"] = walker_v
+    if sig:
+        col["sig"] = sig                                 # look signature (costume.signature): no look-alike neighbours
+    if role and (role.get("gesture") or role.get("overhead")):
+        col["gesture"] = 1                               # arms overhead is this role's job (cheer, maul): peopleqa
+    if role and (role.get("rope") or ("fbx" in role and not role.get("same_bodies"))):
+        col["rope"] = 1                                  # its hands hold a rope (peopleqa)
+
+
+def _signature(costume, spec, seed):
+    fn = _hook(costume, "signature")
+    try:
+        return fn(spec, seed) if fn else (spec or {}).get("head")
+    except Exception:                                    # noqa: BLE001
+        return (spec or {}).get("head")
 
 
 def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=2300, seed=2560, body_seed=900,
@@ -1128,11 +1180,15 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
     faces = {c.get("body") for c in cast.values() if c.get("face")}      # faces need brows/lashes apart
     built = [build_body(s, "cmu_mb", f"b{i}", body_seed + i, work, costume, join_head=i not in faces)
              for i, s in enumerate(bodies)] if cmu else []
+    for i, bd in enumerate(built):
+        bd["sig"] = _signature(costume, bodies[i], body_seed + i)
     log(f"{len(built)} cmu bodies in {time.time() - t0:.0f} s")
     for kind, role in cmu.items():
         tk = time.time()
         rnd = random.Random(f"{seed}:{kind}")                 # one stream per role: adding roles shifts nothing
         clip = motion(role["clip"], clips, cache)
+        if not (role.get("gesture") or role.get("overhead")) and role.get("calm", True):
+            clip = mocap.calm(clip)                             # working roles never wave: the longest calm span
         c0, c1 = mocap.find_cycle(clip)
         L = max(2, c1 - c0)
         walker = role.get("walker", False)
@@ -1180,7 +1236,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
                 timing.append((phase, scale))
                 _nla(rig, act, L, phase, scale, 1, frames)
                 add_props(role, rig, col, act, fr, geo, costume)
-                _tag(col, kind, f"b{b}", bodies[b], v / scale if walker else None)
+                _tag(col, kind, f"b{b}", bodies[b], v / scale if walker else None, role, body.get("sig"))
                 lib[kind].append(col)
             for yaw in role.get("look", ()):                    # head-turn variants of phase 0
                 col = bpy.data.collections.new(f"{PREFIX}{kind}_{b}_L{yaw:+d}")
@@ -1189,7 +1245,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
                 _nla(rig, act, L, phase, scale, 1, frames)
                 _look_track(rig, yaw, frames)
                 add_props(role, rig, col, act, fr, geo, costume)
-                _tag(col, kind, f"b{b}", bodies[b], v / scale if walker else None)
+                _tag(col, kind, f"b{b}", bodies[b], v / scale if walker else None, role, body.get("sig"))
                 col["look"] = yaw
                 lib.setdefault(f"{kind}#look", []).append(col)
         STATS[kind] = dict(clip=clip["name"], cycle=L, agents=len(lib[kind]), swing=max(swing, default=0.0),
@@ -1213,10 +1269,12 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
             if mine:
                 if b not in same:
                     same[b] = build_body(bodies[b], "mixamo", f"m{b}", body_seed + b, work, costume)
+                    same[b]["sig"] = _signature(costume, bodies[b], body_seed + b)
                 body, tag, spec = same[b], f"b{b}", bodies[b]
             else:
                 if b not in rope:
                     rope[b] = build_body(rope_bodies[b], "mixamo", f"h{b}", rope_seed + b, work, costume)
+                    rope[b]["sig"] = _signature(costume, rope_bodies[b], rope_seed + b)
                 body, tag, spec = rope[b], f"h{b}", rope_bodies[b]
             rig0 = body["rig"]
             act = retarget_fbx(rig0, role["fbx"], src)
@@ -1236,7 +1294,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
                 phase = (off[0] + ph * off[1] + b * off[2]) if off else int((ph + rnd.random() * 0.8) * L / phases)
                 _nla(rig, act, L, phase, rnd.uniform(*role.get("speed", (0.95, 1.05))), 0, frames)
                 add_props(role, rig, col, act, fr, geo, costume)
-                _tag(col, kind, tag, spec)
+                _tag(col, kind, tag, spec, None, role, body.get("sig"))
                 col["rig"] = "mixamo"
                 lib[kind].append(col)
         STATS[kind] = dict(clip=os.path.basename(role["fbx"]), cycle=L, agents=len(lib[kind]),
@@ -1244,6 +1302,11 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
         log(f"{kind}: {len(lib[kind])} agents (Mixamo {os.path.basename(role['fbx'])}, cloth swing max "
             f"{STATS[kind]['swing'] * 100:.1f} cm, leg penetration max {STATS[kind]['depth'] * 100:.1f} cm)")
     sc.collection.children.unlink(work)
+    try:                                                 # guard: working roles that wave, T-pose or stretch the spine
+        from . import peopleqa
+        STATS["pose_issues"] = peopleqa.role_issues({k: v for k, v in lib.items() if not k.endswith("#look")}, log=log)
+    except Exception as e:                               # noqa: BLE001
+        log(f"pose check skipped ({type(e).__name__}: {e})")
     log(f"library built in {time.time() - t0:.0f} s")
     return lib
 
@@ -1261,7 +1324,8 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
     Returns LIB ({role: [collection]}, the same dict object every call); look variants go to LOOKS."""
     CONFIG["roles"].update({k: dict(v) for k, v in roles.items()})
     CONFIG.update(aliases=dict(aliases or {}), frames=frames, cast=dict(cast or {}), bodies=list(bodies),
-                  fps=build_kw.get("fps", 30))
+                  fps=build_kw.get("fps", 30), costume=costume, body_seed=build_kw.get("body_seed", 900),
+                  rope_bodies=list(build_kw.get("rope_bodies") or ()), rope_seed=build_kw.get("rope_seed", 330))
     if LIB and all(k in LIB for k in roles):                 # this library is already here
         return LIB
     cache = cache or os.path.join(config.DATA, "agents")
@@ -1303,11 +1367,30 @@ def footprints(prefixes=("house", "bakery", "gallery"), scene=None):
     return out
 
 
-def free_spot(loc, boxes, radius=0.35, path=None, step=0.4, reach=6.0):
+def boxes_of(objs, pad=0.0, tall=0.5):
+    """(name, x0, x1, y0, y1) world boxes (as footprints()) of the given objects and their mesh children taller
+    than `tall` m: cargo, cabins, blocks a person must not be placed inside (free_spot(loc, boxes_of(...)))."""
+    out = []
+    for o in objs:
+        for m in [o] + list(o.children_recursive):
+            if m.type != "MESH":
+                continue
+            cs = [m.matrix_world @ Vector(c) for c in m.bound_box]
+            if max(c.z for c in cs) - min(c.z for c in cs) < tall:
+                continue
+            out.append((m.name, min(c.x for c in cs) - pad, max(c.x for c in cs) + pad,
+                        min(c.y for c in cs) - pad, max(c.y for c in cs) + pad))
+    return out
+
+
+def free_spot(loc, boxes, radius=0.35, path=None, step=0.4, reach=6.0, ok=None):
     """The point nearest `loc` (x, y) where a person of `radius` stands clear of every box (footprints), and,
     with `path` (dx, dy: where a walker goes over the shot), walks clear of them too. Searched on rings of
-    `step` m out to `reach`; returns `loc` unchanged when nothing is free."""
+    `step` m out to `reach`; returns `loc` unchanged when nothing is free. ok(x, y) -> bool: an extra
+    condition on the spot (on the deck, on the platform...)."""
     def clear(x, y):
+        if ok is not None and not ok(x, y):
+            return False
         pts = [(x, y)]
         if path:
             n = max(1, int(math.hypot(*path[:2]) / 0.5))
@@ -1326,6 +1409,31 @@ def free_spot(loc, boxes, radius=0.35, path=None, step=0.4, reach=6.0):
                 return (x + r * math.cos(a), y + r * math.sin(a))
         r += step
     return (x, y)
+
+
+def clear_people(people, obstacles, radius=0.3, within=None, step=0.25, reach=4.0):
+    """Move every person (agent instance or any object) standing inside an obstacle's footprint to the nearest
+    clear spot, in its parent's space (height kept): nobody sunk into cargo, a cabin or a block. obstacles:
+    objects (boxes_of: they and their mesh children taller than 0.5 m); within: an object whose footprint,
+    shrunk by `radius`, the new spot must stay in (a deck, a platform). Returns the number moved."""
+    bx = boxes_of(obstacles)
+    ok = None
+    if within is not None:
+        _, x0, x1, y0, y1 = boxes_of([within], tall=0.0)[0]
+        ok = lambda x, y: x0 + radius <= x <= x1 - radius and y0 + radius <= y <= y1 - radius   # noqa: E731
+    bpy.context.view_layer.update()
+    n = 0
+    for p in people:
+        W = p.matrix_world.translation
+        x, y = free_spot((W.x, W.y), bx, radius=radius, step=step, reach=reach, ok=ok)
+        if (x, y) == (W.x, W.y):
+            continue
+        new = Vector((x, y, W.z))
+        p.location = (p.parent.matrix_world.inverted() @ new) if p.parent is not None else new
+        n += 1
+    if n:
+        log(f"clear_people: moved {n} of {len(people)} out of {len(bx)} obstacles")
+    return n
 
 
 def register(role, cols, yaw=math.pi):
@@ -1352,6 +1460,8 @@ def reset():
     _n_inst[0] = 0
     _recent.clear()
     _near.clear()
+    _SIGS.clear()
+    _SPACING.clear()
 
 
 def _instance(col, loc, rot, scale=1.0, parent=None):
@@ -1378,16 +1488,50 @@ def _head_of(col):
     return None
 
 
+_SIGS = {}
+
+
+def signature(col):
+    """An agent's look signature: its body spec through the costume's signature(spec, seed) hook (live, so a
+    signature rule can change without rebuilding the cache), else col["sig"] (tagged at build), else its head
+    style. Equal signatures read as twins."""
+    b = col.get("body", "")
+    if b in _SIGS:
+        return _SIGS[b]
+    if col.get("sig") and not CONFIG.get("costume"):
+        return col["sig"]
+    spec, seed = None, 0
+    if isinstance(b, str) and b[1:].isdigit():
+        i = int(b[1:])
+        if b[0] in "bm" and i < len(CONFIG.get("bodies", ())):
+            spec, seed = CONFIG["bodies"][i], CONFIG.get("body_seed", 900) + i
+        elif b[0] == "h" and i < len(CONFIG.get("rope_bodies", ())):
+            spec, seed = CONFIG["rope_bodies"][i], CONFIG.get("rope_seed", 330) + i
+    costume = CONFIG.get("costume")
+    try:
+        costume = _resolve_costume(costume) if costume else None
+    except ImportError:
+        costume = None
+    _SIGS[b] = _signature(costume, spec, seed) if spec and costume else (col.get("sig") or _head_of(col))
+    return _SIGS[b]
+
+
+LOOK_M = 1.6                                             # no equal look signatures within this distance (neighbours)
+BODY_M = 3.0                                             # no same body within this distance (same parent)
+
+
 def _remember(col, loc, parent):
     _recent.append(col.get("body"))
     del _recent[:-16]
     if loc is not None:
         key = parent.name if parent is not None else ""
-        _near.setdefault((key, math.floor(loc[0] / 2.0), math.floor(loc[1] / 2.0)), []).append((loc[0], loc[1], col.get("body")))
+        _near.setdefault((key, math.floor(loc[0] / 2.0), math.floor(loc[1] / 2.0)), []).append(
+            (loc[0], loc[1], col.get("body"), signature(col)))
 
 
 def pick(role, seed, loc=None, parent=None, pool=None, body=None, head=None, look=None):
-    """An agent of `role` whose body is not used by anyone placed within 2 m (same parent) nor by the last
+    """An agent of `role` whose body is not used by anyone placed within BODY_M (3 m, same parent), whose look
+    signature differs from everyone within LOOK_M (1.6 m), and whose body is not used by the last
     few people placed: neighbours are never twins. body: pin an identity ("b3" or 3); head: only bodies with
     that head (e.g. "cloth"); look: head turn wanted (degrees, + = to the left): the nearest look variant
     when it turns closer than looking straight."""
@@ -1441,16 +1585,21 @@ def _pick_any(role, seed, loc=None, parent=None, pool=None, agents=None):
     bodies = {c.get("body") for c in agents}
     K = min(5, max(0, len(bodies) - 1))
     recent = set(_recent[-K:]) if K else set()
-    near = set()
+    near, looks = set(), set()
     key = parent.name if parent is not None else ""
     if loc is not None:
         cx, cy = math.floor(loc[0] / 2.0), math.floor(loc[1] / 2.0)
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for x, y, b in _near.get((key, cx + dx, cy + dy), ()):
-                    if (x - loc[0]) ** 2 + (y - loc[1]) ** 2 < 4.0:
+        for dx in (-2, -1, 0, 1, 2):
+            for dy in (-2, -1, 0, 1, 2):
+                for x, y, b, sg in _near.get((key, cx + dx, cy + dy), ()):
+                    d2 = (x - loc[0]) ** 2 + (y - loc[1]) ** 2
+                    if d2 < BODY_M ** 2:
                         near.add(b)
-    col = (next((c for c in order if c.get("body") not in near | recent), None)
+                    if d2 < LOOK_M ** 2:
+                        looks.add(sg)
+    col = (next((c for c in order if c.get("body") not in near | recent and signature(c) not in looks), None)
+           or next((c for c in order if c.get("body") not in near and signature(c) not in looks), None)
+           or next((c for c in order if c.get("body") not in near | recent), None)
            or next((c for c in order if c.get("body") not in near), None)
            or next((c for c in order if c.get("body") not in recent), order[0]))
     _remember(col, loc, parent)
@@ -1478,6 +1627,26 @@ def _copy_agent(col, suffix):
     for k in col.keys():
         new[k] = col[k]
     return new
+
+
+SPACE_M = 0.55                                           # nobody is placed closer than this to anyone (same parent)
+
+
+def _personal_space(loc, parent):
+    """`loc` moved to the nearest spot at least SPACE_M from everyone already placed under the same parent (two
+    bodies never start inside each other); unchanged when it is already clear."""
+    if loc is None or not SPACE_M:
+        return loc
+    key = parent.name if parent is not None else ""
+    cx, cy = math.floor(loc[0] / 2.0), math.floor(loc[1] / 2.0)
+    pts = [(x, y) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for x, y, *_ in _near.get((key, cx + dx, cy + dy), ())
+           if abs(x - loc[0]) < 2.0 and abs(y - loc[1]) < 2.0]
+    if not any((x - loc[0]) ** 2 + (y - loc[1]) ** 2 < SPACE_M ** 2 for x, y in pts):
+        return loc
+    h = SPACE_M / 2
+    x, y = free_spot((loc[0], loc[1]), [("p", px - h, px + h, py - h, py + h) for px, py in pts], radius=h,
+                     step=0.15, reach=2.0)
+    return (x, y) + tuple(loc[2:])
 
 
 _RETIMED = {}
@@ -1517,6 +1686,36 @@ def speed_match(col, speed, scale=1.0, stride=0.08, warp=(0.6, 1.6)):
     return retimed(col, rate), scale
 
 
+_WALKS = []                                              # straight walker tracks placed in this scene: (p0, v, f0, f1)
+WALK_CLEAR_M = 0.6
+
+
+def _closest(p0, v0, a0, a1, q0, w0, b0, b1):
+    """Closest distance between two linear tracks p0 + v0 (f - a0), q0 + w0 (f - b0) over their common frames."""
+    lo, hi = max(a0, b0), min(a1, b1)
+    if hi < lo:
+        return float("inf")
+    d0 = (p0 + v0 * (lo - a0)) - (q0 + w0 * (lo - b0))      # relative position at lo, relative velocity dv
+    dv = v0 - w0
+    dd = dv.dot(dv)
+    t = 0.0 if dd < 1e-12 else max(0.0, min(hi - lo, -d0.dot(dv) / dd))
+    return (d0 + dv * t).to_2d().length
+
+
+def _clear_lane(loc, vel, f0, f1, facing, tries=(0.0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0)):
+    """The start point, shifted sideways when the walker's straight track would pass within WALK_CLEAR_M of an
+    earlier walker's at the same time; then registered. Keeps the original when nothing is clear (logged)."""
+    side = Vector((math.cos(facing), math.sin(facing), 0.0))
+    for off in tries:
+        p = loc + side * off
+        if all(_closest(p, vel, f0, f1, q, w, b0, b1) >= WALK_CLEAR_M for q, w, b0, b1 in _WALKS):
+            _WALKS.append((p.copy(), vel.copy(), f0, f1))
+            return p
+    log(f"walkers: no clear lane near ({loc.x:.1f}, {loc.y:.1f}): kept (crossing)")
+    _WALKS.append((loc.copy(), vel.copy(), f0, f1))
+    return loc
+
+
 def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=None, body=None, head=None,
            cast=None, look_at=None, speed=None, travel=True, ground=None, ground_step=6):
     """An animated person of `role`, facing like people poses (0 = +Y). Walkers move forward over `frames`
@@ -1543,6 +1742,7 @@ def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=
             r = parent.matrix_world.to_euler().z
             fx, fy = -math.sin(facing + r), math.cos(facing + r)
         look = math.degrees(math.atan2(fx * t.y - fy * t.x, fx * t.x + fy * t.y))
+    loc = _personal_space(loc, parent)                   # nobody placed inside someone else
     gz = None
     if ground is not None and parent is None:
         from . import locomotion
@@ -1561,6 +1761,9 @@ def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=
     if v:
         fwd = Vector((-math.sin(facing), math.cos(facing), 0.0)) * v * scale
         f0, f1 = frames or (0, CONFIG["frames"])
+        if parent is None:                               # walkers never walk through each other
+            loc = _clear_lane(Vector(loc), fwd, f0, f1, facing)
+            e.location = Vector(loc)
         steps = sorted(set(list(range(f0, f1, max(1, int(ground_step)))) + [f1])) if gz is not None else [f0, f1]
         for f in steps:                                  # on the ground all along the path (slopes, ramps, steps)
             p = Vector(loc) + fwd * (f - f0)
@@ -1624,19 +1827,85 @@ def _camera_xy(camera, frames, step=10):
     return [tuple(track.camera_at(camera, f)[0].translation[:2]) for f in range(f0, f1 + 1, step)]
 
 
+def solid_boxes(scene=None, tall=0.5, max_side=40.0, skip=("ground", "sky", "water", "vegetation", "people")):
+    """free_spot boxes of every visible mesh of the scene that a person could be placed inside: taller than
+    `tall` m, no side over `max_side` m (terrain and whole monuments are ground, not obstacles), not classed
+    `skip` (worldkit.passes.class_of), no agent, rope or atmosphere."""
+    try:
+        from .passes import class_of
+    except Exception:                                    # noqa: BLE001
+        class_of = lambda o: None                        # noqa: E731
+    out = []
+    for o in (scene or bpy.context.scene).objects:
+        if o.type != "MESH" or o.hide_render or o.name.startswith(("atmos", "WK_", "wk_", "AG_", INST)) or "rope" in o.name:
+            continue
+        cs = [o.matrix_world @ Vector(c) for c in o.bound_box]
+        xs, ys, zs = [c.x for c in cs], [c.y for c in cs], [c.z for c in cs]
+        if max(zs) - min(zs) < tall or max(xs) - min(xs) > max_side or max(ys) - min(ys) > max_side:
+            continue
+        if class_of(o) in skip:
+            continue
+        out.append((o.name, min(xs), max(xs), min(ys), max(ys)))
+    return out
+
+
+def drop_to_ground(ground, people=None, roots=(), scene=None):
+    """Put people back on the ground after it changed (terrain relief added after they were placed): every
+    unparented agent instance (or `people`) and every crew root in `roots` gets z = ground under it; keyed
+    walkers have each location key moved onto the ground. ground: callable(x, y) -> z | None or ground objects.
+    Returns the number moved."""
+    from . import locomotion
+    gz = locomotion.ground_z(ground)
+    sc = scene or bpy.context.scene
+    objs = list(people) if people is not None else [o for o in sc.objects if o.parent is None and o.name.startswith(INST)]
+    n = 0
+    for o in objs + list(roots):
+        act = o.animation_data.action if o.animation_data else None
+        fcs = [fc for fc in (act.fcurves if act else ()) if fc.data_path == "location"]
+        if fcs:
+            fx = next((fc for fc in fcs if fc.array_index == 0), None)
+            fy = next((fc for fc in fcs if fc.array_index == 1), None)
+            fz = next((fc for fc in fcs if fc.array_index == 2), None)
+            if fz is not None:
+                for kp in fz.keyframe_points:
+                    f = kp.co.x
+                    x = fx.evaluate(f) if fx else o.location.x
+                    y = fy.evaluate(f) if fy else o.location.y
+                    z = gz(x, y)
+                    if z is not None:
+                        kp.co.y = z
+                        kp.handle_left.y = kp.handle_right.y = z
+                fz.update()
+                n += 1
+                continue
+        z = gz(o.location.x, o.location.y)
+        if z is not None and abs(z - o.location.z) > 1e-4:
+            o.location.z = z
+            n += 1
+    log(f"drop_to_ground: {n} people / crews on the ground")
+    return n
+
+
 def crowd_field(area, density, roles, camera=None, lod=((40.0, None), (150.0, 8), (1e9, 2)), seed=0, avoid=(),
-                z=0.0, facing=None, frames=None, unit=None, parent=None, speed=None):
+                z=0.0, facing=None, frames=None, unit=None, parent=None, speed=None, solids=None, ground=None):
     """Fill rectangle `area` (x0, x1, y0, y1) with people (or `unit`s) at `density` per m², GPU-friendly at any
     count: each distinct agent costs one deformed mesh per frame and every instance of it is free, so the tier a
     point falls in (its distance to the camera path, `lod` = [(max distance m, agents per role: None = all)])
     caps how many distinct agents serve it. Near the camera: the whole library (no twins); far: a few agents.
     roles: {role: weight}. camera: camera object (path sampled over `frames`), (x, y), or [(x, y)].
-    avoid: footprints() boxes. facing: angle, callable(x, y) -> angle, or None (random).
+    avoid: footprints() boxes. solids="auto": also keep out of every solid of the scene (solid_boxes(): blocks,
+    sledges, houses, cargo), or a list of boxes. ground: callable / objects: people stand on it (terrain relief)
+    instead of `z`. facing: angle, callable(x, y) -> angle, or None (random).
     unit(loc, facing, tier, seed) places a composite instead (a rope team...). Returns stats:
     {"placed", "tiers": [count per tier], "distinct": distinct agent collections used}."""
     rnd = random.Random(seed)
     x0, x1, y0, y1 = area
     cell = 1.0 / math.sqrt(max(density, 1e-6))
+    if solids is not None:
+        avoid = list(avoid) + (solid_boxes() if solids == "auto" else list(solids))
+    if ground is not None:
+        from . import locomotion
+        ground = locomotion.ground_z(ground)                 # one BVH for the whole field
     cams = _camera_xy(camera, frames)
     names, weights = list(roles), [roles[k] for k in roles]
     tiers = [0] * len(lod)
@@ -1657,23 +1926,114 @@ def crowd_field(area, density, roles, camera=None, lod=((40.0, None), (150.0, 8)
             t = next((i for i, (dmax, _) in enumerate(lod) if d <= dmax), len(lod) - 1)
             tiers[t] += 1
             if unit is not None:
-                unit((px, py, z), f, t, sd)
+                pz = z
+                if ground is not None:
+                    gzz = ground(px, py)
+                    pz = z if gzz is None else gzz
+                unit((px, py, pz), f, t, sd)
             else:
                 e = person(role, (px, py, z), f, seed=sd, parent=parent, frames=frames, pool=lod[t][1] or 0,
-                           speed=speed)
+                           speed=speed, ground=ground)
                 used.add(e.instance_collection.name)
             placed += 1
         y += cell
     return {"placed": placed, "tiers": tiers, "distinct": len(used)}
 
 
-def rope_team(loc, facing, n=6, spacing=1.0, role=None, sledge=None, rope=None, pool=None, hook=True, speed=None,
-              t0=0.0, t1=0.0, fps=None, seed=0, name="team"):
+_SPACING = {}
+BODY_CAPS = (("Hips", "Neck", 0.13), ("Neck", "Head", 0.10), ("LeftUpLeg", "LeftLeg", 0.075),
+             ("RightUpLeg", "RightLeg", 0.075), ("LeftLeg", "LeftFoot", 0.055), ("RightLeg", "RightFoot", 0.055),
+             ("LeftArm", "LeftForeArm", 0.05), ("RightArm", "RightForeArm", 0.05))
+
+
+def _seg_dist(p1, q1, p2, q2):
+    from mathutils.geometry import intersect_line_line
+    d1, d2 = q1 - p1, q2 - p2
+
+    def clamp_pt(p, d, x):
+        L = d.length_squared
+        return p if L < 1e-12 else p + d * max(0.0, min(1.0, (x - p).dot(d) / L))
+    best = min((clamp_pt(p1, d1, p2) - p2).length, (clamp_pt(p1, d1, q2) - q2).length,
+               (clamp_pt(p2, d2, p1) - p1).length, (clamp_pt(p2, d2, q1) - q1).length)
+    if d1.length_squared > 1e-12 and d2.length_squared > 1e-12:
+        r = intersect_line_line(p1, q1, p2, q2)
+        if r:
+            a, b = r
+            ta, tb = (a - p1).dot(d1) / d1.length_squared, (b - p2).dot(d2) / d2.length_squared
+            if 0.0 <= ta <= 1.0 and 0.0 <= tb <= 1.0:
+                best = min(best, (a - b).length)
+    return best
+
+
+def body_capsules(col, step=4):
+    """[(frame, [(a, b, radius)])] over the cycle of agent `col`: torso, head, legs and upper arms as capsules in
+    agent space (rig at the origin, facing -Y), from its baked action (forward kinematics, no depsgraph)."""
+    from . import mocap
+    rig = rig_of(col)
+    st = _strip(rig)
+    caps = [(bone_name(rig, a), bone_name(rig, b), r) for a, b, r in BODY_CAPS]
+    caps = [c for c in caps if c[0] in rig.data.bones and c[1] in rig.data.bones]
+    bones = sorted({c[0] for c in caps} | {c[1] for c in caps})
+    if st is None:
+        return [(0, [(rig.data.bones[a].head_local, rig.data.bones[b].head_local, r) for a, b, r in caps])]
+    fr = list(range(int(st.action_frame_start), int(st.action_frame_end), max(1, step)))
+    return [(f, [(T[a].translation, T[b].translation, r) for a, b, r in caps])
+            for f, T in zip(fr, mocap.pose_track(rig, st.action, fr, bones))]
+
+
+def crew_spacing(role, lateral=0.0, clearance=0.04, lo=0.45, hi=2.5, step=0.05, agents=2, axis="forward"):
+    """The smallest distance (m) between two people of `role` standing one behind the other (`lateral` m apart
+    sideways) whose bodies never touch, whatever their phase: torso, head, leg and upper-arm capsules over the
+    clip cycle + `clearance`. axis="side": the distance side by side instead (`lateral` is then the forward
+    offset), for rows of people working shoulder to shoulder (levering, rowing). Cached per role. Crews
+    (rope_team, project crew helpers) space people by it."""
+    role = CONFIG["aliases"].get(role, role)
+    key = (role, round(lateral, 3), round(clearance, 3), axis)
+    if key in _SPACING:
+        return _SPACING[key]
+    cols = LIB.get(role) or []
+    if not cols:
+        return lo
+    tracks = [body_capsules(c) for c in cols[:max(1, agents)]]
+    side = axis == "side"
+    off_dir = Vector((0.0, -lateral, 0.0)) if side else Vector((lateral, 0.0, 0.0))
+    unit = Vector((1.0, 0.0, 0.0)) if side else Vector((0.0, -1.0, 0.0))     # the next one: beside / ahead
+    best = lo
+    for ta in tracks:
+        for tb in tracks:
+            for _fa, ca in ta:
+                for _fb, cb in tb:
+                    while best < hi:
+                        off = off_dir + unit * best                    # agents face -Y
+                        hit = any(_seg_dist(a1, b1, a2 + off, b2 + off) < r1 + r2 + clearance
+                                  for a1, b1, r1 in ca for a2, b2, r2 in cb)
+                        if not hit:
+                            break
+                        best += step
+    _SPACING[key] = round(best, 3)
+    log(f"crew_spacing {role} ({axis}): {best:.2f} m (offset {lateral:.2f} m)")
+    return _SPACING[key]
+
+
+def crew_z(ground, origin, local):
+    """Height (in a crew group's space) of the ground under `local` (a point in that space, the group at world
+    `origin`, unrotated): ground(x, y) -> world z | None, or ground objects (locomotion.ground_z). 0 without one."""
+    if ground is None:
+        return 0.0
+    from . import locomotion
+    z = locomotion.ground_z(ground)(origin[0] + local[0], origin[1] + local[1])
+    return 0.0 if z is None else z - (origin[2] if len(origin) > 2 else 0.0)
+
+
+def rope_team(loc, facing, n=6, spacing=None, role=None, sledge=None, rope=None, pool=None, hook=True, speed=None,
+              t0=0.0, t1=0.0, fps=None, seed=0, name="team", ground=None):
     """A hauling team: an object from `sledge(name, (0, 0, 0), facing)` (with a "front" custom point, local +Y),
-    two lines of `n` haulers, and two ropes from `rope(name, points)` running through both hands of each hauler
+    two lines of `n` haulers (`spacing` m apart, at least crew_spacing(role)), and two ropes from `rope(name, points)`
+    running through both hands of each hauler
     (hooked to them when `hook`; far teams skip the hooks: no per-frame cost). speed (m/s): the team moves from
     t0 to t1 (s) and the haulers walk with it, feet planted (role default "haul_walk", else "haul").
-    pool caps distinct agents (LOD). Returns the team's root empty."""
+    pool caps distinct agents (LOD). ground: callable(x, y) -> z or ground objects: each hauler stands on it (a
+    team on a ramp or a slope; the team's start position). Returns the team's root empty."""
     rnd = random.Random(seed)
     fps = fps or CONFIG.get("fps", 30)
     d = Vector((-math.sin(facing), math.cos(facing), 0.0))
@@ -1687,17 +2047,19 @@ def rope_team(loc, facing, n=6, spacing=1.0, role=None, sledge=None, rope=None, 
         if "front" in sl.keys():
             front = Matrix.Rotation(facing, 4, "Z") @ Vector(sl["front"])
     role = role or ("haul_walk" if speed and "haul_walk" in LIB else "haul")
+    spacing = max(spacing or 1.0, crew_spacing(role))                   # never closer than the bodies allow
     for s in (-1, 1):
         pts = [front + side * 0.3 * s]
         for i in range(n):
             base = front + d * (1.5 + i * spacing) + side * (0.6 * s + rnd.uniform(-0.07, 0.07))
-            h = person(role, (base.x, base.y, 0.0), facing + rnd.uniform(-0.03, 0.03), seed=rnd.randrange(10 ** 6),
-                       scale=rnd.uniform(0.96, 1.04), parent=grp, pool=pool, speed=speed or None, travel=False)
+            h = person(role, (base.x, base.y, crew_z(ground, loc, base)), facing + rnd.uniform(-0.03, 0.03),
+                       seed=rnd.randrange(10 ** 6), scale=rnd.uniform(0.96, 1.04), parent=grp, pool=pool,
+                       speed=speed or None, travel=False)
             pts += rope_points(h, along=d)
         tail = pts[-1] + d * 1.2
         pts += [tail + Vector((0, 0, -0.6)), Vector((tail.x, tail.y, 0.03)) + d * 0.8]
         if rope is not None:
-            r = rope(f"{name}_rope{s}", [tuple(p) for p in pts])
+            r = rope(f"{name}_rope{s}", [tuple(p) for p in sag(pts)])
             r.parent = grp
             if hook:
                 hook_rope(r)

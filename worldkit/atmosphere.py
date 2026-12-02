@@ -23,6 +23,8 @@ What it builds:
   3. Bounded, homogeneous volumes (worldkit.volumes soft ellipsoids) for sun shafts, low mist and dust layers:
      Cycles integrates them analytically, so they cost almost nothing per pixel. Only small shaft regions get a
      ray-marched dust texture, at final quality.
+Each region is thinned so it never veils the view beyond REGION_OD_MAX (optical depth along the camera's rays at
+the shot's start, middle and end): no milky pit, no monument turned to glass behind a shaft volume.
 Never a world volume (it blacks out outdoor shots). Old mist-pass haze mixes in the compositor are bypassed
 (their world mist settings are gone once a new sky world is set). Presets: PRESETS below.
 """
@@ -74,6 +76,10 @@ QUALITY = {"preview": dict(texture=False, segments=24, rings=12, step=1.5, max_s
            "final": dict(texture=True, segments=32, rings=16, step=0.8, max_steps=256)}
 
 TAG = "worldkit_atmos"
+# a region (shafts, mist, dust) never veils the view more than this optical depth (80th percentile of a 5 x 5 grid
+# of view rays stopped at the first solid, worst of the shot's start, middle and end): seen lengthwise, a shaft volume over a ramp or a dust layer across a pit
+# turned a monument into a lavender "glass" wedge and a quarry milky; denser regions are thinned to it
+REGION_OD_MAX = 0.25
 
 
 # ---------------------------------------------------------------- the sun and the sky's horizon colour
@@ -513,6 +519,7 @@ def apply(scene=None, preset="golden_hour", camera_far=None, regions=(), quality
 
     # bounded volumes
     made = []
+    capped = {}
     for i, r in enumerate(regions or ()):
         if isinstance(r, (tuple, list)):
             r = {"kind": r[0], "bounds": r[1]}
@@ -541,6 +548,7 @@ def apply(scene=None, preset="golden_hour", camera_far=None, regions=(), quality
             raise ValueError(f"atmosphere: unknown region kind {kind!r}")
         for o in obs:
             o[TAG] = True
+        _cap_region(scene, obs, name, P.get("region_od_max", REGION_OD_MAX), capped)
         made += obs
     if made and hasattr(scene, "cycles"):
         c = scene.cycles
@@ -552,10 +560,35 @@ def apply(scene=None, preset="golden_hour", camera_far=None, regions=(), quality
             "horizon_rgb": [round(x, 4) for x in sun["horizon"]], "visibility_m": vis, "scale_height_m": P["scale_height"],
             "max_opacity": P["max_opacity"], "shimmer": shimmer, "mist_range_m": round(far_mist),
             "compositor_nodes": n_nodes, "old_haze_mixes_removed": stripped,
-            "volumes": [o.name for o in made], "drivers": len(fcs) + (1 if cam is not None else 0)}
+            "volumes": [o.name for o in made], "drivers": len(fcs) + (1 if cam is not None else 0),
+            "regions_thinned": capped}
     scene["worldkit_atmosphere"] = json.dumps(info)
     print("ATMOSPHERE", json.dumps(info), flush=True)
     return info
+
+
+def _cap_region(scene, obs, name, od_max, out):
+    """Thin a region's volumes so their optical depth across the camera's view stays <= od_max."""
+    cam = scene.camera
+    if cam is None or not od_max:
+        return
+    try:
+        from . import sceneqa
+        vols = [(o, next(s.material for s in o.material_slots if s.material)) for o in obs if o.material_slots]
+        f0, f1 = scene.frame_start, scene.frame_end
+        od = 0.0                                             # the 80th percentile of a 5 x 5 grid of view rays:
+        for f in sorted({f0, (f0 + f1) // 2, f1}):           # an edge-on slab veils part of the frame like glass
+            r = sorted(sceneqa.haze_rays(scene, cam, vols, frame=f))
+            od = max(od, r[int(0.8 * (len(r) - 1))])
+    except Exception as e:                                   # noqa: BLE001
+        print(f"[atmosphere] {name}: veil check skipped ({type(e).__name__}: {e})", flush=True)
+        return
+    if od > od_max:
+        k = od_max / od
+        for o in obs:
+            volumes.scale_density(o, k)
+        out[name] = round(k, 3)
+        print(f"[atmosphere] {name}: optical depth {od:.2f} across the view > {od_max}: density x{k:.2f}", flush=True)
 
 
 def haze_at(info_or_preset, distance, z_cam=2.0, z_pt=0.0, z_ref=0.0, camera_far=None):

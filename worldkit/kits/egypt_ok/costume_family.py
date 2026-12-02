@@ -436,15 +436,22 @@ def dress(body):
         rig = body["rig"]
         hips = AG.bone(rig, "Hips", "mixamorig:Hips").head_local
         knee = rig.data.bones[AG.bone_name(rig, "LeftLeg")].head_local
-        top, bottom = hips.z + 0.07, hips.z - 0.44
-        shorten(out["kilt"], rig, out["skirt"], top, bottom, knee.z + 0.3 * (hips.z - knee.z))
+        top, bottom = hips.z + 0.07, out.get("hem_z", hips.z - 0.44)
+        shorten(out["kilt"], rig, out["skirt"], top, bottom, max(bottom, knee.z + 0.3 * (hips.z - knee.z)))
         sol = out["kilt"].modifiers.get("cloth")
         if sol is not None:
             safe_solidify(sol, sol.thickness)
     return out
 
 
-DRESS_BAKE = dict(stiffness=150.0, damping=9.0, margin=0.02, project=True)   # long skirts: stiffer than a kilt
+def signature(spec, seed=0):
+    """The base costume's look signature, with this kit's head and garment defaults (women, children, elders)."""
+    sp = dict(spec, head=_opt(spec, "head") or "shaved")
+    g = _opt(spec, "garment") or "kilt"
+    return BASE.signature(sp, seed) if g == "kilt" else f"{BASE.signature(sp, seed)}:{g}"
+
+
+DRESS_BAKE = dict(stiffness=150.0, damping=9.0, margin=0.02, project=True, hang=0.8)   # long skirts: stiffer than a kilt
 
 
 def bake(body, rig, act, frames, walker):

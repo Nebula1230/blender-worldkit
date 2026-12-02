@@ -4,7 +4,8 @@
     AG.load_or_build(ROLES, BODIES, costume="worldkit.kits.egypt_ok.costume", ...)
 
 Body spec keys read here (on top of the generic MakeHuman ones): head ("shaved", "crop", "cloth", "wig"; other kits
-add styles to HEAD_STYLES), tone (index in TONES, also picks the kilt's linen in LINEN), kilt_length (m, 0.44). Prop meshes: mallet, chisel, lever, staff, brush,
+add styles to HEAD_STYLES), tone (index in TONES, also picks the kilt's linen in LINEN), kilt_length (m, else one of
+KILT_LENGTHS by seed), pleated (else by seed). signature(spec, seed): the look agents keeps apart between neighbours. Prop meshes: mallet, chisel, lever, fulcrum, staff, brush,
 pot, sack, jar (see worldkit.agents for how each is held).
 
   - Skin: MakeHuman's photographic dark-skin textures (young / middle-aged / old) recoloured into an Egyptian
@@ -13,9 +14,10 @@ pot, sack, jar (see worldkit.agents for how each is held).
     body never look identical.
   - Heads: shaved (stubble), cropped hair, a linen headcloth with a back flap, or a short round wig
     (officials); geometry fitted to each head and skinned to it.
-  - Kilts: wrapped linen with an overlapping pleated front panel, a rolled belt and a knot with hanging ties.
-    The kilt hangs from N_SKIRT skirt bones whose sway and leg collisions are simulated once per motion and
-    keyed into the action (worldkit.mocap.bake_skirt): the cloth moves at no render cost.
+  - Kilts (shendyt): unbleached linen wrapped close (KILT_FLARE), mid-thigh to above the knee (KILT_LENGTHS),
+    an overlapping (pleated or plain) front panel, a rolled belt and a knot with hanging ties. The kilt hangs
+    from N_SKIRT skirt bones whose fall from the belt (HANG), sway and leg collisions are simulated once per
+    motion and keyed into the action (worldkit.mocap.bake_skirt): the cloth moves at no render cost.
   - Hand tools: a one-piece wooden mallet, a copper chisel, wooden levers and staffs, a reed brush with a pot
     of red ochre, a linen grain sack, a clay jar.
 Material names keep the v5 suffixes (skin5_, linen5_, hair5_, wood5, copper5, ochre5, jar_clay) so caches
@@ -36,10 +38,17 @@ MARGIN = 0.03                                            # kilt collision offset
 # Egyptian skin tones (linear RGB): light olive-brown to deep red-brown
 TONES = [(0.36, 0.21, 0.12), (0.30, 0.17, 0.095), (0.42, 0.26, 0.15), (0.25, 0.14, 0.08), (0.33, 0.19, 0.11),
          (0.28, 0.155, 0.085), (0.39, 0.23, 0.13), (0.22, 0.12, 0.07), (0.35, 0.20, 0.10), (0.31, 0.18, 0.12)]
-LINEN = [(0.86, 0.82, 0.72), (0.80, 0.75, 0.64), (0.90, 0.87, 0.80), (0.74, 0.68, 0.56), (0.83, 0.78, 0.66)]
+# unbleached and sun-worn linen (linear RGB): oatmeal to grey-beige, never paper white (sRGB ~0.70-0.84)
+LINEN = [(0.58, 0.51, 0.39), (0.50, 0.44, 0.33), (0.64, 0.58, 0.46), (0.45, 0.40, 0.31), (0.55, 0.50, 0.41)]
+KILT_FLARE = 0.022                                       # hem flare (m) over the hips' width: a wrap, not a bell
+KILT_EASE = (0.012, 0.016)                               # ease (m) over the body, x and y
+KILT_LENGTHS = (0.34, 0.38, 0.42)                        # hem below the hips joint (m): mid-thigh to above the knee
+HANG = 0.8                                               # mocap.bake_skirt hang: linen falls from the belt
 SKIN_TEX = ((0.5, "young_darkskinned_male_diffuse.png"), (0.64, "middleage_darkskinned_male_diffuse.png"),
             (9.0, "old_darkskinned_male_diffuse.png"))                     # by MPFB age (0.5 = 25 y, 0.7 = 51 y)
 DUST = (0.40, 0.31, 0.21)
+# skin sheen: matte, sun-dried skin with a faint sweat sheen (a strong clear coat reads as wet plastic)
+SKIN_ROUGH, SKIN_SWEAT_ROUGH, SKIN_COAT = 0.58, 0.10, 0.15
 HAIRLINE = {"crop": [(0, 0.072), (40, 0.066), (70, 0.046), (95, 0.034), (130, 0.0), (180, -0.055)],
             "shaved": [(0, 0.072), (40, 0.066), (70, 0.046), (95, 0.034), (130, 0.0), (180, -0.055)],
             "cloth": [(0, 0.060), (40, 0.055), (75, 0.030), (95, 0.022), (130, -0.020), (180, -0.060)],
@@ -112,14 +121,14 @@ def skin_material(key, age, tone, stubble, textures=None):
     nt.links.new(base, b.inputs["Base Color"])
     # sweat: a clear coat with droplets on chest, back, shoulders, forehead
     sweat = _math(nt, "MULTIPLY", _attr(nt, "ag_sweat"), _math(nt, "MULTIPLY_ADD", r_sweat, 0.85, 0.15))
-    rough = _math(nt, "ADD", _math(nt, "MULTIPLY", sweat, -0.16), _math(nt, "MULTIPLY_ADD", dust, 0.38, 0.47))
+    rough = _math(nt, "ADD", _math(nt, "MULTIPLY", sweat, -SKIN_SWEAT_ROUGH), _math(nt, "MULTIPLY_ADD", dust, 0.3, SKIN_ROUGH))
     nt.links.new(rough, b.inputs["Roughness"])
-    nt.links.new(_math(nt, "MULTIPLY", sweat, 0.55), b.inputs["Coat Weight"])
-    b.inputs["Coat Roughness"].default_value = 0.12
+    nt.links.new(_math(nt, "MULTIPLY", sweat, SKIN_COAT), b.inputs["Coat Weight"])
+    b.inputs["Coat Roughness"].default_value = 0.32
     b.inputs["Subsurface Weight"].default_value = 0.3
     b.inputs["Subsurface Radius"].default_value = (1.0, 0.42, 0.24)
     b.inputs["Subsurface Scale"].default_value = 0.009
-    b.inputs["Specular IOR Level"].default_value = 0.5
+    b.inputs["Specular IOR Level"].default_value = 0.38
     # pores (pits) + fine grain, in UV space so the pattern stays on the skin when it deforms
     vo = _n(nt, "ShaderNodeTexVoronoi", feature="F1")
     vo.inputs["Scale"].default_value = 1400.0
@@ -444,11 +453,13 @@ def _kilt_bone(name):
         not any(k in n for k in ("arm", "hand", "shoulder", "finger", "thumb", "clavicle", "foot", "toe"))
 
 
-def kilt(rig, body, i, kd, gname, dom, pleated=True, length=0.44):
+def kilt(rig, body, i, kd, gname, dom, pleated=True, length=0.44, flare=None):
     """Wrapped linen kilt hanging from N_SKIRT skirt bones (added to the rig) + rolled belt, knot and ties; the hem
-    `length` m below the hips joint (0.44: knee length on a man; shorter for a child's kilt).
+    `length` m below the hips joint (0.44: knee length on a man; shorter for a child's kilt), `flare` m wider than
+    the hips at the hem (KILT_FLARE).
     Returns (kilt object, skirt bone names, collider capsules)."""
     from worldkit import mocap
+    flare = KILT_FLARE if flare is None else flare
     hips_b = AG.bone(rig, "Hips", "mixamorig:Hips")
     hips = hips_b.head_local
     lower = [v.co.copy() for v, g in zip(body.data.vertices, dom) if g and _kilt_bone(g)] or [v.co.copy() for v in body.data.vertices]
@@ -460,8 +471,8 @@ def kilt(rig, body, i, kd, gname, dom, pleated=True, length=0.44):
         band = [co for co in lower if abs(co.z - z) < 0.035 and abs(co.x - hips.x) < 0.32]
         cx = sum(co.x for co in band) / len(band) if band else hips.x
         cy = sum(co.y for co in band) / len(band) if band else hips.y
-        rx = max((abs(co.x - cx) for co in band), default=0.17) + 0.022 + 0.055 * t
-        ry = max((abs(co.y - cy) for co in band), default=0.12) + 0.028 + 0.05 * t
+        rx = max((abs(co.x - cx) for co in band), default=0.17) + KILT_EASE[0] + flare * t
+        ry = max((abs(co.y - cy) for co in band), default=0.12) + KILT_EASE[1] + flare * 0.8 * t
         return cx, cy, rx, ry
 
     meas = [ring(top + (bottom - top) * r / (RINGS - 1), r / (RINGS - 1)) for r in range(RINGS)]
@@ -609,12 +620,37 @@ def kilt(rig, body, i, kd, gname, dom, pleated=True, length=0.44):
     return ob, skirt, colliders
 
 
+def kilt_variant(spec, seed):
+    """(length m, pleated) of a body's kilt: spec "kilt_length" / "pleated", else from the seed (KILT_LENGTHS,
+    pleated front for two seeds in three), so neighbours do not wear the same kilt."""
+    length = spec.get("kilt_length", KILT_LENGTHS[(seed // 3) % len(KILT_LENGTHS)])
+    return length, spec.get("pleated", seed % 3 != 1)
+
+
 def dress(body):
-    """The kilt (its linen from the body's tone index; pleated front for two seeds in three; spec "kilt_length":
-    hem below the hips joint, m, default 0.44)."""
+    """The kilt (its linen from the body's tone index; length and pleats from kilt_variant()). The returned dict
+    also gives the hem height (armature space) as "hem_z"."""
+    length, pleated = kilt_variant(body["spec"], body["seed"])
     ob, skirt, colliders = kilt(body["rig"], body["mesh"], body["spec"]["tone"], body["kd"], body["gname"],
-                                body["dom"], pleated=(body["seed"] % 3 != 1), length=body["spec"].get("kilt_length", 0.44))
-    return dict(skirt=skirt, colliders=colliders, clothes=[ob], kilt=ob)
+                                body["dom"], pleated=pleated, length=length)
+    hips = AG.bone(body["rig"], "Hips", "mixamorig:Hips").head_local
+    return dict(skirt=skirt, colliders=colliders, clothes=[ob], kilt=ob, hem_z=hips.z - length)
+
+
+def signature(spec, seed=0):
+    """What a viewer tells people apart by at a glance: the head's silhouette (HEAD_LOOK: cropped hair and a
+    shaved scalp read alike) and the skin tone class (TONE_CLASSES on its brightest channel: dark, medium,
+    light). agents tags each agent with it (col["sig"]) and never places equal signatures side by side (the kilt
+    variant, kilt_variant(), varies on top of it)."""
+    tone = spec.get("tone")
+    v = max(TONES[tone]) if isinstance(tone, int) and 0 <= tone < len(TONES) else None
+    cls = "?" if v is None else next((n for lim, n in TONE_CLASSES if v < lim), TONE_CLASSES[-1][1])
+    head = spec.get("head", "shaved")
+    return f"{HEAD_LOOK.get(head, head)}:{cls}"
+
+
+HEAD_LOOK = {"crop": "bare", "shaved": "bare"}           # head styles that read the same from a few metres
+TONE_CLASSES = ((0.28, "dark"), (0.345, "medium"), (9.0, "light"))
 
 
 def bake(body, rig, act, frames, walker):
@@ -624,7 +660,7 @@ def bake(body, rig, act, frames, walker):
     from worldkit import mocap
     wind = (0.0, 1.3, 0.0) if walker else (0.0, 0.0, 0.0)               # walking forward (-Y): air drag to +Y
     return mocap.bake_skirt(rig, act, body["skirt"], AG.bone_name(rig, "Hips"), body["colliders"], frames, wind=wind,
-                            stiffness=80.0, damping=5.5, margin=MARGIN, project=True)
+                            stiffness=80.0, damping=5.5, margin=MARGIN, project=True, hang=HANG)
 
 
 # ---------------------------------------------------------------- costume hooks: hand props
@@ -684,6 +720,22 @@ def prop_mesh(kind, length=None):
         bm.to_mesh(me)
         bm.free()
         me.materials.append(linen_material(3))
+        return me
+    if kind == "fulcrum":    # squared timber block a lever rests on (top at `length` m), weathered, rope-worn
+        H = round(length or 0.22, 3)
+        name = f"prop_fulcrum_{int(H * 1000)}"
+        me = bpy.data.meshes.get(name)
+        if me:
+            return me
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=1.0)
+        for v in bm.verts:
+            v.co = Vector((v.co.x * 0.34, v.co.y * 0.2, (v.co.z + 0.5) * H))
+        bmesh.ops.bevel(bm, geom=list(bm.edges), offset=0.012, segments=2, affect="EDGES")
+        me = bpy.data.meshes.new(name)
+        bm.to_mesh(me)
+        bm.free()
+        me.materials.append(wood_material())
         return me
     if kind == "jar":
         prof = [(0.0, 0.0), (0.07, 0.0), (0.12, 0.08), (0.13, 0.16), (0.09, 0.26), (0.05, 0.3), (0.06, 0.33), (0.0, 0.33)]

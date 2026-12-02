@@ -22,6 +22,7 @@ Operated moves (all return keys, so animate / check take them unchanged; a plain
     keys = camera.follow(hero_obj, span, offset=(0, -8, 3), lens=35, stiffness=2.5, lead=0.3)   # a chase camera
     keys = camera.smooth(keys, span, stiffness=5, damping=0.75)    # hand keys through an underdamped rig
     rep = camera.frame_check(scene, "hero", window=(1.2, 4.0))     # share of frames inside the safe zone, thirds
+    tgt, lens, ok = camera.fit(eye, [apex, corner1, quay], margin=0.08)   # aim + lens that frame these points
     camera.finalize(scene)          # worldkit.shot calls it after after_camera: breathing, streak, framing logs
 
 In-camera transitions: two shots that share one path (keys spanning both) and overlap by the transition's
@@ -31,8 +32,11 @@ give both shots the same key list and their own spans.
 import json
 import math
 
-import bpy
-from mathutils import Vector
+try:                                                  # pure helpers (paths, framing, lens maths) run without Blender
+    import bpy
+    from mathutils import Vector
+except ImportError:                                   # pragma: no cover
+    bpy = Vector = None
 
 # Reels UI: no hero under these bands (px at 1080 x 1920): top, bottom, left, right
 SAFE = (220, 420, 60, 120)
@@ -288,6 +292,47 @@ def aim_for(eye, p, screen, lens, dist=None, res=REF, sensor=36.0, fit="VERTICAL
 
 
 # ---------------------------------------------------------------- the operator: springs, follow, smooth
+def fit(eye, points, lens=None, res=REF, sensor=36.0, margin=0.1, lens_range=(14.0, 200.0), safe=None):
+    """Aim (and, with lens=None, the focal length) so every world point is in frame from `eye`, with `margin`
+    (fraction of the frame) clear on each side, or the safe bands `safe` = (top, bottom, left, right) px at `res`.
+    Centres the points' angular extent. Returns (target point, lens mm, fits: bool). Pure Python: plan keys
+    with it ("the harbour and the whole pyramid in one frame")."""
+    W, H = res
+    ex, ey, ez = eye
+    dirs = [(p[0] - ex, p[1] - ey, p[2] - ez) for p in points]
+    yaws = [math.atan2(d[1], d[0]) for d in dirs]
+    y0 = yaws[0]
+    yaws = [y0 + ((y - y0 + math.pi) % (2 * math.pi) - math.pi) for y in yaws]
+    pit = [math.atan2(d[2], math.hypot(d[0], d[1])) for d in dirs]
+    yaw = (min(yaws) + max(yaws)) / 2
+    pitch = (min(pit) + max(pit)) / 2
+    for _ in range(3):                                   # re-centre in the camera's own frame (tan space)
+        fwd = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch))
+        tgt = (ex + fwd[0], ey + fwd[1], ez + fwd[2])
+        R, U, F = _basis(eye, tgt)
+        xs = [_dot(d, R) / max(_dot(d, F), 1e-6) for d in dirs]
+        ys = [_dot(d, U) / max(_dot(d, F), 1e-6) for d in dirs]
+        yaw -= math.atan((min(xs) + max(xs)) / 2)
+        pitch += math.atan((min(ys) + max(ys)) / 2)
+    fwd = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch))
+    tgt = (ex + fwd[0], ey + fwd[1], ez + fwd[2])
+    R, U, F = _basis(eye, tgt)
+    xs = [abs(_dot(d, R)) / max(_dot(d, F), 1e-6) for d in dirs]
+    ys = [abs(_dot(d, U)) / max(_dot(d, F), 1e-6) for d in dirs]
+    if safe:
+        top, bottom, left, right = safe
+        fx, fy = 1 - 2 * max(left, right) / W, 1 - 2 * max(top, bottom) / H
+    else:
+        fx = fy = 1 - 2 * margin
+    # tan(half FOV) = sensor/2 / lens over the long (vertical) side; the short side scales by W/H
+    need = max(max(xs) / (fx * (W / H)), max(ys) / fy) * 2 / sensor      # 1 / lens needed
+    best = 1.0 / max(need, 1e-9)
+    if lens is None:
+        lens = min(max(best, lens_range[0]), lens_range[1])
+    dist = sum(math.sqrt(_dot(d, d)) for d in dirs) / len(dirs)
+    return (ex + fwd[0] * dist, ey + fwd[1] * dist, ez + fwd[2] * dist), lens, lens <= best + 1e-6
+
+
 def _step(x, v, g0, g1, dt, w, z, substeps=4):
     """One time step of a second-order spring chasing a goal that moves linearly from g0 to g1."""
     x, v, hh = list(x), list(v), dt / substeps
@@ -472,12 +517,218 @@ def animate(keys, span, fps=30, cam=None, target=None, focus=None):
 
 
 def focus_on(obj, fstop=5.6, cam=None):
-    """Depth of field locked on `obj` (it may move: the focus distance follows it)."""
-    cam = cam or bpy.context.scene.camera
+    """Depth of field locked on `obj` (it may move: the focus distance follows it). The object is recorded as the
+    shot's subject (scene["worldkit_focus"]: sceneqa checks nobody stands between it and the lens), and finalize()
+    keeps the aperture physically plausible for its distance (plausible_dof)."""
+    sc = bpy.context.scene
+    cam = cam or sc.camera
     cam.data.dof.use_dof = True
     cam.data.dof.focus_object = obj
     cam.data.dof.aperture_fstop = fstop
+    sc["worldkit_focus"] = obj.name
     return cam
+
+
+# ---------------------------------------------------------------- lens physics: depth of field, motion smear
+# A real lens: a wide shot focused far away is sharp from a few metres to the horizon (hyperfocal), so strong blur
+# across an aerial or a landscape reads as a miniature (tilt-shift). Deep focus beyond `far` m: at most `max_px`
+# of blur at infinity (px at the reference height); no lens opens wider than `min_fstop`.
+DOF_RULE = dict(far=15.0, max_px=2.0, min_fstop=1.4)
+# motion blur: a fast, low camera smears the near ground across the frame (also a miniature cue); the operator's
+# shutter keeps the smear of the nearest ground under `max_px` (px at the reference height); 0.5 = 180 deg
+SMEAR_RULE = dict(max_px=24.0, shutter=0.5, min_shutter=0.08)
+
+
+def dof_blur_px(lens_mm, fstop, focus_m, dist_m, sensor_mm=36.0, span_px=REF[1]):
+    """Thin-lens blur circle (px over `span_px`, the sensor side `sensor_mm` maps to) of a point at dist_m when
+    focused at focus_m. dist_m = inf gives the blur of the horizon."""
+    f = lens_mm / 1000.0
+    s = max(focus_m, f * 1.001)
+    a = f / max(fstop, 1e-3)
+    if dist_m == float("inf"):
+        c = a * f / (s - f)
+    else:
+        d = max(dist_m, 1e-3)
+        c = a * f * abs(d - s) / (d * (s - f))
+    return c * 1000.0 / sensor_mm * span_px
+
+
+def min_fstop(lens_mm, focus_m, rule=DOF_RULE, sensor_mm=36.0, span_px=REF[1]):
+    """The smallest f-number that keeps a shot focused at focus_m physically plausible: deep focus (blur at
+    infinity <= rule max_px) once focus_m >= rule far, and never wider than rule min_fstop."""
+    n = rule["min_fstop"]
+    if focus_m >= rule["far"]:
+        f = lens_mm / 1000.0
+        n = max(n, f * f / max(focus_m - f, 1e-6) * 1000.0 / sensor_mm * span_px / rule["max_px"])
+    return n
+
+
+def plausible_dof(scene=None, cam=None, rule=DOF_RULE, log=None):
+    """Key the aperture so it never goes wider than min_fstop() for the focus distance of each frame (only when
+    needed: a shot already plausible is left untouched). Returns {frame: f-number} of the frames changed."""
+    sc = scene or bpy.context.scene
+    cam = cam or sc.camera
+    if cam is None or not cam.data.dof.use_dof:
+        return {}
+    from . import track
+    base = cam.data.dof.aperture_fstop
+    fcs = track.fcurves(cam.data)
+    fc = fcs.find("dof.aperture_fstop") if fcs is not None else None
+    need = {}
+    for f in range(sc.frame_start, sc.frame_end + 1):
+        _, lens = track.camera_at(cam, f)
+        n0 = fc.evaluate(f) if fc is not None else base
+        n = min_fstop(lens, _focus_distance(cam, f), rule, cam.data.sensor_height)
+        if n > n0 * 1.001:
+            need[f] = (n0, n)
+    if need:
+        for f in range(sc.frame_start, sc.frame_end + 1):
+            n0 = fc.evaluate(f) if fc is not None else base
+            cam.data.dof.aperture_fstop = need[f][1] if f in need else n0
+            cam.data.dof.keyframe_insert("aperture_fstop", frame=f)
+        cam.data.dof.aperture_fstop = base
+        (log or (lambda *a: print(*a, flush=True)))(
+            f"[camera] depth of field: aperture closed to f/{max(v[1] for v in need.values()):.1f} on {len(need)} "
+            f"frames (focus beyond {rule['far']:.0f} m: deep focus, no miniature look)")
+    return {f: v[1] for f, v in need.items()}
+
+
+def _frame_ray(scene, cam, frame, u, v):
+    """World ray (origin, unit direction) through the frame point (u, v) in 0..1 from the top-left."""
+    from . import track
+    m, lens = track.camera_at(cam, frame)
+    r = scene.render
+    w, h = r.resolution_x * r.pixel_aspect_x, r.resolution_y * r.pixel_aspect_y
+    d = cam.data
+    fit = d.sensor_fit if d.sensor_fit != "AUTO" else ("HORIZONTAL" if w >= h else "VERTICAL")
+    sensor = d.sensor_height if fit == "VERTICAL" else d.sensor_width
+    f_px = lens / sensor * (h if fit == "VERTICAL" else w)
+    x, y = (u - 0.5) * w / f_px, (0.5 - v) * h / f_px
+    o = m.translation
+    dr = (m.to_3x3() @ Vector((x, y, -1.0))).normalized()
+    return o, dr
+
+
+def near_points(scene, cam, frame, bvh=None, z0=0.0, uv=((0.5, 0.97), (0.1, 0.97), (0.9, 0.97), (0.5, 0.75))):
+    """World points the camera sees at the given frame points (bottom of the frame first: the nearest ground):
+    the first hit on `bvh` (a mathutils BVHTree of the ground), else the plane z = z0."""
+    out = []
+    for u, v in uv:
+        o, d = _frame_ray(scene, cam, frame, u, v)
+        p = None
+        if bvh is not None:
+            hit = bvh.ray_cast(o, d, 20000.0)
+            p = hit[0]
+        if p is None and d.z < -1e-4 and o.z > z0:
+            p = o + d * ((z0 - o.z) / d.z)
+        if p is not None:
+            out.append(p)
+    return out
+
+
+def smear_px(scene, cam, frame, points, shutter=0.5):
+    """Largest screen motion (px at the reference height) of world points during the shutter (frames)."""
+    from . import track
+    r = scene.render
+    s = REF[1] / max(1, r.resolution_y)
+    worst = 0.0
+    for p in points:
+        a = track.project(scene, cam, frame - shutter / 2, p)
+        b = track.project(scene, cam, frame + shutter / 2, p)
+        if a is None or b is None:
+            continue
+        dx, dy = (a[0] - b[0]) * r.resolution_x, (a[1] - b[1]) * r.resolution_y
+        worst = max(worst, math.hypot(dx, dy) * s)
+    return worst
+
+
+def limit_motion_blur(scene=None, cam=None, bvh=None, z0=0.0, rule=SMEAR_RULE, log=None):
+    """The operator's shutter: key render.motion_blur_shutter per frame so the nearest ground (bottom of the frame)
+    never smears more than rule max_px; frames already under it keep rule shutter. Only keys when a frame needs
+    it. Returns {frame: shutter} of the frames changed and the worst smear before."""
+    sc = scene or bpy.context.scene
+    cam = cam or sc.camera
+    if cam is None or not sc.render.use_motion_blur:
+        return {}
+    base = sc.render.motion_blur_shutter or rule["shutter"]
+    need, worst = {}, 0.0
+    for f in range(sc.frame_start, sc.frame_end + 1):
+        sm = smear_px(sc, cam, f, near_points(sc, cam, f, bvh, z0), base)
+        worst = max(worst, sm)
+        if sm > rule["max_px"]:
+            need[f] = max(rule["min_shutter"], base * rule["max_px"] / sm)
+    if need:
+        for f in range(sc.frame_start, sc.frame_end + 1):
+            sc.render.motion_blur_shutter = need.get(f, base)
+            sc.render.keyframe_insert("motion_blur_shutter", frame=f)
+        sc.render.motion_blur_shutter = base
+        (log or (lambda *a: print(*a, flush=True)))(
+            f"[camera] shutter: {len(need)} frames shortened (down to {min(need.values()):.2f}); near-ground smear "
+            f"was up to {worst:.0f} px (limit {rule['max_px']:.0f} px at {REF[1]} px)")
+    return {"frames": need, "worst_px": round(worst, 1)}
+
+
+def _hull_points(ob):
+    """A few local points on the object's silhouette: its extreme vertices along 26 directions (the corners of
+    a box, the apex of a pyramid), so a subject is "whole in frame" when these are."""
+    import numpy as np
+    me = ob.data
+    n = len(me.vertices)
+    if n == 0:
+        return [Vector(c) for c in ob.bound_box]
+    co = np.empty(n * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(n, 3)
+    dirs = [(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1) if (x, y, z) != (0, 0, 0)]
+    idx = {int(np.argmax(co @ np.array(d, np.float32))) for d in dirs}
+    return [Vector(co[i].tolist()) for i in sorted(idx)]
+
+
+def subjects_check(scene=None, names=(), frames=None, margin=0.0, cam=None):
+    """Subjects that must stay whole in frame: for each name (an object name, an fnmatch pattern over the scene's
+    unparented objects, "a*|b*" alternatives, or "@focus" for the object focus_on() locked on), the share of frames where all its bounding-box corners (all matching objects together)
+    are inside the frame (`margin` = fraction of the frame kept clear), and the worst inside share of corners.
+    No frame_set: computed from the F-curves. Returns {name: dict(share, worst, frames_cut)}."""
+    import fnmatch
+    from . import track
+    sc = scene or bpy.context.scene
+    cam = cam or sc.camera
+    frames = list(frames or range(sc.frame_start, sc.frame_end + 1))
+    out = {}
+    for name in names:
+        if name == "@focus":                                  # the shot's focus subject (focus_on: a hero's mark)
+            name = sc.get("worldkit_focus", "") or "@focus"
+        obs = []
+        for alt in name.split("|"):                          # "core*|Pyramid*": the first alternative present
+            obs = [o for o in sc.objects if o.name == alt] or \
+                  [o for o in sc.objects if o.parent is None and fnmatch.fnmatch(o.name, alt)]
+            obs = [x for o in obs for x in [o] + list(o.children_recursive)]       # a root and its parts
+            obs = [o for o in obs if o.type == "MESH" and not o.hide_render and len(o.data.vertices)]
+            if obs:
+                break
+        if not obs or cam is None:
+            out[name] = dict(share=None, worst=None, frames_cut=[], objects=0)
+            continue
+        hull = [(o, _hull_points(o)) for o in obs]
+        cut, worst, n = [], 1.0, 0
+        for f in frames:
+            pts = []
+            for o, hp in hull:
+                M = track.matrix_at(o, f)
+                pts += [M @ p for p in hp]
+            inside = 0
+            for p in pts:
+                pr = track.project(sc, cam, f, p)
+                if pr is not None and margin <= pr[0] <= 1 - margin and margin <= pr[1] <= 1 - margin:
+                    inside += 1
+            k = inside / len(pts)
+            worst = min(worst, k)
+            n += 1
+            if k < 1.0:
+                cut.append(f)
+        out[name] = dict(share=round(1 - len(cut) / max(1, n), 3), worst=round(worst, 3), frames_cut=_ranges(cut),
+                         objects=len(obs))
+    return out
 
 
 def check(keys, ground=None, clearance=0.4, fps=30):
@@ -750,4 +1001,10 @@ def finalize(scene=None, log=None, window=None, rule="thirds", safe=SAFE):
         rep[name] = frame_check(sc, name, rule, safe, window=window, log=say)
     if rep:
         sc["worldkit_framing"] = json.dumps(rep)
+    subj = json.loads(sc.get("worldkit_subjects", "[]") or "[]")
+    if subj and sc.camera is not None:                        # subjects that must stay whole in frame
+        for name, r in subjects_check(sc, subj, range(sc.frame_start, sc.frame_end + 1, 5)).items():
+            say(f"[frame] subject {name}: " + ("not in the scene" if r["share"] is None else
+                f"whole in frame on {100 * r['share']:.0f} % of frames (worst {100 * r['worst']:.0f} % of its "
+                f"outline)" + (f", cut on {', '.join(r['frames_cut'][:6])}" if r["frames_cut"] else "")))
     return rep

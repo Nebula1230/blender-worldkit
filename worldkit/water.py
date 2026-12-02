@@ -36,7 +36,7 @@ from mathutils import Vector
 G = 9.81
 STYLES = {
     # body: the water seen straight down (sediment scattering), shallow: near the banks, foam
-    "silty": dict(body=(0.048, 0.052, 0.030), shallow=(0.105, 0.088, 0.056), foam=(0.60, 0.56, 0.47)),
+    "silty": dict(body=(0.036, 0.042, 0.030), shallow=(0.075, 0.066, 0.046), foam=(0.52, 0.50, 0.44)),
     "muddy": dict(body=(0.075, 0.058, 0.036), shallow=(0.13, 0.10, 0.065), foam=(0.62, 0.57, 0.48)),
     "clear": dict(body=(0.010, 0.030, 0.035), shallow=(0.08, 0.10, 0.08), foam=(0.75, 0.76, 0.74)),
 }
@@ -266,7 +266,7 @@ def _wake_group():
     ws = b.madd(b.mx(us, 0.0), 0.07, b.mul(hb, 0.85))
     band = b.sub(1.0, b.smooth(b.mul(ws, 0.45), ws, r))
     st_env = b.mul(b.mul(band, b.smooth(b.mul(i["Length"], -0.12), 0.0, us)),
-                   b.math("EXPONENT", b.div(b.mul(b.mx(us, 0.0), -1.0), b.madd(i["Length"], 1.4, 6.0))))
+                   b.math("EXPONENT", b.div(b.mul(b.mx(us, 0.0), -1.0), b.madd(i["Length"], 0.8, 4.0))))
     st_env = b.mul(st_env, on)
     n1 = b.noise(wpos, 0.9, b.mul(t, 1.3), 3.0, 0.6, distortion=0.4)
     foam = b.mul(st_env, b.smooth(0.62, 0.45, b.sub(1.0, b.madd(st_env, 0.22, n1))))
@@ -276,6 +276,10 @@ def _wake_group():
     n2 = b.noise(wpos, 1.6, b.mul(t, 1.7), 2.0, 0.6)
     foam = b.mx(foam, b.mul(fb, b.smooth(0.35, 0.6, n2)))
     foam = b.mx(foam, b.mul(b.mul(arm_env, b.smooth(0.55, 0.75, n2)), b.mul(decay, 0.5)))
+    # white water needs speed for the hull's length: a displacement hull below Froude ~0.3 (a rowed cargo boat)
+    # leaves ripples, not a white road; foam grows toward hull speed (Fr ~0.4-0.5)
+    fr = b.div(i["Speed"], b.math("SQRT", b.mul(b.mx(i["Length"], 1.0), G)))
+    foam = b.mul(foam, b.madd(b.smooth(0.22, 0.48, fr), 0.85, 0.15))
     # contact ring around the hull, also at rest: ripples running outward, a little foam
     ex, ey = b.div(x, Lh), b.div(y, hb)
     e = b.math("SQRT", b.add(b.mul(ex, ex), b.mul(ey, ey)))
@@ -365,7 +369,7 @@ def river_material(name, style="silty", flow=(0.0, 0.0), wind=(0.3, -1.0), wave_
     # drifting scum patches carried by the current (sparse)
     fx, fy = params["flow"]
     drift = b.vec("SUBTRACT", pos, b.vec("SCALE", (fx, fy, 0.0), scale=t))
-    scum = b.mul(b.smooth(0.70, 0.80, b.noise(drift, 0.08, 0.0, 3.0, 0.6, distortion=0.6)), 0.16)
+    scum = b.mul(b.smooth(0.74, 0.82, b.noise(drift, 0.08, 0.0, 3.0, 0.6, distortion=0.6)), 0.07)
     foam = b.mx(foam, scum)
     near = b.sub(1.0, b.smooth(0.0, 2.5, bank))
     h = b.madd(b.mul(near, b.math("SINE", b.sub(b.mul(bank, 7.0), b.mul(t, 2.6)))), 0.012, h)
@@ -376,7 +380,7 @@ def river_material(name, style="silty", flow=(0.0, 0.0), wind=(0.3, -1.0), wave_
     return m
 
 
-def _wake_material(name, params, length, beam, speed_keys, trail_keys):
+def _wake_material(name, params, length, beam, speed_keys, trail_keys, bounds=None):
     m = bpy.data.materials.get(name) or bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
@@ -397,6 +401,14 @@ def _wake_material(name, params, length, beam, speed_keys, trail_keys):
                  Trail=tr.outputs[0])
     shade = _shade(b, params, b.add(h, wk["Height"]), wk["Foam"], 0.0, dist)
     mask = b.clamp01(b.mx(b.mul(wk["Env"], 5.0), b.mul(wk["Foam"], 4.0)))
+    if bounds is not None:                                  # never past the banks: a wake on a field is a road
+        px, py, _ = b.sep(pos)
+        x0, x1, y0, y1 = bounds
+        cx = b.smooth(x0 + 0.3, x0 + 2.0, px)
+        cx.node.label = "wk_wake_clip"                      # worldqa: this decal is clipped to its surface
+        inside = b.mul(b.mul(cx, b.smooth(x1 - 0.3, x1 - 2.0, px)),
+                       b.mul(b.smooth(y0 + 0.3, y0 + 2.0, py), b.smooth(y1 - 0.3, y1 - 2.0, py)))
+        mask = b.mul(mask, inside)
     mix = b.node("ShaderNodeMixShader")
     b._set(mix.inputs[0], mask)
     b.l.new(b.node("ShaderNodeBsdfTransparent").outputs[0], mix.inputs[1])
@@ -708,7 +720,7 @@ def wake(boat, *, surface=None, water_z=None, length=None, beam=None, frames=Non
         water_z = 0.0
     mo = motion(boat, frames)
     vmax = max((s for _, s, _ in mo), default=0.0)
-    trail_max = trail_max or min(8.0 * length, 160.0)
+    trail_max = trail_max or min(5.0 * length, 120.0)
     speed_keys = [(f, s) for f, s, _ in mo] or [(0, 0.0)]
     trail_keys = [(f, min(tr, trail_max)) for f, _, tr in mo] or [(0, 0.0)]
     hb = beam / 2
@@ -731,6 +743,7 @@ def wake(boat, *, surface=None, water_z=None, length=None, beam=None, frames=Non
     ob.matrix_parent_inverse.identity()
     ob.location = (0.0, 0.0, water_z + 0.015 - _world(boat).translation.z)
     ob.visible_shadow = False
-    me.materials.append(_wake_material(f"wk_wake_{boat.name}", params, length, beam, speed_keys, trail_keys))
+    bounds = tuple(surface["wk_river"][:4]) if surface is not None and surface.get("wk_river") else None
+    me.materials.append(_wake_material(f"wk_wake_{boat.name}", params, length, beam, speed_keys, trail_keys, bounds))
     ob["wk_wake"] = dict(length=length, beam=beam, vmax=vmax)
     return ob
