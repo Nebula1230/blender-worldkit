@@ -1518,14 +1518,17 @@ def speed_match(col, speed, scale=1.0, stride=0.08, warp=(0.6, 1.6)):
 
 
 def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=None, body=None, head=None,
-           cast=None, look_at=None, speed=None, travel=True):
+           cast=None, look_at=None, speed=None, travel=True, ground=None, ground_step=6):
     """An animated person of `role`, facing like people poses (0 = +Y). Walkers move forward over `frames`
     (default: the whole library span); rope roles turn by their table "yaw".
     cast: a name in the cast table (pinned body and head; cast bodies are kept out of every other pick);
     body/head: pin a body or a head style.
     look_at: (x, y, z) the head turns toward (a look variant, when the library has them for this role).
     speed: ground speed (m/s) a walker must move at: its feet stay planted (speed_match). travel=False: the
-    parent carries the instance (a sledge crew): no own motion, the clip is only matched to `speed`."""
+    parent carries the instance (a sledge crew): no own motion, the clip is only matched to `speed`.
+    ground: callable(x, y) -> z | None, or ground objects (worldkit.locomotion.ground_z): the person stands on it
+    (world z, no parent) and a walker follows it along its path (keyed every `ground_step` frames), instead of
+    keeping the height of `loc` over slopes and steps."""
     role = CONFIG["aliases"].get(role, role)
     if cast is not None:
         c = CONFIG["cast"][cast]
@@ -1540,6 +1543,13 @@ def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=
             r = parent.matrix_world.to_euler().z
             fx, fy = -math.sin(facing + r), math.cos(facing + r)
         look = math.degrees(math.atan2(fx * t.y - fy * t.x, fx * t.x + fy * t.y))
+    gz = None
+    if ground is not None and parent is None:
+        from . import locomotion
+        gz = locomotion.ground_z(ground)
+        z0 = gz(loc[0], loc[1])
+        if z0 is not None:
+            loc = (loc[0], loc[1], z0)
     col = pick(role, seed, loc, parent, pool, body, head, look)
     if cast is not None and CONFIG["cast"][cast].get("face"):        # a captured face, when it was recorded
         col = faced(col, CONFIG["cast"][cast]["face"], frame_start=(frames or (1, 0))[0])
@@ -1551,10 +1561,14 @@ def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=
     if v:
         fwd = Vector((-math.sin(facing), math.cos(facing), 0.0)) * v * scale
         f0, f1 = frames or (0, CONFIG["frames"])
-        e.location = Vector(loc)
-        e.keyframe_insert("location", frame=f0)
-        e.location = Vector(loc) + fwd * (f1 - f0)
-        e.keyframe_insert("location", frame=f1)
+        steps = sorted(set(list(range(f0, f1, max(1, int(ground_step)))) + [f1])) if gz is not None else [f0, f1]
+        for f in steps:                                  # on the ground all along the path (slopes, ramps, steps)
+            p = Vector(loc) + fwd * (f - f0)
+            if gz is not None:
+                z = gz(p.x, p.y)
+                p.z = loc[2] if z is None else z
+            e.location = p
+            e.keyframe_insert("location", frame=f)
         for fc in (e.animation_data.action.fcurves if e.animation_data and e.animation_data.action else []):
             for kp in fc.keyframe_points:
                 kp.interpolation = "LINEAR"
