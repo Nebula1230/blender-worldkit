@@ -36,11 +36,22 @@ PRESETS = {
 # light-path depth. Values for the CPU fallback are in render_preset().
 GPU_TUNING = {
     #               noise   volume  max  diffuse  glossy  transmission
-    "gpu_preview": (0.10,   1,      8,   3,       3,      4),
+    "gpu_preview": (0.05,   1,      8,   3,       3,      4),
     "gpu_final":   (0.03,   1,      12,  4,       4,      8),
     "gpu_fast":    (0.05,   1,      10,  4,       3,      8),
     "gpu_hero":    (0.02,   2,      12,  4,       4,      8),
     "gpu_max":     (0.01,   2,      16,  6,       6,      12),
+}
+
+# Against single bright / dark pixels (fireflies, salt-and-pepper in haze, water and shadows) that OIDN keeps:
+# indirect light clamp, and a minimum sample count before adaptive sampling may stop a pixel.
+GPU_CLEAN = {
+    #               clamp_indirect  adaptive_min_samples
+    "gpu_preview": (2.0,            16),
+    "gpu_fast":    (5.0,            24),
+    "gpu_final":   (6.0,            32),
+    "gpu_hero":    (8.0,            48),
+    "gpu_max":     (10.0,           64),
 }
 
 GPU_BACKENDS = ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL")
@@ -133,6 +144,12 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
         else:
             noise, vol, mx, dif, glo, tra = 0.05, 0, 6, 2, 2, 4
         c.adaptive_threshold = noise if noise_threshold is None else noise_threshold
+        if quality in GPU_CLEAN:
+            clamp, min_spp = GPU_CLEAN[quality]
+            c.sample_clamp_indirect = clamp
+            c.adaptive_min_samples = min(min_spp, cy_samples)
+            if hasattr(c, "denoising_prefilter"):
+                c.denoising_prefilter = "ACCURATE"
         c.max_bounces, c.diffuse_bounces, c.glossy_bounces = mx, dif, glo
         c.transmission_bounces, c.volume_bounces, c.transparent_max_bounces = tra, vol, 16
         c.blur_glossy = 1.0                       # filter glossy: no fireflies from sun glints

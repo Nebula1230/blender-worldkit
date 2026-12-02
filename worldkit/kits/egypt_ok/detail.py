@@ -357,7 +357,7 @@ def refine_near(obj, box, spacing=0.02, max_faces=600_000):
 
 
 # ================================================================== 2. ramp surface and traffic
-def ramp_surface(name="tafla_ramp", tex="mud_cracked_dry_03", tile=2.5, tint=(0.86, 0.72, 0.55), axis="Y", center=0.0,
+def ramp_surface(name="tafla_ramp", tex="mud_cracked_dry_03", tile=2.5, tint=(0.80, 0.74, 0.64), axis="Y", center=0.0,
                  half_width=9.0, lane=2.4, tracks=(0.0,), runners=0.42, sleeper_pitch=1.7, sleeper_w=0.22, wet=0.35,
                  rubble=(0.80, 0.74, 0.64), seed=0.0):
     """A hauling surface of tafla (clay, laid wet): sleeper impressions across the lane (half-width `lane` m)

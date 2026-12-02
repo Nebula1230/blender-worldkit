@@ -167,9 +167,12 @@ def palm(seed):
             t = (p - prev).normalized()
             side = t.cross(Vector((0, 0, 1))).normalized()
             ll = 0.55 * math.sin(math.pi * min(1.0, i / 12 + 0.1)) + 0.12
-            for s in (-1, 1):
-                d = (side * s * 0.8 + t * 0.35 + Vector((0, 0, 0.35))).normalized()   # V-shaped leaflets
-                _leaf(bm, prev + (p - prev) * 0.5, d, t * 0.5, ll, 0.025, 1)
+            # a real frond carries 120-240 leaflets: 3 per segment and side, a little wider than one leaflet, so
+            # the crown still reads as a crown from 100-200 m (with 1 per segment it thinned to a bare trunk)
+            for k in range(3):
+                for s in (-1, 1):
+                    d = (side * s * 0.8 + t * (0.25 + 0.1 * k) + Vector((0, 0, 0.35 - 0.08 * k))).normalized()
+                    _leaf(bm, prev + (p - prev) * ((k + 0.5) / 3), d, t * 0.5, ll * (1.0 - 0.06 * k), 0.04, 1)
     for f in range(rnd.randint(5, 12)):                                          # dead fronds hanging down
         az = rnd.uniform(0, 6.28)
         dirh = Vector((math.cos(az), math.sin(az), 0.0))

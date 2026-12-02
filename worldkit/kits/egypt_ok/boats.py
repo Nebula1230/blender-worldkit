@@ -24,7 +24,7 @@ import bpy
 from mathutils import Matrix, Vector
 
 from ._base import CONFIG, add_box, link, rope
-from .materials import M_core, M_tura, linen, planks, reed_mat, rough_wood
+from .materials import M_core, M_reed, M_tura, linen, planks, reed_mat, rough_wood
 from .stone import block_obj
 
 WATER_Z = 0.4                                     # water surface 0.4 m above the boat origin
@@ -335,12 +335,17 @@ def boat(name, loc, heading, L=20.0, cargo=4, crew=5, sail=True, seed=0, white=T
         x0, x1 = -L * 0.34, -L * 0.20
         bm = bmesh.new()
         add_box(bm, x0, x1, -W * 0.45, W * 0.45, Dp, Dp + 1.55)
+        add_box(bm, x0 - 0.25, x1 + 0.25, -W * 0.5, W * 0.5, Dp + 1.55, Dp + 1.68)     # roof mat, overhanging
         me = bpy.data.meshes.new(f"{name}_cabin")
         bm.to_mesh(me)
         bm.free()
         cab = bpy.data.objects.new(f"{name}_cabin", me)
         bpy.context.scene.collection.objects.link(cab)
-        me.materials.append(reed_mat())
+        try:                                                 # scanned reed mats (Poly Haven), else the procedural one
+            me.materials.append(M_reed())
+        except Exception as e:
+            print(f"[boats] reed scan unavailable ({type(e).__name__}): procedural reed mat", flush=True)
+            me.materials.append(reed_mat())
         cab.parent = fl
         for cx in (x0, x1):
             for cy in (-W * 0.47, W * 0.47):
