@@ -21,9 +21,12 @@ Rules (all MiB; env overrides in brackets):
   renders per shot  = sum over cards (pinned) or the minimum (WORLDKIT_PIN_GPUS=0), then capped by CPU cores
                       / [WORLDKIT_CORES_PER_RENDER=2], free RAM / RAM per render, [WORLDKIT_MAX_JOBS]; at least 1
   probe             = only when more than one render fits and no recent tune.txt says the answer; bounds 1..fit
-  parallel shots    = up to max(2, number of GPUs) [WORLDKIT_MAX_PARALLEL_SHOTS], and only while the CPU and RAM
-                      allow; a shot starts only when its renders fit next to the running ones, by estimate AND by
-                      live free VRAM (nvidia-smi); a lighter shot further down the queue may go first
+  parallel shots    = starts at max(2, number of GPUs) within the CPU cores, then ELASTIC (Elastic): one more render
+                      slot / shot each time the GPUs stay under 85 % utilisation for 30 s while the CPU is not
+                      saturated, one less when the CPU stays saturated [WORLDKIT_GPU_TARGET_PCT, WORLDKIT_ADAPT_S,
+                      WORLDKIT_CPU_HIGH_PCT, cap WORLDKIT_MAX_PARALLEL_SHOTS]; a shot starts only when its renders
+                      fit next to the running ones, by estimate AND by live free VRAM (nvidia-smi); a lighter shot
+                      further down the queue may go first
 """
 import json
 import math
@@ -584,6 +587,78 @@ def lanes_max(hw, n_shots, explicit=None, cpu_bound=False):
     n = max(2, len(hw["gpus"]), int(hw.get("cpu_cores", 1) // cpr) if cpu_bound else 0)
     n = min(n, max(1, int(hw.get("cpu_cores", 1) // cpr)), n_shots)
     return max(1, min(n, cap) if cap else n)
+
+
+def lanes_cap(n_shots):
+    """The most shots the automatic (elastic) plan may run at once: every shot, unless capped."""
+    cap = _env_i("WORLDKIT_MAX_PARALLEL_SHOTS")
+    return max(1, min(n_shots, cap) if cap else n_shots)
+
+
+# ---------------------------------------------------------------- automatic parallelism from the live load
+class CpuMeter:
+    """Busy fraction (0..1) of all CPUs between two samples (/proc/stat). WORLDKIT_FAKE_CPU: a file holding a busy %
+    (tests). None when unknown."""
+
+    def __init__(self):
+        self.prev, self.busy = None, None
+
+    def sample(self):
+        fake = os.environ.get("WORLDKIT_FAKE_CPU")
+        if fake:
+            try:
+                self.busy = float(open(fake).read().strip()) / 100.0
+            except (OSError, ValueError):
+                self.busy = None
+            return self.busy
+        try:
+            with open("/proc/stat") as fh:
+                v = [int(x) for x in fh.readline().split()[1:9]]
+        except (OSError, ValueError):
+            return None
+        idle, total = v[3] + (v[4] if len(v) > 4 else 0), sum(v)
+        if self.prev and total > self.prev[0]:
+            self.busy = 1.0 - (idle - self.prev[1]) / (total - self.prev[0])
+        self.prev = (total, idle)
+        return self.busy
+
+
+class Elastic:
+    """Parallelism set by the GPU's own load, not a fixed number: one more render slot (and, when every running
+    shot is full, one more shot at once) each time every card stayed under `target` % utilisation
+    [WORLDKIT_GPU_TARGET_PCT=85] for `hold` s [WORLDKIT_ADAPT_S=30] while the CPU was not saturated
+    [WORLDKIT_CPU_HIGH_PCT=92]; one slot less when the CPU stays saturated (renders then only fight for cores).
+    Memory admission (estimates + live VRAM, RAM) still decides whether a start fits. Without utilisation readings
+    it never grows."""
+
+    def __init__(self, target=None, hold=None, cpu_high=None):
+        self.target = _env_f("WORLDKIT_GPU_TARGET_PCT", 85) if target is None else target
+        self.hold = _env_f("WORLDKIT_ADAPT_S", 30) if hold is None else hold
+        self.cpu_high = _env_f("WORLDKIT_CPU_HIGH_PCT", 92) if cpu_high is None else cpu_high
+        self.under_since = self.hot_since = None
+        self.last, self.boost = None, 0
+
+    def feed(self, t, util, cpu_busy):
+        under = bool(util) and all(u < self.target for u in util.values())
+        self.under_since = (self.under_since if self.under_since is not None else t) if under else None
+        hot = cpu_busy is not None and cpu_busy * 100.0 >= self.cpu_high
+        self.hot_since = (self.hot_since if self.hot_since is not None else t) if hot else None
+        if self.last is None:
+            self.last = t
+
+    def step(self, t, can_grow=True):
+        """+1 (more work fits on the GPU), -1 (the CPU is saturated) or 0, at most once per `hold` seconds."""
+        if self.last is not None and t - self.last < self.hold:
+            return 0
+        if self.hot_since is not None and t - self.hot_since >= self.hold and self.boost > 0:
+            self.boost -= 1
+            self.last = t
+            return -1
+        if can_grow and self.hot_since is None and self.under_since is not None and t - self.under_since >= self.hold:
+            self.boost += 1
+            self.last = self.under_since = t
+            return 1
+        return 0
 
 
 # ---------------------------------------------------------------- GPU side tasks (TRELLIS, foley, autorig...)

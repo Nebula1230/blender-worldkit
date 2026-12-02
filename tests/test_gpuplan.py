@@ -592,3 +592,66 @@ def test_fake_gpu_tasks_fill_idle_windows_only(fake):
     assert re.search(r"\| small \| manifest \| 4 GB \| 0 \| ok after a retry", rep)
     assert re.search(r"\| extra \| queue.d \|.*\| ok", rep) and re.search(r"\| queue1 \| --queue \|.*\| ok", rep)
     assert re.search(r"\| toobig \|.*not run: needs 40 GB", rep)
+
+
+# ---------------------------------------------------------------- elastic parallelism (GPU load driven)
+def test_elastic_grows_on_idle_gpu_and_shrinks_on_saturated_cpu():
+    e = G.Elastic(target=85, hold=10, cpu_high=92)
+    e.feed(0, {0: 20}, 0.5)
+    assert e.step(5) == 0                                        # not idle long enough
+    e.feed(10, {0: 30}, 0.5)
+    assert e.step(10) == 1 and e.boost == 1                      # 10 s under 85 %, CPU fine: +1
+    e.feed(15, {0: 30}, 0.5)
+    assert e.step(15) == 0                                       # at most one step per hold
+    e.feed(21, {0: 95}, 0.5)
+    assert e.step(21) == 0                                       # GPU busy: no growth
+    e.feed(30, {0: 40}, 0.97)
+    e.feed(41, {0: 40}, 0.97)
+    assert e.step(41) == -1 and e.boost == 0                     # CPU saturated for 10 s: -1
+    assert e.step(60, can_grow=False) == 0
+    e2 = G.Elastic(target=85, hold=1)
+    e2.feed(0, {}, None)
+    e2.feed(5, {}, None)
+    assert e2.step(5) == 0                                       # no utilisation readings: never grows
+
+
+def test_cpu_meter_reads_proc_stat_and_fake(tmp_path, monkeypatch):
+    m = G.CpuMeter()
+    m.sample()
+    b = m.sample()
+    assert b is None or 0.0 <= b <= 1.0
+    f = tmp_path / "cpu"
+    f.write_text("40")
+    monkeypatch.setenv("WORLDKIT_FAKE_CPU", str(f))
+    assert G.CpuMeter().sample() == pytest.approx(0.4)
+
+
+def test_fake_elastic_runs_more_renders_than_cores_allow_when_gpu_idles(fake):
+    """4 cores / 2 per render = 2 renders by the static rule; the GPU stays at 0 % and the CPU at 40 %: the job adds
+    render slots and shots until every shot runs at once."""
+    prof = dict(G.PROFILES["L4"], cpu_cores=4)
+    cpu = fake.tmp / "cpu"
+    cpu.write_text("40")
+    shots = [{"id": f"S{i}"} for i in range(1, 6)]
+    r, calls = fake(shots, profile=prof, est={s["id"]: 3000 for s in shots}, frames=30,
+                    env_extra={"FAKE_FRAME_S": "0.15", "WORLDKIT_ADAPT_S": "0.4", "WORLDKIT_FAKE_CPU": str(cpu),
+                               "WORLDKIT_PROBE": "0"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "+1 render slot" in r.stdout
+    rs = renders(calls)
+    peak = max(sum(1 for a, b in rs if a <= t < b) for t, _ in rs)
+    assert peak > 2, r.stdout[-4000:]
+
+
+def test_fake_elastic_holds_when_cpu_saturated(fake):
+    prof = dict(G.PROFILES["L4"], cpu_cores=4)
+    cpu = fake.tmp / "cpu"
+    cpu.write_text("99")
+    shots = [{"id": f"S{i}"} for i in range(1, 5)]
+    r, calls = fake(shots, profile=prof, est={s["id"]: 3000 for s in shots}, frames=20,
+                    env_extra={"FAKE_FRAME_S": "0.1", "WORLDKIT_ADAPT_S": "0.3", "WORLDKIT_FAKE_CPU": str(cpu),
+                               "WORLDKIT_PROBE": "0"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "+1 render slot" not in r.stdout
+    rs = renders(calls)
+    assert max(sum(1 for a, b in rs if a <= t < b) for t, _ in rs) <= 2

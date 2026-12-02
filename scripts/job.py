@@ -390,7 +390,7 @@ def main():
 
     hw_profile = bool(os.environ.get("WORLDKIT_HW_PROFILE"))
     lanes = gplan["lanes"]
-    if lanes > 1:
+    if lanes > 1 or (not explicit_lanes and hw["gpus"] and len(cmds) > 1):   # elastic: may grow from 1
         # several shots at once: a shot starts when its renders fit next to the running ones (estimate + live VRAM);
         # a lighter shot further down the queue may go first; unknown shots are built first to learn their need
         rows = {r["id"]: r for r in gplan["shots"]}
@@ -401,6 +401,7 @@ def main():
         cpu_total = max(1, int(hw.get("cpu_cores", 1) // cpr))
         ram0 = hw.get("ram_free_mb", 0) - float(os.environ.get("WORLDKIT_RAM_RESERVE_GB", "4")) * 1024
         per_cli = os.environ.get("WORLDKIT_JOBS_PER_SHOT")
+        cpu_meter, elastic = gpuplan.CpuMeter(), gpuplan.Elastic()
         queue, running, built_skip, hot_seen, done_builds = list(range(len(cmds))), [], set(), set(), set()
         print(f"\n   up to {lanes} shots at once ({gplan['lanes_why']})", flush=True)
         while queue or running:
@@ -431,12 +432,22 @@ def main():
                 nneed, nwant = None, 1
             tasks.tick(now, live, baseline, {c: v - tasks.reserved().get(c, 0) for c, v in reserved.items()},
                        nneed, nwant, hot)
-            if not explicit_lanes and tasks.meter.mean_low(now) and running and len(running) >= lanes and \
-                    lanes < gpuplan.lanes_max(hw, len(cmds), None, cpu_bound=True) and len(queue) > 0:
-                lanes += 1                                   # GPU mostly idle: the CPU is the limit, add a shot
-                events.append(f"GPU under {tasks.meter.pct:.0f} % for {tasks.meter.hold:.0f} s with "
-                              f"{len(running)} shot(s): up to {lanes} shots at once (CPU-bound)")
-                print("   " + events[-1], flush=True)
+            if not explicit_lanes and hw["gpus"]:            # parallelism follows the GPU's live load
+                cpu_meter.sample()
+                elastic.feed(now, gpuplan.live_util(hw), cpu_meter.busy)
+                d = elastic.step(now, can_grow=bool(queue))
+                if d > 0:
+                    if queue and lanes < gpuplan.lanes_cap(len(cmds)):
+                        lanes += 1
+                    events.append(f"GPU under {elastic.target:.0f} % for {elastic.hold:g} s, CPU "
+                                  f"{100 * (cpu_meter.busy or 0):.0f} %: +1 render slot ({cpu_total + elastic.boost}"
+                                  f" in all), up to {lanes} shots at once")
+                    print("   " + events[-1], flush=True)
+                elif d < 0:
+                    lanes = max(gplan["lanes"], lanes - 1)
+                    events.append(f"CPU above {elastic.cpu_high:.0f} % for {elastic.hold:g} s: -1 render slot "
+                                  f"({cpu_total + elastic.boost} in all), up to {lanes} shots at once")
+                    print("   " + events[-1], flush=True)
             for sid in list(pending):                       # finished background builds
                 if pending[sid].poll() is not None:
                     if pending[sid].returncode != 0:
@@ -482,9 +493,10 @@ def main():
                         slots, block = [], True              # unknown and alone: it plans itself after its build
                     else:
                         fit = gpuplan.renders_alone(need, hw, rr)["renders"]
-                        want = ej or max(1, -(-fit // lanes))
+                        want = ej or max(1, -(-(fit + elastic.boost) // lanes))   # elastic slots go to new starts
                         slots = gpuplan.admit(need, want, hw, reserved, live, baseline, hot,
-                                              cpu_total - n_run, ram_left, rr, min_renders=ej or 1) if hw["gpus"] \
+                                              cpu_total + elastic.boost - n_run, ram_left, rr,
+                                              min_renders=ej or 1) if hw["gpus"] \
                             else []
                         block = False
                         if not slots:
