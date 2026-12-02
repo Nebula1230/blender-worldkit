@@ -18,6 +18,17 @@ VCSL = "sgossner/VCSL"
 _DARB = "Membranophones/Struck Membranophones/Darbuka/"
 _FRAME = "Membranophones/Struck Membranophones/Frame Drum/"
 
+STYLES_SOURCES = {   # sound library entries the sample-backed layers may use (`sfx.py fetch`; CC0 only)
+    "darbuka_strokes": {"github": {"repo": VCSL, "license": "CC0", "author": "Versilian Studios (VCSL)",
+                                   "paths": [f"{_DARB}Darbuka_{i}_hit_vl2_rr{r}.wav" for i in range(1, 6) for r in (1, 2)]}},
+    "frame_drum": {"github": {"repo": VCSL, "license": "CC0", "author": "Versilian Studios (VCSL)",
+                              "paths": [f"{_FRAME}HDrumL_Hit_v2_rr1_Sum.wav", f"{_FRAME}HDrumL_Hit_v2_rr2_Sum.wav",
+                                        f"{_FRAME}HDrumL_Hit_v3_rr1_Sum.wav", f"{_FRAME}HDrumS_Hit_v2_rr1_Sum.wav",
+                                        f"{_FRAME}HDrumL_HitMuted_v2_rr1_Sum.wav"]}},
+    "ney_rec": {"freesound": {"query": "ney flute", "max": 4}},
+    "oud_rec": {"freesound": {"query": "oud single note", "max": 6}},
+    "duduk_rec": {"freesound": {"query": "duduk note", "max": 4}}}
+
 STYLES = {
     "ancient_egypt": {
         "about": "Ancient-Egypt colour: arghul-like reed drone, ney taqsim in maqam, oud ostinato, darbuka and frame "
@@ -48,20 +59,52 @@ STYLES = {
                    "loudness": {"I": -24, "TP": -5, "LRA": 9}},
         # sound library entries the sample-backed layers may use (`sfx.py fetch` downloads them; CC0 only).
         # Without them (or offline) the layers synthesise their strokes: the score never depends on a download.
-        "sources": {
-            "darbuka_strokes": {"github": {"repo": VCSL, "license": "CC0", "author": "Versilian Studios (VCSL)",
-                                           "paths": [f"{_DARB}Darbuka_{i}_hit_vl2_rr{r}.wav"
-                                                     for i in range(1, 6) for r in (1, 2)]}},
-            "frame_drum": {"github": {"repo": VCSL, "license": "CC0", "author": "Versilian Studios (VCSL)",
-                                      "paths": [f"{_FRAME}HDrumL_Hit_v2_rr1_Sum.wav", f"{_FRAME}HDrumL_Hit_v2_rr2_Sum.wav",
-                                                f"{_FRAME}HDrumL_Hit_v3_rr1_Sum.wav", f"{_FRAME}HDrumS_Hit_v2_rr1_Sum.wav",
-                                                f"{_FRAME}HDrumL_HitMuted_v2_rr1_Sum.wav"]}},
-            "ney_rec": {"freesound": {"query": "ney flute", "max": 4}},
-            "oud_rec": {"freesound": {"query": "oud single note", "max": 6}}},
+        # sound library entries the sample-backed layers may use (`sfx.py fetch` downloads them; CC0 only).
+        # Without them (or offline) the layers synthesise their strokes: the score never depends on a download.
+        "sources": {k: v for k, v in STYLES_SOURCES.items() if k != "duduk_rec"},
         # prompt for the optional AI bed (post/musicgen.py, non-commercial projects only)
         "ai_bed": {"prompt": "ancient Egyptian ambient soundscape, slow ney flute, low reed drone, desert wind, "
                              "cinematic, sparse, no drums, no vocals", "negative": "vocals, drums, modern synth, beat",
                    "backend": "stable-audio", "seed": 1, "gain_db": -10},
+    },
+    "ancient_egypt_epic": {
+        "about": "Cinematic fantasy-Egyptian ambient: slow and majestic (76 BPM), Hijaz (Phrygian-dominant) colour, "
+                 "lush string pads and a soft choir 'aah' on modal chords (I - bII - I - bvii), harp arpeggios, a "
+                 "duduk lead with long expressive notes, deep cinematic low drums and frame drums, a warm hall.",
+        "bpm": 76, "seed": 5,
+        "maqam": {"tonic": 62, "name": "hijaz"},
+        # degrees of the maqam: Hijaz on D -> D major, E flat major, D major, C minor
+        "harmony": {"chords": [[0, 2, 4], [1, 3, 5], [0, 2, 4], [6, 8, 10]], "bars": 2},
+        "curves": {
+            "drone": [[0, 0.7], ["end-2.5", 0.5], ["end", 0.0]],
+            "strings": [[0, 0.8], ["end-2.5", 0.6], ["end", 0.0]],
+            "choir": [[0, 0.6], ["end-2.5", 0.4], ["end", 0.0]],
+            "harp": [[0, 0.6], ["end", 0.6]],
+            "lead": [[0, 1.0], ["end", 1.0]],
+            "taiko": [[0, 0.7], ["end", 0.7]],
+            "frame": [[0, 0.5], ["end", 0.5]]},
+        "layers": [
+            {"id": "drone", "type": "drone", "timbre": "arghul", "curve": "drone", "curve_scale": 1.0,
+             "rel": [[-24, 1.0], [-12, 0.25]], "level": 0.035},
+            {"id": "strings", "type": "strings", "curve": "strings", "octave": -1, "level": 0.28},
+            {"id": "choir", "type": "choir", "curve": "choir", "octave": 0, "vowel": "a", "level": 0.2},
+            {"id": "harp", "type": "harp", "curve": "harp", "pattern": [0, 1, 2, 3, 4, 5, 4, 3], "step": 0.5,
+             "level": 0.22},
+            {"id": "duduk", "type": "duduk", "curve": "lead", "mode": "taqsim", "level": 0.12, "voice_duck": 0.55},
+            {"id": "taiko", "type": "taiko", "curve": "taiko", "rhythm": "epic_half", "level": 0.4},
+            {"id": "frame_drum", "type": "frame_drum", "curve": "frame", "rhythm": "wahda", "level": 0.18,
+             "samples": {"sound": "frame_drum", "map": "auto"}},
+        ],
+        "master": {"peak": 0.8, "lowpass": 11000, "highpass": 30, "fade_out": 3.0,
+                   "reverb": {"hall": {"rt60": 2.4, "predelay": 0.025, "low": 1.15, "damp": 0.45}, "wet": 0.32},
+                   "loudness": {"I": -24, "TP": -5, "LRA": 10}},
+        "sources": {k: v for k, v in STYLES_SOURCES.items()},
+        "ai_bed": {"prompt": "slow, majestic cinematic fantasy ancient-Egyptian ambient, around 75 BPM, Hijaz / "
+                             "phrygian dominant scale, lush string ensemble pads, soft female choir 'aah', harp "
+                             "arpeggios, duduk lead with long expressive notes, deep cinematic low drums and frame "
+                             "drums, warm concert hall, no lyrics",
+                   "negative": "lyrics, singing words, pop beat, electronic synth, modern drum kit, distortion",
+                   "backend": "stable-audio", "seed": 3, "gain_db": -10},
     },
 }
 

@@ -387,3 +387,141 @@ def test_demos_render_standalone_from_a_reel_spec(tmp_path):
     assert os.path.getsize(made[0][1]) > 100000 and made[0][2].TONIC == 60
     assert not os.path.exists(S.o("credits_music.json")) and not os.path.exists(S.o("music_check.json"))
     assert os.path.exists(str(tmp_path / "demos" / "sistrum_hits_accents_roll.credits.json"))
+
+
+# ---------------------------------------------------------------------- cinematic (ancient_egypt_epic)
+def test_epic_rhythms():
+    sk = lambda n: [(b, s) for b, s, _ in mq.events(n)]
+    assert sk("epic") == [(0, "D"), (1.5, "k"), (2, "D"), (3, "D")]
+    assert mq.rhythm("epic_half")["beats"] == 8 and sk("heartbeat") == [(0, "D"), (0.5, "k")]
+
+
+def test_variant_selects_a_music_alternative(tmp_path):
+    import music
+    from reelspec import Spec
+    p = tmp_path / "reel.json"
+    p.write_text(json.dumps({"shots": [{"id": "a", "dur": 4}], "segments": [{"seg": "A", "span": [0, 4]}],
+                             "music": {"style": "ancient_egypt"},
+                             "music_alternatives": {"epic": {"style": "ancient_egypt_epic"}}}))
+    S = Spec(str(p))
+    m, out = music.variant_music(S, "epic")
+    assert m["style"] == "ancient_egypt_epic" and out.endswith("music_pad_epic.wav")
+    assert music.variant_music(S)[1].endswith("music_pad.wav")
+    with pytest.raises(SystemExit, match="no music_alternatives"):
+        music.variant_music(S, "nope")
+
+
+def test_epic_style_is_slow_hijaz_with_a_hall_and_an_epic_ai_prompt():
+    m = musicstyles.expand({"style": "ancient_egypt_epic"})
+    assert 70 <= m["bpm"] <= 80 and m["maqam"]["name"] == "hijaz"
+    assert {"strings", "choir", "harp", "duduk", "taiko"} <= {x["type"] for x in m["layers"]}
+    assert "hall" in m["master"]["reverb"] and "ir" not in m["master"]["reverb"]
+    assert "choir" in m["ai_bed"]["prompt"] and "Ramses" not in m["ai_bed"]["prompt"]
+
+
+@needs_np
+def test_duduk_and_harp_play_in_tune():
+    import musicinst as mi
+    sr = 48000
+    for note in (62.0, 63.0, 66.0, 69.0):
+        d = mi.duduk_phrase([(0.0, 2.0, note, None)], sr, np.random.default_rng(1))
+        h = mi.harp_note(mi.hz(note), 2.0, sr, np.random.default_rng(1))
+        for x in (d, h):
+            f = mi.estimate_f0(x, sr)
+            assert f and abs(1200 * np.log2(f / mi.hz(note))) < 8, (note, f)
+
+
+@needs_np
+@pytest.mark.parametrize("vowel,lo,hi", [("a", 700, 1000), ("o", 400, 700), ("u", 200, 450), ("e", 400, 700)])
+def test_choir_vowels_peak_at_their_first_formant(vowel, lo, hi):
+    import musicinst as mi
+    f0 = 220.0                                          # a soft female choir
+    tab = mi.vowel_table(f0, vowel)
+    spec = np.abs(np.fft.rfft(tab))                   # bin k = harmonic k
+    k = int(np.argmax(spec[1:40])) + 1
+    assert lo <= k * f0 <= hi
+
+
+@needs_np
+def test_pads_are_deterministic_and_taiko_is_the_darkest_drum():
+    import musicinst as mi
+    sr = 48000
+    for kind in ("strings", "choir"):
+        a = mi.pad_chord(kind, [50, 54, 57], 1.0, sr, np.random.default_rng(2))
+        b = mi.pad_chord(kind, [50, 54, 57], 1.0, sr, np.random.default_rng(2))
+        assert np.array_equal(a, b) and np.all(np.isfinite(a)) and np.abs(a).max() > 0.05
+    c = lambda k: mi.centroid(mi.drum_stroke(k, "D", sr, np.random.default_rng(0)), sr)
+    assert c("taiko") < c("darbuka") and c("taiko") < c("frame")
+
+
+@needs_np
+def test_hall_ir_is_warm_and_decays_at_its_rt60():
+    import musicinst as mi
+    sr = 48000
+    ir = mi.hall_ir(sr, rt60=2.0, seed=1)
+    x = ir[:, 0]
+    e = lambda a, b: 10 * np.log10((x[int(a * sr):int(b * sr)] ** 2).mean())
+    slope = (e(1.2, 1.4) - e(0.2, 0.4)) / 1.0          # dB per second of the tail
+    assert -45 < slope < -20                            # -60 dB / 2 s = -30 dB/s (lows ring longer)
+    X = np.abs(np.fft.rfft(x[int(0.8 * sr):]))
+    f = np.fft.rfftfreq(len(x) - int(0.8 * sr), 1 / sr)
+    assert X[(f > 100) & (f < 300)].mean() > 2 * X[(f > 5000) & (f < 9000)].mean()   # late tail is warm
+    assert not np.allclose(ir[:, 0], ir[:, 1])          # stereo, decorrelated
+
+
+@needs_np
+def test_modal_harmony_segments_and_pads_follow_it(tmp_path):
+    import music
+    tl = _tl(12.0)
+    M = {"bpm": 120, "maqam": "hijaz", "harmony": {"chords": [[0, 2, 4], [1, 3, 5]], "bars": 1,
+                                                   "changes": [["s2", [[3, 5, 7]]]]},
+         "silences": [["s1-0.3", "s1"]], "curves": {"c": [[0, 1], ["end", 1]]},
+         "layers": [{"type": "strings", "curve": "c", "voices": 2}, {"type": "harp", "curve": "c"}]}
+    S = _spec(tmp_path, tl, M)
+    sc = music.Score(S, tl, voice=False)
+    segs = sc.chords()
+    assert segs[0] == (0.0, 2.0, [0, 2, 4]) and segs[1] == (2.0, 4.0, [1, 3, 5])
+    assert segs[-1] == (8.0, 12.0, [3, 5, 7])           # a change restarts and holds its list
+    sc.run_layers()
+    w = sc.silence_window()
+    sr = sc.SR
+    y = (sc.L * w)
+    assert not np.any(y[int(3.7 * sr):int(4.0 * sr)])
+    rms = [np.sqrt((y[int(t * sr):int((t + 0.25) * sr)] ** 2).mean()) for t in np.arange(0.5, 3.5, 0.25)]
+    assert min(rms) > 0.1 * max(rms)                    # crossfaded chords: no hole at the chord change (2.0 s)
+    assert {"strings", "harp"} <= {e[0] for e in sc.events}
+
+
+@needs_np
+def test_curves_must_move_forward_in_time(tmp_path):
+    import music
+    tl = _tl(8.0)
+    S = _spec(tmp_path, tl, {"curves": {"c": [[0, 1], ["s1", 0.5], ["s0+1", 0.2]]}, "layers": []})
+    with pytest.raises(SystemExit, match="goes back in time"):
+        music.Score(S, tl, voice=False)
+
+
+@needs_np
+def test_drum_beat_scale_doubles_the_tempo(tmp_path):
+    import music
+    tl = _tl(8.0)
+    base = {"bpm": 60, "curves": {"c": [[0, 1], ["end", 1]]}}
+    counts = []
+    for bs in (1.0, 0.5):
+        S = _spec(tmp_path, tl, {**base, "layers": [{"type": "darbuka", "curve": "c", "ornaments": 0, "sync": None,
+                                                     "humanize": 0, "beat_scale": bs}]})
+        sc = music.Score(S, tl, voice=False)
+        counts.append(len(sc.drum_events({**music.LAYER["darbuka"], **sc.M["layers"][0]}, random.Random(1), 0, 8)))
+    assert counts[1] == 2 * counts[0]
+
+
+def test_library_add_skips_identical_reruns(tmp_path, monkeypatch):
+    import music
+    from worldkit import library as lib
+    monkeypatch.setattr(lib, "ROOT", str(tmp_path / "lib"))
+    f = tmp_path / "x.wav"
+    f.write_bytes(b"RIFF-one")
+    assert music.lib_add(lib, "sound", "t", str(f), licence="procedural")["version"] == 1
+    assert music.lib_add(lib, "sound", "t", str(f), licence="procedural")["version"] == 1   # same bytes: no copy
+    f.write_bytes(b"RIFF-two")
+    assert music.lib_add(lib, "sound", "t", str(f), licence="procedural")["version"] == 2

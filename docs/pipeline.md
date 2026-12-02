@@ -132,6 +132,11 @@ A score need not be chords. Modal layers play melodies in a **maqam** over a dro
 | `sistrum` | metal jingles: inharmonic partials, several impacts per shake | `hits: [[beat, level]]` per bar, `accents` (times or `"cuts"`), `rolls: [[from, to]]`, `roll_rate` |
 | `drone` + `timbre: "arghul"` | double-reed drone: buzzy wavetable with formants, two beating pipes, circular breathing | `rel: [[semitones from the tonic, weight]]`, `reed` |
 | `bed` | an audio file under the score, e.g. the AI bed (below) | `file` (`{out}` = OUT), `at`, `fade_in`/`fade_out`. The licence comes from `<file>.json`. A non-commercial file plays only with `WORLDKIT_ALLOW_NONCOMMERCIAL=1` |
+| `strings` | string section on the modal chords: warm band-limited saws, 5 detuned players with their own vibrato, chords crossfaded | `octave`, `bass` (root an octave below), `voices`, `detune`, `attack`, `release`, `xfade`; chords from `harmony` (or `chords` / `bars` / `changes` on the layer) |
+| `choir` | soft choir "aah": glottal source through vowel formants, 6 singers, breath | as strings + `vowel` a / o / u / e / i |
+| `harp` | arpeggios on the modal chords (Karplus-Strong, plucked mid-string, long ring). Under the voice every other note is dropped | `pattern` (chord-tone indices, continuing up an octave per chord length), `step` (beats), `ring`, `accent`, `thin_under_voice`, `sections` |
+| `duduk` | double-reed lead. Same phrase engine as the ney (taqsim / sustain / scale, sections). The reed buzz grows with the breath; long glides, wide delayed vibrato | as ney |
+| `taiko` | cinematic low drum: huge doum, soft don (k), rim click (T) | as darbuka; rhythms `epic`, `epic_half`, `heartbeat` (or any iqa') |
 
 - **Narration-aware** (from `OUT/voice_lines.json`: each line's real phrase times):
   - `voice_duck` (0–1) lowers a layer while the voice speaks, before the mix's side-chain duck.
@@ -143,14 +148,32 @@ A score need not be chords. Modal layers play melodies in a **maqam** over a dro
   - Otherwise the layer synthesises and prints why. The build never depends on a download.
   - The style's `sources` (VCSL darbuka / frame drum on GitHub; Freesound CC0 `ney flute` / `oud single note`, which need the Freesound key) are fetched by `sfx.py fetch` together with `sound.sources`.
 - **Credits**: every synthesised instrument, CC0 recording and bed is listed in `credits_music.json` → `SOUND_CREDITS.md`.
-- **Styles** (`musicstyles.STYLES`, data only): `ancient_egypt` = arghul drone, ney taqsim, oud riff, darbuka maqsum (VCSL CC0 strokes), frame drum wahda, sistrum, master low-pass 9 kHz, `ai_bed` prompt. A new period is a new entry.
+- **Styles** (`musicstyles.STYLES`, data only). A new period is a new entry.
+  - `ancient_egypt`: arghul drone, ney taqsim, oud riff, darbuka maqsum (VCSL CC0 strokes), frame drum wahda, sistrum, master low-pass 9 kHz, `ai_bed` prompt.
+  - `ancient_egypt_epic` (cinematic fantasy-Egyptian):
+    - 76 BPM, Hijaz (Phrygian-dominant);
+    - `harmony` I – bII – I – bvii in maqam degrees (`[[0,2,4],[1,3,5],[0,2,4],[6,8,10]]`, two bars each);
+    - strings, choir "aah", harp, duduk lead, taiko `epic_half`, frame drum, a soft arghul drone;
+    - a procedural warm hall (`reverb.hall`);
+    - an `ai_bed` prompt describing that style.
+- **Modal harmony** (`harmony`): `{"chords": [[degrees]...], "bars": 2, "changes": [[time, [[degrees]...]]]}`.
+  - Degrees are taken in the maqam playing at that moment, so one chord list works in any maqam.
+  - A change restarts its list, which is cycled every `bars` bars.
+  - Used by strings, choir and harp.
+- **`beat_scale`** on a drum or oud layer plays its rhythm faster or slower than the score: 0.625 at 76 BPM ≈ 122 BPM. A slow, majestic score can keep a driving middle section.
+- **Variants**: `"music_alternatives": {"epic": {...}}` in the spec, rendered with `music.py --variant epic`.
+  - Outputs: `OUT/music_pad_epic.wav`, `music_stems_epic/`, `music_pad_epic.check.json`, `music_pad_epic.credits.json`.
+  - The reel's own `music`, credits and check stay untouched. To adopt a variant, copy it into `music`.
+  - `musicgen.py --variant epic` makes its AI bed (`OUT/music_ai/bed_epic.wav`).
 - **Master**:
+  - `reverb: {"hall": {"rt60": 2.4, "predelay": 0.025, "low": 1.15, "damp": 0.45}, "wet": 0.3}` builds a warm concert-hall impulse response procedurally (`musicinst.hall_ir`): early reflections, then a stereo tail where the lows ring longer than the highs. Use it instead of a recorded `ir`.
+  - Curve keys must move forward in time. A key that goes back (e.g. a `.say` time crossing a shot start after the voice changed) stops the render with the curve's name.
   - Two-pass loudnorm (`master.two_pass`, default on). Single-pass dynamic mode missed the −24 LUFS target by 1–2 LU on a 72 s score.
   - `silences` are also gated after the reverb (per sample, before loudnorm), so a pre-line silence stays silent instead of carrying the reverb tail.
   - Both change the output of older specs slightly. Their layers themselves stay bit-identical (`tests/fixtures/music_legacy.json`).
 - **Commands**:
   - `music.py --stems` writes each layer alone to `OUT/music_stems/`. `--library` saves them as `music_layer/<reel>_<layer>` units.
-  - `music.py demos [--library]` → `OUT/music_demos/`: scales of every maqam, ney taqsim / sustain, oud riff / tremolo, darbuka rhythms (synthesised and recorded), frame drum, sistrum, arghul, the style ensemble. `--library` adds `music_layer/demo_*` units and synthesised one-shots as `sound/*_synth` units.
+  - `music.py demos [--library] [--only a,b]` → `OUT/music_demos/`: scales of every maqam, ney taqsim / sustain, oud riff / tremolo, darbuka rhythms (synthesised and recorded), frame drum, sistrum, arghul, duduk, harp, strings, choir, taiko, and both style ensembles. Library adds are skipped when the bytes are unchanged. `--library` adds `music_layer/demo_*` units and synthesised one-shots as `sound/*_synth` units.
 - **Check** (printed after every render, `OUT/music_check.json`; `music.py check` alone):
   - integrated loudness against the target, true and sample peak, duration against the timeline;
   - RMS inside each silence (must be < −50 dBFS);

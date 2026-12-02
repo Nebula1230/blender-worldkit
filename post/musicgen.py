@@ -6,6 +6,7 @@ length, mixed by music.py *under* the structural layers (drone, ney, drums...) a
                                        [--prompt "..."] [--seconds S] [--seed N] [--out OUT/music_ai/bed.wav]
     python3 post/musicgen.py task --spec reel.json [--repo PATH] [--task-spec ../reel.json]   job.py gpu_tasks entry
     python3 post/musicgen.py plan --spec reel.json                  what would run (no GPU, no model)
+    --variant NAME   the prompt of music_alternatives[NAME] -> OUT/music_ai/bed_NAME.wav
 
 Prompt, negative prompt, backend and seed come from the spec's music "ai_bed" (or its style's), the length from
 OUT/timeline.json. Long reels are generated in overlapping chunks (Stable Audio Open: up to 47 s, MusicGen: 30 s)
@@ -80,7 +81,8 @@ json.dump({"sr": sr}, open(a["out"] + ".sr.json", "w"))
 
 
 def settings(S, args):
-    M = musicstyles.expand(S.d.get("music") or {})
+    v = getattr(args, "variant", None)
+    M = musicstyles.expand(((S.d.get("music_alternatives") or {}).get(v) if v else S.d.get("music")) or {})
     b = {**DEFAULT, **(M.get("ai_bed") or {})}
     for k in ("prompt", "negative", "backend", "seed"):
         if getattr(args, k, None) is not None:
@@ -116,12 +118,12 @@ def join(parts, overlap_s, sr, total):
     return out[:, :int(total * sr)]
 
 
-def gpu_task(spec_path, backend="stable-audio", repo=None, task_id="music_ai_bed"):
+def gpu_task(spec_path, backend="stable-audio", repo=None, task_id=None, variant=None):
     """A job.py gpu_tasks entry: the bed is generated while the shots render (idle-GPU windows)."""
     repo = repo or '"${WORLDKIT_REPO:-%s}"' % REPO
     cmd = (f"WORLDKIT_ALLOW_NONCOMMERCIAL=1 python3 {repo}/post/musicgen.py --spec {shlex.quote(spec_path)} "
-           f"--backend {backend}")
-    return {"id": task_id, "cmd": cmd, "vram_gb": BACKENDS[backend]["vram_gb"], "priority": 2,
+           f"--backend {backend}" + (f" --variant {variant}" if variant else ""))
+    return {"id": task_id or ("music_ai_bed" + (f"_{variant}" if variant else "")), "cmd": cmd, "vram_gb": BACKENDS[backend]["vram_gb"], "priority": 2,
             "env": {"WORLDKIT_ALLOW_NONCOMMERCIAL": "1"}}
 
 
@@ -178,17 +180,18 @@ def main():
     ap.add_argument("--negative")
     ap.add_argument("--seed", type=int)
     ap.add_argument("--seconds", type=float, help="default: the reel's length (OUT/timeline.json)")
-    ap.add_argument("--out", help="default OUT/music_ai/bed.wav")
+    ap.add_argument("--out", help="default OUT/music_ai/bed.wav (bed_<variant>.wav with --variant)")
+    ap.add_argument("--variant", help="use music_alternatives[VARIANT] (its ai_bed / style prompt)")
     ap.add_argument("--repo", help="task: the engine path on the GPU machine")
     ap.add_argument("--task-spec", help="task: the spec path as the GPU job sees it (e.g. ../reel.json)")
     a = ap.parse_args()
     S = Spec(a.spec)
     b = settings(S, a)
     if a.cmd == "task":
-        print(json.dumps(gpu_task(a.task_spec or S.path, b["backend"], a.repo), indent=1))
+        print(json.dumps(gpu_task(a.task_spec or S.path, b["backend"], a.repo, variant=a.variant), indent=1))
         return 0
     seconds = a.seconds or S.timeline()["total"]
-    out = os.path.abspath(a.out or S.o("music_ai", "bed.wav"))
+    out = os.path.abspath(a.out or S.o("music_ai", f"bed_{a.variant}.wav" if a.variant else "bed.wav"))
     if a.cmd == "plan":
         return generate(S, b, seconds, out, dry_run=True)
     if os.environ.get("WORLDKIT_ALLOW_NONCOMMERCIAL", "0") != "1":

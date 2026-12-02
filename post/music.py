@@ -5,6 +5,8 @@ oud, darbuka, frame drum, sistrum, reed drone), CC0 recordings when the sound li
     music.py [render] [--spec reel.json] [--out OUT/music_pad.wav] [--keep-dry] [--stems] [--library]
     music.py demos    [--spec reel.json] [--out OUT/music_demos] [--library]   one short file per instrument / rhythm
     music.py check    [--spec reel.json]                                       loudness, peaks, silences, voice room
+    --variant NAME    any command on the spec's "music_alternatives": {NAME: {...}} instead of "music"
+                      (-> OUT/music_pad_NAME.wav, OUT/music_stems_NAME/; the reel's credits stay untouched)
 
 Reads OUT/timeline.json (run `reelcut.py timeline` first) and OUT/voice_lines.json when present (the narration's
 real phrase times: layers with "voice_duck" play softer under the voice, fills and ornaments go in its gaps). Every
@@ -20,9 +22,12 @@ Needs numpy: if this Python lacks it, re-runs itself with $REEL_PYTHON / spec to
   "curves": {"pad": [[0, 0.5], ["quarry", 0.8], ...]}, named gain curves, linear between keys
   "silences": [["land-0.35", "land+0.02"]],            hard silences (notes and strokes skipped, output muted)
   "silence_fade": 0.05,
+  "harmony": {"chords": [[0, 2, 4], [1, 3, 5]], "bars": 2, "changes": [["white", [[0, 2, 4]]]]},  modal chords (degrees)
   "layers": [{"type": "pad" | "drone" | "arp" | "bass" | "ticks" | "hit" | "shimmer" | "riser" | "sample"
-                      | "ney" | "oud" | "darbuka" | "frame_drum" | "sistrum" | "bed", "id": ..., ...}],  in order
+                      | "ney" | "oud" | "darbuka" | "frame_drum" | "sistrum" | "bed"
+                      | "strings" | "choir" | "harp" | "duduk" | "taiko", "id": ..., ...}],  in order
   "master": {"peak": 0.8, "lowpass": 4200, "highpass": 40, "reverb": {"ir": "...wav", "wet": 0.45},
+             (or "reverb": {"hall": {"rt60": 2.4, "predelay": 0.025}, "wet": 0.3}: a warm hall built procedurally)
              "fade_out": 2.5, "loudness": {"I": -24, "TP": -5, "LRA": 9}},
   "ai_bed": {"prompt": "...", "backend": "stable-audio"}   input of post/musicgen.py (GPU, non-commercial only)
 }
@@ -55,7 +60,11 @@ _MELODIC = {"from": None, "to": None, "sections": None, "maqam": None, "octave":
 _DRUM = {"from": None, "to": None, "rhythm": "maqsum", "patterns": [], "ornaments": 0.2, "grid": 0.5,
          "fills": None, "fill_beats": 1.0, "fill_kind": "roll", "fill_level": 0.9, "fills_in_gaps": True,
          "accents": None, "accent_level": 1.35, "sync": "cuts", "humanize": 0.006, "gain_jitter": 0.12,
-         "pan": 0.5, "spread": 0.08, "variants": 6, "voice_duck": 1.0, "min_gain": 0.01, "samples": None}
+         "pan": 0.5, "spread": 0.08, "variants": 6, "voice_duck": 1.0, "min_gain": 0.01, "samples": None,
+         "beat_scale": 1.0}
+_PAD = {"from": None, "to": None, "octave": -1, "chords": None, "bars": None, "changes": None, "maqam": None,
+        "attack": 1.5, "release": 1.8, "xfade": 1.2, "voices": 5, "detune": 9.0, "voice_duck": 1.0, "pan": 0.5,
+        "bass": False}
 
 LAYER = {
     "pad": {"curve": "pad", "level": 0.045, "partials": 6, "rolloff": 1.3, "xfade": 1.0,
@@ -101,6 +110,22 @@ LAYER = {
     "sistrum": {"curve": "sistrum", "from": None, "to": None, "hits": [], "accents": None, "accent_level": 1.3,
                 "rolls": [], "roll_rate": 11.0, "level": 0.07, "pan": 0.6, "spread": 0.2, "variants": 8,
                 "pitch_jitter": 0.6, "voice_duck": 1.0, "min_gain": 0.01, "samples": None},
+    # ---- cinematic layers (style "ancient_egypt_epic"). The modal harmony is the score's "harmony":
+    # {"chords": [[maqam degrees]...], "bars": 2, "changes": [[time, [[degrees]...]]]} (a layer may give its own).
+    # strings / choir: sustained ensembles on the chords (crossfaded), choir "vowel" a|o|u|e|i
+    "strings": {**_PAD, "curve": "strings", "level": 0.22, "bass": True},
+    "choir": {**_PAD, "curve": "choir", "octave": 0, "level": 0.16, "vowel": "a", "voices": 6, "detune": 12.0,
+              "attack": 2.0},
+    # harp: arpeggios on the chord: pattern = indices into the chord's tones, continuing up by octaves
+    "harp": {"curve": "harp", "from": None, "to": None, "sections": None, "pattern": [0, 1, 2, 3, 4, 5, 4, 3],
+             "step": 0.5, "octave": 0, "ring": 3.0, "level": 0.22, "accent": 1.25, "thin_under_voice": True,
+             "voice_duck": 0.8, "pan": [0.3, 0.75], "chords": None, "bars": None, "changes": None, "maqam": None,
+             "min_gain": 0.01},
+    # duduk: double-reed lead (same phrase engine as the ney: taqsim / sustain / scale, sections, maqam)
+    "duduk": {**_MELODIC, "curve": "lead", "mode": "taqsim", "octave": 0, "lo": -3, "hi": 7, "level": 0.12,
+              "density": 0.7, "rest": [1.0, 2.4], "timbre": {}},
+    # taiko: cinematic low drum on "epic" / "epic_half" / "heartbeat" (or any iqa')
+    "taiko": {**_DRUM, "curve": "taiko", "rhythm": "epic_half", "level": 0.5, "ornaments": 0.0},
     # bed: an audio file mixed under the layers (e.g. post/musicgen.py's AI bed). Its <file>.json sidecar gives the
     # licence; a non-commercial one plays only with WORLDKIT_ALLOW_NONCOMMERCIAL=1. "{out}" = the spec's out dir
     "bed": {"file": None, "at": 0, "curve": None, "level": 0.5, "fade_in": 1.0, "fade_out": 2.0, "voice_duck": 1.0,
@@ -150,12 +175,21 @@ class Score:
         self.E = self.at(end["at"]) if end else self.TOTAL
         self.END = self.chord(end["chord"]) if end else None
         self.SIL = [(self.at(a), self.at(b)) for a, b in M.get("silences", [])]
-        self.curves = {k: self.curve(v) for k, v in M.get("curves", {}).items()}
+        self.curves = {}
+        for k, v in M.get("curves", {}).items():          # keys must stay in time order (np.interp would not say)
+            xs = [float(self.at(a)) for a, _ in v]
+            bad = [(v[i][0], v[i + 1][0]) for i in range(len(xs) - 1) if xs[i + 1] < xs[i] - 1e-9]
+            if bad:
+                sys.exit(f"music: curve {k!r} goes back in time at {bad[0][0]!r} -> {bad[0][1]!r} "
+                         f"({xs[[a for a, _ in v].index(bad[0][0])]:.2f} s > "
+                         f"{xs[[a for a, _ in v].index(bad[0][1])]:.2f} s): reorder its keys")
+            self.curves[k] = self.curve(v)
         self.lib = None
         self.use_voice = voice
         self._speech, self._spk = None, None
         self.credits = {}                                 # instrument -> credit row (synthesised voices, beds)
         self.events = []                                  # (layer, time, kind) of placed notes/strokes: check()
+        self.variant = None                               # "music_alternatives" key rendered (None = "music")
 
     @staticmethod
     def chord(c):
@@ -593,11 +627,19 @@ class Score:
 
     def ney(self, p, idx=0):
         """Breathy reed flute in the maqam: taqsim phrases, sustained notes or a scale walk, per section."""
+        self.lead(p, idx, "ney")
+
+    def duduk(self, p, idx=0):
+        """Double-reed lead (duduk family): long expressive notes, reed buzz growing with the breath."""
+        self.lead(p, idx, "duduk")
+
+    def lead(self, p, idx, voice):
         import musicinst as mi
         rng = np.random.default_rng([self.seed, 2000 + idx])
         prng = random.Random(self.seed * 1000 + idx)
         g = self.gain(p["curve"]) * self.duck(p)
-        bank = self.sampled_bank(p, "ney")
+        bank = self.sampled_bank(p, voice)
+        synth = mi.ney_phrase if voice == "ney" else mi.duduk_phrase
         for sec in (p.get("sections") or [{}]):
             q = {**p, **sec}
             a, b = self.window(q)
@@ -612,17 +654,17 @@ class Score:
                     m = self.note_midi(q, n["deg"], n["t"], prev)
                     prev = n["deg"]
                     seq.append((n["t"] - t0, n["dur"], m, n["orn"]))
-                    self.events.append(("ney", n["t"], "orn" if n["orn"] else "note"))
+                    self.events.append((voice, n["t"], "orn" if n["orn"] else "note"))
                 if bank:
                     sig = mi.sampled_phrase(bank, seq, self.SR)
                 else:
-                    sig = mi.ney_phrase(seq, self.SR, rng, **(q.get("timbre") or {}))
+                    sig = synth(seq, self.SR, rng, **(q.get("timbre") or {}))
                 i = int(t0 * self.SR)
                 gg = g[i:i + len(sig)] if not np.isscalar(g) else g
                 gl = np.concatenate([gg, np.full(len(sig) - len(gg), gg[-1] if len(gg) else 0)]) if len(gg) < len(sig) else gg
                 self.put(sig * gl * q["level"], t0, q["pan"])
         if not bank:                                      # recordings are credited from the library's sidecars
-            self.credit("ney (synthesised)")
+            self.credit(f"{voice} (synthesised)")
 
     def oud(self, p, idx=0):
         """Plucked oud (double course, Karplus-Strong, wooden body): a riff on a rhythm or phrases, tremolo."""
@@ -683,11 +725,13 @@ class Score:
         """[(time, stroke, velocity, kind)] of a drum layer: cycles of its rhythm(s) on the bar grid (restarted at
         each cut with sync "cuts"), ka ornaments growing with the curve, fills before `fills`, `accents`."""
         g = self.gain(p["curve"])
+        B = self.BEAT * p.get("beat_scale", 1.0)          # beat_scale 0.5: the rhythm at double tempo
+        BAR = 4 * B
         pats = sorted([(a, p["rhythm"])] + [(float(self.at(x)), nm) for x, nm in (p.get("patterns") or [])])
         for _, nm in pats:
             maqam.rhythm(nm)
         pat_at = lambda x: [nm for t, nm in pats if t <= x + 1e-9][-1] if any(t <= x + 1e-9 for t, _ in pats) else pats[0][1]
-        anchors = {self.T0 + np.floor((a - self.T0) / self.BAR) * self.BAR}
+        anchors = {self.T0 + np.floor((a - self.T0) / BAR) * BAR}
         anchors |= {t for t, _ in pats if a <= t < b}
         if p.get("sync") == "cuts":
             anchors |= {t for t in self.times("cuts") if a <= t < b}
@@ -695,36 +739,36 @@ class Score:
         ev = []
         for s0, s1 in zip(anchors[:-1], anchors[1:]):
             nm = pat_at(max(s0, a))
-            cyc = maqam.rhythm(nm)["beats"] * self.BEAT
+            cyc = maqam.rhythm(nm)["beats"] * B
             k = 0
             while s0 + k * cyc < s1 - 1e-9:
                 c0 = s0 + k * cyc
                 orn = p["ornaments"] * min(1.0, self.g_at(g, max(c0, a)) / 0.8)
                 for bt, st, v in maqam.events(nm, orn, p["grid"], prng):
-                    x = c0 + bt * self.BEAT
+                    x = c0 + bt * B
                     if max(a, s0) - 1e-9 <= x < min(b, s1) - 1e-9:
                         ev.append([x, st, v, "cycle"])
                 k += 1
         if p.get("fills") == "gaps":                      # fills inside the narration's gaps: answering the voice
             for g0, g1 in self.gaps(p.get("gap_min", 0.35)):
                 w0, w1 = max(a, g0 + 0.04), min(b, g1 - 0.04)
-                beats = np.floor((w1 - w0) / self.BEAT * 4) / 4
+                beats = np.floor((w1 - w0) / B * 4) / 4
                 if beats < 0.5:
                     continue
-                F = w0 + beats * self.BEAT
+                F = w0 + beats * B
                 ev = [e for e in ev if not (w0 - 1e-6 <= e[0] < F + 0.02)]
-                ev += [[w0 + bb * self.BEAT, st, v * p["fill_level"], "fill"] for bb, st, v in
+                ev += [[w0 + bb * B, st, v * p["fill_level"], "fill"] for bb, st, v in
                        maqam.fill(float(beats), p["fill_kind"], prng)]
         for F in self.times(p.get("fills")) if p.get("fills") != "gaps" else []:
             if not (a < F <= b):
                 continue
-            fb = p["fill_beats"] * self.BEAT
+            fb = p["fill_beats"] * B
             room = (not self.use_voice or not p["fills_in_gaps"]
                     or all(self.quiet(x, 0.05) for x in np.linspace(F - fb, F - 0.02, 8)))
             beats = p["fill_beats"] if room else 0.5       # under the voice: a two-note pickup only
-            w0 = F - beats * self.BEAT
+            w0 = F - beats * B
             ev = [e for e in ev if not (w0 - 1e-6 <= e[0] < F - 1e-6)]
-            ev += [[w0 + bb * self.BEAT, st, v * p["fill_level"], "fill" if room else "pickup"] for bb, st, v in
+            ev += [[w0 + bb * B, st, v * p["fill_level"], "fill" if room else "pickup"] for bb, st, v in
                    maqam.fill(beats, p["fill_kind"] if room else "roll", prng)]
         for x in self.times(p.get("accents")):
             if a - 1e-6 <= x <= b:
@@ -765,6 +809,106 @@ class Score:
     def frame_drum(self, p, idx=0):
         """Bendir / tar frame drum: deep doums with snare buzz, usually a sparse pulse (wahda)."""
         self.drums(p, idx, "frame")
+
+    def taiko(self, p, idx=0):
+        """Cinematic low drum (taiko-like): huge doums, soft dons, rim clicks, on epic patterns."""
+        self.drums(p, idx, "taiko")
+
+    # ------------------------------------------------------------------ cinematic layers (modal harmony)
+    def chords(self, p=None):
+        """[(from, to, [maqam degrees])] of the modal harmony: the score's "harmony" (or the layer's chords / bars /
+        changes); each change restarts its chord list, cycled every `bars` bars."""
+        p = p or {}
+        H = dict(self.M.get("harmony") or {})
+        for k in ("chords", "bars", "changes"):
+            if p.get(k):
+                H[k] = p[k]
+        span = H.get("bars", 2) * self.BAR
+        ch = sorted([(0.0, H.get("chords") or [[0, 2, 4]])] + [(float(self.at(t)), c) for t, c in H.get("changes", [])],
+                    key=lambda x: x[0])
+        segs = []
+        for i, (c0, cl) in enumerate(ch):
+            c1 = ch[i + 1][0] if i + 1 < len(ch) else self.TOTAL
+            k, x = 0, c0
+            while x < c1 - 1e-6:
+                y = min(c1, x + span)
+                d = list(cl[k % len(cl)])
+                if segs and segs[-1][2] == d and abs(segs[-1][1] - x) < 1e-6:
+                    segs[-1][1] = y
+                else:
+                    segs.append([x, y, d])
+                k, x = k + 1, y
+        return [tuple(x) for x in segs]
+
+    def pad_layer(self, p, idx, kind):
+        import musicinst as mi
+        rng = np.random.default_rng([self.seed, 2000 + idx])
+        g = self.gain(p["curve"]) * self.duck(p)
+        a, b = self.window(p)
+        buf = np.zeros(self.N)
+        xf = p["xfade"]
+        first = True
+        for x0, x1, degs in self.chords(p):
+            x0, x1 = max(x0, a), min(x1, b)
+            if x1 <= x0 + 1e-6:
+                continue
+            name = p.get("maqam") or self.maqam_at((x0 + x1) / 2)
+            base = self.TONIC + 12 * p["octave"]
+            notes = [maqam.midi(name, base, d) for d in degs]
+            if p.get("bass"):
+                notes.append(maqam.midi(name, base - 12, degs[0]))
+            att = p["attack"] if first else xf
+            start = x0 if first else x0 - xf / 2
+            sig = mi.pad_chord(kind, notes, (x1 - start) - (0 if x1 >= b else xf / 2), self.SR, rng, attack=att,
+                               release=p["release"] if x1 >= b else xf, vowel=p.get("vowel", "a"),
+                               voices=p["voices"], detune=p["detune"])
+            self.put(sig, start, 0.5, buf=buf)
+            self.events.append((kind, x0, "chord"))
+            first = False
+        buf *= g * p["level"]
+        self.L += buf * np.sqrt(1 - p["pan"])
+        self.R += buf * np.sqrt(p["pan"])
+        self.credit(f"{kind} (synthesised)")
+
+    def strings(self, p, idx=0):
+        """String-section pad on the modal chords (detuned warm saws, section vibrato, slow attacks)."""
+        self.pad_layer(p, idx, "strings")
+
+    def choir(self, p, idx=0):
+        """Soft choir 'aah' pad on the modal chords (glottal source through vowel formants, breath)."""
+        self.pad_layer(p, idx, "choir")
+
+    def harp(self, p, idx=0):
+        """Harp arpeggios on the modal chords; under the voice only every other note (thinner)."""
+        import musicinst as mi
+        rng = np.random.default_rng([self.seed, 2000 + idx])
+        g = self.gain(p["curve"]) * self.duck(p)
+        segs = self.chords(p)
+        for sec in (p.get("sections") or [{}]):
+            q = {**p, **sec}
+            a, b = self.window(q)
+            step = self.BEAT * q["step"]
+            k = int(np.ceil((a - self.T0) / step - 1e-9))
+            pat = q["pattern"]
+            while self.T0 + k * step < b:
+                x = self.T0 + k * step
+                k += 1
+                gx = self.g_at(g, x)
+                if self.silent(x) or gx < q["min_gain"]:
+                    continue
+                if q["thin_under_voice"] and self.use_voice and not self.quiet(x, 0.0) and (k - 1) % 2:
+                    continue
+                degs = next((d for s0, s1, d in segs if s0 <= x < s1), segs[-1][2])
+                i = pat[(k - 1) % len(pat)]
+                deg = degs[i % len(degs)] + 7 * (i // len(degs))
+                name = q.get("maqam") or self.maqam_at(x)
+                m = maqam.midi(name, self.TONIC + 12 * q["octave"], deg)
+                vel = q["accent"] if (k - 1) % len(pat) == 0 else 1.0
+                sig = mi.harp_note(hz(m), q["ring"], self.SR, rng) * gx * q["level"] * vel
+                lo, hi = q["pan"]
+                self.put(sig, x, lo + (hi - lo) * min(1.0, (i % (2 * len(degs))) / max(1, 2 * len(degs) - 1)))
+                self.events.append(("harp", x, "note"))
+        self.credit("harp (synthesised)")
 
     def sistrum(self, p, idx=0):
         """Metal jingles: hits per bar, accents (e.g. on cuts) and shimmering rolls."""
@@ -910,14 +1054,21 @@ class Score:
         fade = f"afade=t=out:st={TOTAL - ms['fade_out']}:d={ms['fade_out']}"
         inputs = ["-i", raw]
         rv = ms.get("reverb")
+        ir = None
+        if rv and rv.get("hall") is not None:             # a warm hall built procedurally (no recorded IR)
+            import musicinst as mi
+            ir = os.path.splitext(out)[0] + "_hall_ir.wav"
+            write_wav(ir, mi.hall_ir(SR, **rv["hall"]), SR)
+        elif rv and rv.get("ir"):
+            ir = self.S.rel(rv["ir"])
 
         def graph(lnorm):
-            if rv and rv.get("ir"):
+            if ir:
                 return (f"[0:a]{filt},asplit[d][w];[w][1:a]afir=dry=10:wet=10,volume={rv.get('wet', 0.45)}[r];"
                         f"[d][r]amix=inputs=2:normalize=0{gate},{fade},{lnorm},atrim=0:{TOTAL}[m]")
             return f"[0:a]{filt}{gate},{fade},{lnorm},atrim=0:{TOTAL}[m]"
-        if rv and rv.get("ir"):
-            inputs += ["-i", self.S.rel(rv["ir"])]
+        if ir:
+            inputs += ["-i", ir]
         ln = f"loudnorm=I={Ld['I']}:TP={Ld['TP']}:LRA={Ld['LRA']}"
         if ms.get("two_pass", True):
             # two-pass loudnorm: measure, then one linear gain (single-pass dynamic mode misses the target on a
@@ -932,8 +1083,10 @@ class Score:
                         "-ar", str(SR), out], check=True)
         if not keep_dry:
             os.remove(raw)
+        if ir and rv.get("hall") is not None and os.path.exists(ir):
+            os.remove(ir)
         if st is not None:
-            d = os.path.join(os.path.dirname(out), "music_stems")
+            d = os.path.join(os.path.dirname(out), "music_stems" + (f"_{self.variant}" if self.variant else ""))
             os.makedirs(d, exist_ok=True)
             paths = {}
             for k, (l, r) in st.items():
@@ -971,7 +1124,7 @@ class Score:
             lic = "CC0" if snd in used else "procedural"
             if spec["type"] == "bed":
                 lic = next((c["license"] for c in self.credits.values() if c["sound"].startswith("bed:")), "unknown")
-            name = re.sub(r"[^\w\-]+", "_", f"{self.S.name}_{k[3:]}")
+            name = re.sub(r"[^\w\-]+", "_", f"{self.S.name}_{self.variant + '_' if self.variant else ''}{k[3:]}")
             it = lib.add("music_layer", name, files=[path], licence=lic,
                          tags=[t for t in ("music", spec["type"], self.M.get("style"), spec.get("maqam")) if t],
                          source={"code": "post/music.py", "spec": self.S.path, "seed": self.seed, "layer_index": idx},
@@ -1036,6 +1189,9 @@ def write_wav(path, x, sr):
 
 
 # ---------------------------------------------------------------------- demos (one per instrument / rhythm)
+_EPIC_DEMO_MASTER = {"lowpass": 12000, "fade_out": 1.5, "reverb": {"hall": {"rt60": 2.4, "predelay": 0.025}, "wet": 0.32},
+                     "loudness": {"I": -18, "TP": -2, "LRA": 11}}
+_EPIC_DEMO_HARMONY = {"chords": [[0, 2, 4], [1, 3, 5], [0, 2, 4], [6, 8, 10]], "bars": 1}
 DEMOS = [
     # name, seconds, layers (curves "demo" = flat 1), music overrides
     ("maqamat_scales", 44, [{"type": "ney", "mode": "scale", "level": 0.2, "curve": "demo", "sections": [
@@ -1058,6 +1214,18 @@ DEMOS = [
     ("arghul_drone_hijaz", 10, [{"type": "drone", "timbre": "arghul", "rel": [[-24, 1.0], [-17, 0.4]], "level": 0.2,
                                  "curve": "demo", "curve_scale": 1.0}], {}),
     ("ensemble_ancient_egypt", 24, None, {"style": "ancient_egypt"}),
+    # cinematic voices (style ancient_egypt_epic), with the procedural warm hall
+    ("duduk_taqsim_hijaz", 18, [{"type": "duduk", "mode": "taqsim", "maqam": "hijaz", "level": 0.2, "curve": "demo"}],
+     {"bpm": 76, "master": _EPIC_DEMO_MASTER}),
+    ("harp_arpeggios_hijaz", 14, [{"type": "harp", "curve": "demo", "level": 0.3, "voice_duck": 1.0}],
+     {"bpm": 76, "harmony": _EPIC_DEMO_HARMONY, "master": _EPIC_DEMO_MASTER}),
+    ("strings_pad_hijaz", 16, [{"type": "strings", "curve": "demo", "level": 0.3}],
+     {"bpm": 76, "harmony": _EPIC_DEMO_HARMONY, "master": _EPIC_DEMO_MASTER}),
+    ("choir_aah_hijaz", 16, [{"type": "choir", "curve": "demo", "level": 0.3}],
+     {"bpm": 76, "harmony": _EPIC_DEMO_HARMONY, "master": _EPIC_DEMO_MASTER}),
+    ("taiko_epic", 12, [{"type": "taiko", "rhythm": "epic", "curve": "demo", "accents": [10.5]}],
+     {"bpm": 76, "master": _EPIC_DEMO_MASTER}),
+    ("ensemble_ancient_egypt_epic", 30, None, {"style": "ancient_egypt_epic", "master": _EPIC_DEMO_MASTER}),
 ]
 
 
@@ -1092,12 +1260,26 @@ def demos(S, out_dir, library=False, only=None):
         from worldkit import library as lib
         for name, path, sc in made:
             recorded = bool(sc.lib and sc.lib.used)
-            it = lib.add("music_layer", f"demo_{name}", files=[path], licence="CC0" if recorded else "procedural",
-                         tags=["music", "demo", "maqam"] + [l["type"] for l in sc.M.get("layers", [])],
-                         source={"code": "post/music.py demos", "seed": sc.seed}, params={"music": sc.M})
-            print(f"music: library {it.id}@{it['version']}")
+            lib_add(lib, "music_layer", f"demo_{name}", path, licence="CC0" if recorded else "procedural",
+                    tags=["music", "demo", "maqam"] + [l["type"] for l in sc.M.get("layers", [])],
+                    source={"code": "post/music.py demos", "seed": sc.seed}, params={"music": sc.M})
         one_shots(out_dir, lib)
     return made
+
+
+def lib_add(lib, kind, name, path, **meta):
+    """library.add unless the latest version of kind/name already holds the same bytes (re-runs add no copies)."""
+    import hashlib
+    sha = lambda f: hashlib.sha1(open(f, "rb").read()).hexdigest()
+    if lib.exists(f"{kind}/{name}"):
+        it = lib.get(f"{kind}/{name}")
+        old = it.path(os.path.basename(path))
+        if os.path.exists(old) and sha(old) == sha(path):
+            print(f"music: library {it.id}@{it['version']} unchanged")
+            return it
+    it = lib.add(kind, name, files=[path], **meta)
+    print(f"music: library {it.id}@{it['version']}")
+    return it
 
 
 def one_shots(out_dir, lib):
@@ -1110,15 +1292,33 @@ def one_shots(out_dir, lib):
               for s, nm in (("D", "doum"), ("T", "tek"))]
     units += [("sistrum_shake_synth", lambda r: mi.sistrum_shake(sr, r)),
               ("oud_pluck_D3_synth", lambda r: mi.oud_note(hz(50), 1.2, sr, r)),
-              ("ney_note_D5_synth", lambda r: mi.ney_phrase([(0.0, 2.0, 74.0, None)], sr, r))]
+              ("ney_note_D5_synth", lambda r: mi.ney_phrase([(0.0, 2.0, 74.0, None)], sr, r)),
+              ("duduk_note_D4_synth", lambda r: mi.duduk_phrase([(0.0, 2.5, 62.0, None)], sr, r)),
+              ("harp_pluck_A4_synth", lambda r: mi.harp_note(hz(69), 3.0, sr, r)),
+              ("taiko_doum_synth", lambda r: mi.drum_stroke("taiko", "D", sr, r)),
+              ("taiko_rim_synth", lambda r: mi.drum_stroke("taiko", "T", sr, r)),
+              ("strings_chord_Dmaj_synth", lambda r: mi.pad_chord("strings", [50, 54, 57], 3.0, sr, r)),
+              ("choir_aah_Dmaj_synth", lambda r: mi.pad_chord("choir", [62, 66, 69], 3.0, sr, r)),
+              ("hall_ir_warm_2s4", lambda r: mi.hall_ir(sr, rt60=2.4, predelay=0.025))]
     d = os.path.join(out_dir, "one_shots")
     os.makedirs(d, exist_ok=True)
     for name, fn in units:
         p = os.path.join(d, f"{name}.wav")
         write_wav(p, fn(np.random.default_rng(1)) * 0.8, sr)
-        it = lib.add("sound", name, files=[p], licence="procedural", tags=["music", "synth", name.split("_")[0]],
-                     source={"code": "post/musicinst.py", "seed": 1})
-        print(f"music: library {it.id}@{it['version']}")
+        lib_add(lib, "sound", name, p, licence="procedural", tags=["music", "synth", name.split("_")[0]],
+                source={"code": "post/musicinst.py", "seed": 1})
+
+
+def variant_music(S, variant=None):
+    """(music section, default output) for the spec's "music" or one of its "music_alternatives"."""
+    if variant:
+        alts = S.d.get("music_alternatives") or {}
+        if variant not in alts:
+            sys.exit(f"music: no music_alternatives[{variant!r}] in the spec (have: {', '.join(alts) or 'none'})")
+        return alts[variant], S.o(f"music_pad_{variant}.wav")
+    if "music" not in S.d:
+        sys.exit("spec has no \"music\" section")
+    return S.d["music"], S.o("music_pad.wav")
 
 
 def main():
@@ -1130,6 +1330,7 @@ def main():
     ap.add_argument("--stems", action="store_true", help="also write each layer alone to OUT/music_stems/")
     ap.add_argument("--library", action="store_true", help="save the stems (demos: demos + one-shots) as library units")
     ap.add_argument("--only", help="demos: comma-separated demo names")
+    ap.add_argument("--variant", help="render music_alternatives[VARIANT] instead of music (-> music_pad_VARIANT.wav)")
     a = ap.parse_args()
     S = Spec(a.spec)
     if np is None:
@@ -1141,12 +1342,16 @@ def main():
     if a.cmd == "demos":
         demos(S, os.path.abspath(a.out or S.o("music_demos")), a.library, a.only.split(",") if a.only else None)
         return 0
-    if "music" not in S.d:
-        sys.exit("spec has no \"music\" section")
-    sc = Score(S, S.timeline())
-    out = os.path.abspath(a.out or S.o("music_pad.wav"))
+    music, out = variant_music(S, a.variant)
+    sc = Score(S, S.timeline(), music=music)
+    sc.variant = a.variant
+    out = os.path.abspath(a.out or out)
     if a.cmd == "render":
-        sc.render(out, a.keep_dry, a.stems, a.library)
+        sc.render(out, a.keep_dry, a.stems, a.library, credits=not a.variant)
+        if a.variant:                                     # an alternative keeps its credits beside it
+            json.dump(list(sc.credits.values()) + [{"sound": k, **f} for k, v in (sc.lib.used.items() if sc.lib else [])
+                                                   for f in v], open(os.path.splitext(out)[0] + ".credits.json", "w"),
+                      indent=1)
     else:
         sc.run_layers()
     return 0 if sc.check(out, S.fps) else 1
