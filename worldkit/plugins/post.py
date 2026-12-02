@@ -123,12 +123,13 @@ _music("sample", "Recorded CC0 samples as hits, re-pitched notes or loops (sound
 _MEL = {"from": P(T, None), "to": P(T, None), "sections": P("list", None), "maqam": P("str", None),
         "mode": P("str", None), "octave": P("int", None), "lo": P("int", None), "hi": P("int", None),
         "density": P("float", None), "rest": P("list", None), "ornaments": P("float", None), "in_gaps": P("bool", None),
-        "voice_duck": P("float", None), "pan": P("float", None), "samples": P("dict", None)}
+        "voice_duck": P("float", None), "pan": P("float", None), "samples": P("dict", None),
+        "beat_scale": P("float", None)}
 _DRM = {"from": P(T, None), "to": P(T, None), "rhythm": P("str", None), "patterns": P("list", None),
         "ornaments": P("float", None), "fills": P("any", None), "fill_beats": P("float", None),
         "fill_kind": P("str", None, choices=("roll", "triplet", "doum_run")), "fills_in_gaps": P("bool", None),
         "accents": P("any", None), "sync": P("any", None), "humanize": P("float", None), "voice_duck": P("float", None),
-        "samples": P("dict", None), "pan": P("float", None), "spread": P("float", None)}
+        "samples": P("dict", None), "pan": P("float", None), "spread": P("float", None), "beat_scale": P("float", None)}
 _music("ney", "Ney (breathy reed flute) in a maqam: taqsim phrases, sustained notes, or a scale walk; per section.",
        {**_MEL, "timbre": P("dict", None)}, {"mode": "taqsim", "maqam": "bayati", "from": "B", "to": "C"})
 _music("oud", "Oud (Karplus-Strong double course, wooden body): a riff on an iqa' or taqsim-like phrases, tremolo.",
@@ -146,3 +147,22 @@ _music("bed", "An audio file under the score (e.g. post/musicgen.py's AI bed); i
        {"file": P("str", None), "at": P(T, None), "fade_in": P("float", None), "fade_out": P("float", None),
         "voice_duck": P("float", None), "required": P("bool", None)},
        {"file": "{out}/music_ai/bed.wav", "level": 0.25}, licence="per file (sidecar); AI beds non-commercial")
+
+# cinematic layers (style "ancient_egypt_epic"): modal chords from music "harmony" (maqam degrees)
+_PADP = {"from": P(T, None), "to": P(T, None), "octave": P("int", None), "chords": P("list", None),
+         "bars": P("number", None), "changes": P("list", None), "maqam": P("str", None), "attack": P("float", None),
+         "release": P("float", None), "xfade": P("float", None), "voices": P("int", None), "detune": P("float", None),
+         "voice_duck": P("float", None), "bass": P("bool", None)}
+_music("strings", "String-section pad on the modal chords (detuned warm saws, section vibrato).", _PADP,
+       {"octave": -1, "level": 0.22})
+_music("choir", "Soft choir pad on the modal chords (glottal source through vowel formants a/o/u/e/i).",
+       {**_PADP, "vowel": P("str", None, choices=("a", "o", "u", "e", "i"))}, {"vowel": "a", "level": 0.16})
+_music("harp", "Harp arpeggios on the modal chords (pattern of chord-tone indices, continuing up by octaves).",
+       {"from": P(T, None), "to": P(T, None), "sections": P("list", None), "pattern": P("list", None),
+        "step": P("float", None), "octave": P("int", None), "ring": P("float", None), "chords": P("list", None),
+        "thin_under_voice": P("bool", None), "voice_duck": P("float", None), "maqam": P("str", None)},
+       {"pattern": [0, 1, 2, 3, 4, 5, 4, 3], "step": 0.5})
+_music("duduk", "Duduk-like double-reed lead in a maqam: long expressive notes, reed buzz growing with the breath.",
+       {**_MEL, "timbre": P("dict", None)}, {"mode": "taqsim", "maqam": "hijaz"})
+_music("taiko", "Cinematic low drum (taiko-like) on epic patterns (epic, epic_half, heartbeat or any iqa').",
+       _DRM, {"rhythm": "epic_half", "accents": ["G"]})

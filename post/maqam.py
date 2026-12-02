@@ -89,6 +89,10 @@ IQAAT = {
     "wahda": {"beats": 4, "strokes": [[0, "D"], [2, "T"]]},                                      # sparse pulse
     "malfuf": {"beats": 2, "strokes": [[0, "D"], [0.75, "T"], [1.5, "T"]]},                      # fast 2/4
     "pulse": {"beats": 4, "strokes": [[0, "D"]]},                                                # one doum per bar
+    # cinematic low-drum patterns (taiko-like ensembles in film scores)
+    "epic": {"beats": 4, "strokes": [[0, "D"], [1.5, "k"], [2, "D"], [3, "D"]]},
+    "epic_half": {"beats": 8, "strokes": [[0, "D"], [3, "k"], [4, "D"], [6, "D"], [7, "k"]]},
+    "heartbeat": {"beats": 4, "strokes": [[0, "D"], [0.5, "k"]]},
 }
 VEL = {"D": 1.0, "T": 0.8, "k": 0.42, "S": 0.9}
 
