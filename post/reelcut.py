@@ -243,7 +243,12 @@ class Cut:
         def kk(text, speed, o):
             ep = o.get("ellipsis_pause", V.get("ellipsis_pause"))     # per line, else the voice default
             parts = [p for p in re.split(r"\s*(?:\.\.\.|…)\s*", text) if p.strip()] if ep else [text]
-            words = o.get("emphasis") or []
+            if len(parts) > 1 and min(len(p.split()) for p in parts) < 2:
+                parts = [text]                 # a one-word fragment alone sounds clipped: keep the line whole
+            # emphasis never splits a phrase: separate TTS calls per piece lose the sentence's intonation and the
+            # line sounds read word by word. A phrase ("..."-separated part) is always synthesised in one call;
+            # "emphasis" words only drive captions/overlay highlights. The old split read is opt-in, short lines only.
+            words = (o.get("emphasis") or []) if V.get("emphasis_mode") == "split" else []
             out, sr = [], 24000
             self.phrases = []                  # [(start s, end s, text)] of the "..."-separated parts, for captions
             for q, part in enumerate(parts):
