@@ -147,6 +147,9 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
         if quality in GPU_CLEAN:
             clamp, min_spp = GPU_CLEAN[quality]
             c.sample_clamp_indirect = clamp
+            # direct light too: sun and sky glints on glossy water/metal at low sample counts leave isolated bright
+            # (blue-sky) pixels that OIDN keeps; a high direct clamp only trims those outliers
+            c.sample_clamp_direct = max(8.0, clamp * 3.0)
             c.adaptive_min_samples = min(min_spp, cy_samples)
             if hasattr(c, "denoising_prefilter"):
                 c.denoising_prefilter = "ACCURATE"

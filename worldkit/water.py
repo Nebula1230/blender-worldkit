@@ -212,7 +212,9 @@ def _shade_group():
                              [("BSDF", "NodeSocketShader")])
     foam = b.clamp01(i["Foam"])
     far = b.clamp01(b.div(i["Dist"], i["FadeDist"]))
-    rough = b.mix_f(far, 0.035, 0.11)                       # unresolved ripples far away become roughness
+    # near: 0.06, not a mirror: below ~0.05 the sun/sky glints on the ripples become single-pixel sparkles (blue
+    # speckles at preview sample counts); far: unresolved ripples become roughness
+    rough = b.mix_f(far, 0.06, 0.11)
     rough = b.mix_f(foam, rough, 0.6)
     col = b.mix_col(b.clamp01(i["Shallow"]), i["Body"], i["ShallowCol"])
     col = b.mix_col(foam, col, i["FoamCol"])
