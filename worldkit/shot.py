@@ -15,6 +15,8 @@ The project (a module or any object) provides:
 and optional hooks, each called as hook(ctx) when present (ctx.seg, ctx.quality, ctx.cfg, ctx.keys, ctx.scene):
     setup            libraries, kits, crowds (before the shot function)
     after_shot       dressing that needs the whole shot (camps, flocks, fixes)
+    CONFIG[seg] keys read here: sky (mood), light (sequence light: mood/asset, el, irradiance, exposure),
+    palette ((palette, rules) for worldkit.lookdev), frame_window, clip_start/end, scatter, dust, handheld...
     camera           replaces the default camera stage (camera.rig if none, camera.animate, exposure)
     after_camera     hero focus and screen tracks (worldkit.hero), anything that needs the animated camera
     ground           terrain, ground planes, moving things onto it
@@ -96,11 +98,16 @@ def run(project, quality, args):
     else:
         ctx.keys = out
     _hook(ctx, "after_shot")
-    if ctx.cfg.get("sky"):                                  # a photographed sky lights the shot
+    # light continuity: a sequence's shots share one light (cfg["light"]: mood or asset, sun elevation and
+    # irradiance, exposure); each shot keeps only its sun azimuth (the art direction of its framing)
+    light = ctx.cfg.get("light") or {}
+    if ctx.cfg.get("sky") or light.get("mood") or light.get("asset"):  # a photographed sky lights the shot
         try:
             from . import sky
-            info = sky.apply(ctx.scene, mood=ctx.cfg["sky"])
-            ctx.log(f"sky {info['asset']} (sun {info['sun_az']:.0f} deg az, {info['sun_el']:.0f} deg el)")
+            info = sky.apply(ctx.scene, mood=light.get("mood") or ctx.cfg.get("sky") or "golden_hour",
+                             asset=light.get("asset"), sun_el=light.get("el"), sun_irradiance=light.get("irradiance"))
+            ctx.log(f"sky {info['asset']} (sun {info['sun_az']:.0f} deg az, {info['sun_el']:.0f} deg el)"
+                    + (f", light '{light.get('name', 'sequence')}'" if light else ""))
         except Exception as e:
             ctx.log(f"sky skipped ({type(e).__name__}: {e})")
     if _hook_fn(project, "camera"):
@@ -132,7 +139,24 @@ def run(project, quality, args):
     finish.render_preset(sc, quality, motion_blur=ctx.cfg.get("motion_blur", True),
                          displacement=ctx.cfg.get("displacement", True))
     sc.view_settings.look, sc.view_settings.exposure = look, exposure
+    if "exposure" in light:                                 # the sequence's exposure; a keyed ramp keeps its shape
+        ad = sc.animation_data
+        fc = ad.action.fcurves.find("view_settings.exposure") if ad and ad.action else None
+        if fc and fc.keyframe_points:
+            d = light["exposure"] - fc.keyframe_points[0].co[1]
+            for kp in fc.keyframe_points:
+                kp.co[1] += d
+                kp.handle_left[1] += d
+                kp.handle_right[1] += d
+        sc.view_settings.exposure = light["exposure"]
     _hook(ctx, "preset")
     _hook(ctx, "atmosphere")
+    pal = ctx.cfg.get("palette")                            # colour continuity: materials -> one palette albedo
+    if pal:
+        try:
+            from . import lookdev
+            lookdev.calibrate_scene(pal[0], pal[1], log=ctx.log)
+        except Exception as e:
+            ctx.log(f"palette skipped ({type(e).__name__}: {e})")
     ctx.log(f"ready: frames {sc.frame_start}-{sc.frame_end}")
     return sc

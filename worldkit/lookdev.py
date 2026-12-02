@@ -1,0 +1,283 @@
+"""Colour continuity at the source: every material of a class (sand, a stone, mudbrick...) is calibrated to one
+palette albedo, whatever code made it, whatever texture it uses and whichever shot builds it. Without this the
+same stone is created in several places with slightly different tints and textures and drifts shot to shot.
+
+    from worldkit import lookdev
+    PALETTE = {"sand": {"linear": (0.38, 0.30, 0.21)}, "limestone": "#b8a88e"}   # albedo: linear, or sRGB hex/0..1
+    RULES = [("sand", ["plateau*", "sand*", "terrain_blend*"]), ("limestone", ["core_stone*", "crow_stone*"])]
+    rows = lookdev.calibrate_scene(PALETTE, RULES)                             # -> [(material, key, measured, gain)]
+    print(lookdev.report(rows))
+
+How: the mean albedo of a material's Base Color is estimated by evaluating its node graph on mean values (image
+textures: the mean of a 64x64 copy, linearised; Mix / Hue-Saturation / Bright-Contrast / Gamma / Invert / RGB /
+Color Ramp nodes; noise and attribute factors at their typical value). A "wk_palette" multiply node is inserted
+before Base Color with the per-channel gain target / measured (clamped), so the texture's detail is kept and only
+its mean colour moves. Re-running updates that node (idempotent). Materials whose graph cannot be evaluated are
+listed and left alone. No render, deterministic.
+"""
+import fnmatch
+
+import bpy
+
+NODE = "wk_palette"
+_IMG_MEAN = {}
+
+
+def srgb_to_linear(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def colour(v):
+    """'#rrggbb', (r, g, b) in 0..1 or 0..255 (sRGB), or {"linear": (r, g, b)} (albedo) -> linear (r, g, b)."""
+    if isinstance(v, dict):
+        return tuple(float(x) for x in v["linear"][:3])
+    if isinstance(v, str):
+        v = v.lstrip("#")
+        v = tuple(int(v[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    elif max(v[:3]) > 1.0:
+        v = tuple(x / 255.0 for x in v[:3])
+    return tuple(srgb_to_linear(x) for x in v[:3])
+
+
+def _image_mean(img):
+    key = (img.filepath, img.colorspace_settings.name)
+    if key in _IMG_MEAN:
+        return _IMG_MEAN[key]
+    out = None
+    try:
+        path = bpy.path.abspath(img.filepath) if img.filepath else None
+        cp = bpy.data.images.load(path, check_existing=False) if path else img.copy()
+        cp.colorspace_settings.name = img.colorspace_settings.name
+        if cp.size[0] > 64 or cp.size[1] > 64:
+            cp.scale(64, 64)
+        px = list(cp.pixels[:])
+        n = len(px) // 4
+        if n:
+            s = [sum(px[c::4]) / n for c in range(3)]
+            if not cp.is_float and cp.colorspace_settings.name.lower().startswith("srgb"):
+                s = [srgb_to_linear(x) for x in s]
+            out = tuple(s)
+        bpy.data.images.remove(cp)
+    except Exception as e:                                       # missing file, packed image...
+        print(f"[lookdev] image {img.name}: no mean ({type(e).__name__})", flush=True)
+    _IMG_MEAN[key] = out
+    return out
+
+
+def _lerp(a, b, t):
+    return tuple(x + (y - x) * t for x, y in zip(a, b))
+
+
+def _lum(c):
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+
+def _val(sock, seen):
+    """Mean scalar of a socket (linked or not)."""
+    if not sock.is_linked:
+        v = sock.default_value
+        try:
+            return float(v)
+        except TypeError:
+            return _lum(tuple(v)[:3])
+    c = _eval(sock.links[0].from_socket, seen)
+    if c is None:                     # a mask or coordinate-driven factor: its typical value (deterministic, so the
+        return 0.5                    # same graph measures the same in every shot, which is what continuity needs)
+    return c if isinstance(c, float) else _lum(c)
+
+
+def _col(sock, seen):
+    """Mean colour of a socket (linked or not)."""
+    if not sock.is_linked:
+        v = sock.default_value
+        try:
+            return tuple(v)[:3]
+        except TypeError:
+            return (float(v),) * 3
+    c = _eval(sock.links[0].from_socket, seen)
+    if c is None:
+        return None
+    return (c,) * 3 if isinstance(c, float) else c
+
+
+def _mix(blend, fac, a, b):
+    if blend == "MULTIPLY":
+        return tuple(x * (1 - fac + fac * y) for x, y in zip(a, b))
+    if blend == "ADD":
+        return tuple(x + fac * y for x, y in zip(a, b))
+    if blend == "SUBTRACT":
+        return tuple(x - fac * y for x, y in zip(a, b))
+    if blend == "SCREEN":
+        return tuple(1 - (1 - x) * (1 - fac * y) for x, y in zip(a, b))
+    if blend == "DARKEN":
+        return _lerp(a, tuple(min(x, y) for x, y in zip(a, b)), fac)
+    if blend == "LIGHTEN":
+        return _lerp(a, tuple(max(x, y) for x, y in zip(a, b)), fac)
+    if blend == "OVERLAY":
+        return _lerp(a, tuple(2 * x * y if x < 0.5 else 1 - 2 * (1 - x) * (1 - y) for x, y in zip(a, b)), fac)
+    return _lerp(a, b, fac)                                       # MIX and the rest
+
+
+def _eval(out, seen):
+    """Mean value of a node output: a colour tuple, a float, or None (cannot evaluate)."""
+    n = out.node
+    key = (n.name, out.identifier)
+    if key in seen:
+        return seen[key]
+    seen[key] = None                                              # cycles: unknown
+    t = n.bl_idname
+    r = None
+    if t == "ShaderNodeTexImage":
+        m = _image_mean(n.image) if n.image else None
+        r = m if out.name == "Color" else (1.0 if out.name == "Alpha" else None)
+    elif t == "ShaderNodeRGB":
+        r = tuple(out.default_value)[:3]
+    elif t == "ShaderNodeValue":
+        r = float(out.default_value)
+    elif t in ("ShaderNodeMix", "ShaderNodeMixRGB"):
+        if t == "ShaderNodeMix" and n.data_type != "RGBA":
+            fac = _val(n.inputs[0], seen)
+            a, b = _val(n.inputs[2], seen), _val(n.inputs[3], seen)
+            r = None if None in (fac, a, b) else a + (b - a) * fac
+        else:
+            if t == "ShaderNodeMix":
+                fs, a_s, b_s = n.inputs[0], n.inputs[6], n.inputs[7]
+            else:
+                fs, a_s, b_s = n.inputs[0], n.inputs[1], n.inputs[2]
+            fac, a, b = _val(fs, seen), _col(a_s, seen), _col(b_s, seen)
+            if None not in (fac, a, b):
+                r = _mix(n.blend_type, max(0.0, min(1.0, fac)), a, b)
+    elif t == "ShaderNodeHueSaturation":
+        c, sat, val, fac = _col(n.inputs["Color"], seen), _val(n.inputs["Saturation"], seen), \
+            _val(n.inputs["Value"], seen), _val(n.inputs["Fac"], seen)
+        if None not in (c, sat, val, fac):
+            y = _lum(c)
+            adj = tuple(max(0.0, (y + (x - y) * sat) * val) for x in c)
+            r = _lerp(c, adj, fac)
+    elif t == "ShaderNodeBrightContrast":
+        c, br, co = _col(n.inputs["Color"], seen), _val(n.inputs["Bright"], seen), _val(n.inputs["Contrast"], seen)
+        if None not in (c, br, co):
+            a = 1.0 + co
+            r = tuple(max(0.0, a * x + br - co * 0.5) for x in c)
+    elif t == "ShaderNodeGamma":
+        c, g = _col(n.inputs["Color"], seen), _val(n.inputs["Gamma"], seen)
+        if None not in (c, g):
+            r = tuple(max(0.0, x) ** g for x in c)
+    elif t == "ShaderNodeInvert":
+        c, fac = _col(n.inputs["Color"], seen), _val(n.inputs["Fac"], seen)
+        if None not in (c, fac):
+            r = _lerp(c, tuple(1 - x for x in c), fac)
+    elif t == "ShaderNodeValToRGB":
+        f = _val(n.inputs["Fac"], seen)
+        if f is not None:
+            col = n.color_ramp.evaluate(max(0.0, min(1.0, f)))
+            r = tuple(col)[:3] if out.name == "Color" else float(col[3])
+    elif t == "ShaderNodeRGBCurve":
+        r = _col(n.inputs["Color"], seen)                         # curves: identity on the mean
+    elif t == "ShaderNodeMath":
+        a, b = _val(n.inputs[0], seen), _val(n.inputs[1], seen)
+        op = n.operation
+        if None not in (a, b):
+            r = {"MULTIPLY": a * b, "ADD": a + b, "SUBTRACT": a - b, "DIVIDE": a / b if b else a,
+                 "POWER": abs(a) ** b, "MINIMUM": min(a, b), "MAXIMUM": max(a, b), "ABSOLUTE": abs(a),
+                 "GREATER_THAN": float(a > b), "LESS_THAN": float(a < b)}.get(op, a)
+            if op == "COMPARE":
+                eps = _val(n.inputs[2], seen)
+                r = float(abs(a - b) <= (eps or 0.0))
+            if n.use_clamp:
+                r = max(0.0, min(1.0, r))
+    elif t == "ShaderNodeMapRange" and getattr(n, "data_type", "FLOAT") == "FLOAT":
+        v, a0, a1, b0, b1 = (_val(n.inputs[i], seen) for i in range(5))
+        u = 0.0 if a1 == a0 else (v - a0) / (a1 - a0)
+        if n.clamp:
+            u = max(0.0, min(1.0, u))
+        r = b0 + (b1 - b0) * u
+    elif t in ("ShaderNodeTexNoise", "ShaderNodeTexMusgrave", "ShaderNodeTexVoronoi", "ShaderNodeTexWave",
+               "ShaderNodeTexMagic", "ShaderNodeTexGradient", "ShaderNodeTexChecker", "ShaderNodeTexBrick"):
+        r = 0.5 if out.type == "VALUE" else (0.5, 0.5, 0.5)       # procedural masks: their typical mean
+    elif t == "ShaderNodeObjectInfo" and out.name == "Random":
+        r = 0.5                                                   # uniform per instance: its mean
+    elif t in ("ShaderNodeAttribute", "ShaderNodeObjectInfo", "ShaderNodeVertexColor"):
+        r = 1.0 if out.type == "VALUE" else (1.0, 1.0, 1.0)       # per-face shade around 1: neutral
+    elif t == "ShaderNodeSeparateColor" or t == "ShaderNodeSeparateRGB":
+        c = _col(n.inputs[0], seen)
+        if c is not None:
+            r = c[["Red", "Green", "Blue", "R", "G", "B"].index(out.name) % 3] if out.name in (
+                "Red", "Green", "Blue", "R", "G", "B") else _lum(c)
+    elif t in ("ShaderNodeCombineColor", "ShaderNodeCombineRGB", "ShaderNodeCombineXYZ"):
+        v = [_val(s, seen) for s in n.inputs[:3]]
+        r = None if None in v else tuple(v)
+    elif t == "NodeReroute":
+        r = _eval(n.inputs[0].links[0].from_socket, seen) if n.inputs[0].is_linked else None
+    seen[key] = r
+    return r
+
+
+def _base_socket(m):
+    if not m or not m.use_nodes or not m.node_tree:
+        return None, None
+    b = next((n for n in m.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+    return (b, b.inputs["Base Color"]) if b else (None, None)
+
+
+def mean_albedo(m):
+    """Mean linear albedo of material `m` before any palette node, or None when it cannot be evaluated."""
+    b, sock = _base_socket(m)
+    if sock is None:
+        return None
+    if sock.is_linked and sock.links[0].from_node.name == NODE:
+        sock = sock.links[0].from_node.inputs[6]
+    c = _col(sock, {})
+    return c if c is None else tuple(max(1e-4, x) for x in c)
+
+
+def calibrate(m, target, strength=1.0, max_gain=4.0):
+    """Move material `m`'s mean albedo to `target` (linear rgb). Returns (measured, gain) or None."""
+    meas = mean_albedo(m)
+    b, sock = _base_socket(m)
+    if meas is None or sock is None:
+        return None
+    gain = tuple(min(max_gain, max(1.0 / max_gain, (t / x) ** strength)) for t, x in zip(target, meas))
+    nt = m.node_tree
+    node = nt.nodes.get(NODE)
+    if node is None:
+        node = nt.nodes.new("ShaderNodeMix")
+        node.name = node.label = NODE
+        node.data_type = "RGBA"
+        node.blend_type = "MULTIPLY"
+        node.inputs[0].default_value = 1.0
+        if sock.is_linked:
+            nt.links.new(sock.links[0].from_socket, node.inputs[6])
+        else:
+            node.inputs[6].default_value = (*tuple(sock.default_value)[:3], 1.0)
+        nt.links.new(node.outputs[2], sock)
+    node.inputs[7].default_value = (*gain, 1.0)
+    return meas, gain
+
+
+def calibrate_scene(palette, rules, strength=1.0, materials=None, log=print):
+    """Calibrate every material whose name matches a rule (first match wins; Blender's .001 copies included).
+    palette: {key: colour}; rules: [(key, [glob, ...])]. Returns [(material, key, measured, gain | None)]."""
+    pal = {k: colour(v) for k, v in palette.items()}
+    rows = []
+    for m in (materials or bpy.data.materials):
+        base = m.name.split(".")[0] if m.name[-4:-3] == "." and m.name[-3:].isdigit() else m.name
+        key = next((k for k, globs in rules if any(fnmatch.fnmatch(base, g) for g in globs)), None)
+        if key is None or key not in pal:
+            continue
+        res = calibrate(m, pal[key], strength)
+        rows.append((m.name, key, res[0] if res else None, res[1] if res else None))
+    n_ok = sum(1 for r in rows if r[3])
+    if log:
+        log(f"lookdev: {n_ok}/{len(rows)} materials calibrated to the palette"
+            + (f"; not evaluable: {', '.join(r[0] for r in rows if not r[3])}" if n_ok < len(rows) else ""))
+    return rows
+
+
+def report(rows):
+    """Markdown table of calibrate_scene rows."""
+    L = ["| Material | Palette | Measured (lin) | Gain |", "|---|---|---|---|"]
+    for name, key, meas, gain in rows:
+        f = (lambda c: "-" if c is None else "(" + ", ".join(f"{x:.3f}" for x in c) + ")")
+        L.append(f"| {name} | {key} | {f(meas)} | {f(gain)} |")
+    return "\n".join(L)
