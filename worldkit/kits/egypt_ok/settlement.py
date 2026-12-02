@@ -173,16 +173,32 @@ def town(cx, cy, rows=6, cols=7, seed=0, smoke=None, house=None):
                 jar(f"jar{r}{c}", (x - w / 2 - 0.6, y - d / 2 - 0.6, 0), rnd.uniform(0.9, 1.3))
 
 
-def galleries(x0, y, rnd, n=6, pitch=6.3, w=4.8, d=34.0, h=3.3, spread=1.8, shell=None):
-    """n long galleries (barracks) side by side from x0, centred on y; jars and baskets by each door (south)."""
+def galleries(x0, y, rnd, n=6, pitch=6.3, w=4.8, d=34.0, h=3.3, spread=1.8, shell=None, hatch_every=6.5):
+    """n long galleries (barracks) side by side from x0, centred on y; jars and baskets by each door (south).
+    Their long roofs are used like any roof (camps.roof: clutter by area, sun shelters) and lit by roof hatches
+    every `hatch_every` m: from the air a bare 34 m roof plate in its parapet read as a tennis court (preview
+    audit DEFG-42)."""
+    from ... import camps
+    _, K = props()
+    dark = bpy.data.materials.get("doorway") or emission("doorway", (0.0, 0.0, 0.0), 0.0)
     for i in range(n):
         x = x0 + i * pitch
         (shell or house_shell)(f"gallery{i}", x, y, w, d, h, rnd)
-        _, K = props()
         for _ in range(5):
             s = rnd.uniform(0.9, 1.3)
             TOWN_PROPS.append((x + rnd.uniform(-spread, spread), y - d / 2 - rnd.uniform(0.5, 2.0), 0.0, 0, 0, rnd.uniform(0, 6.28), s, s, s,
                                rnd.choice(K["jar"] + K["basket"])))
+        TOWN_PROPS.extend(camps.roof((x - w / 2, x + w / 2, y - d / 2, y + d / 2), h + 0.25, rnd, K))
+        if hatch_every:
+            bm = bmesh.new()
+            k = int(d // hatch_every)
+            for j in range(k):
+                yh = y - d / 2 + (j + 0.5) * d / k + rnd.uniform(-0.6, 0.6)
+                add_box(bm, x - 0.45, x + 0.45, yh - 0.6, yh + 0.6, h + 0.25, h + 0.27)
+            if bm.faces:
+                mesh_obj(f"gallery{i}_hatches", bm, dark)
+            else:
+                bm.free()
 
 
 def scatter_town_props(name):

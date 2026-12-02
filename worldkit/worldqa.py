@@ -22,6 +22,9 @@ Checks:
   wet_brighter         'wet' materials brighter than 0.3 linear albedo (wet ground is darker than dry)
   clone_grid           12+ identical pieces (size, material, heading) on a rigid grid with equal gaps (copy-paste)
   on_water             props, debris or plants (instances) standing on open water, away from the banks
+  ground_decal         a flat open mesh sheet laid on the ground with its own material (a road, a mud patch, a
+                       camp floor as a decal mesh): hard edges, its own tiled texture, floating over or buried in
+                       the relief; paint it into the ground material instead (terrain.add_tracks, blend masks)
 """
 import fnmatch
 import math
@@ -377,8 +380,56 @@ def on_water(scene, add, inset=3.0, classes=("props", "vegetation", None, "other
             "scatter with the water (biome.water_rects / a water-free emitter)")
 
 
+DECAL_SKIP = ("*_bank", "*_wetbank", "*_wake", "*_reeds", "fields*")
+
+
+def decal_like(area, thick, flat_frac, shared_ratio, min_area=150.0, max_thick=0.3, max_area=2e5):
+    """True for a ground decal mesh: a sheet (every face facing up: flat_frac >= 0.98) of `area` m2 between
+    min_area and max_area (a whole ground plane is not a decal), at most max_thick m thick, whose material no
+    much larger ground surface shares (shared_ratio: the largest other user's area / this one's, < 4)."""
+    return min_area <= area <= max_area and thick <= max_thick and flat_frac >= 0.98 and shared_ratio < 4.0
+
+
+def ground_decals(scene, add, min_area=150.0, max_thick=0.3):
+    """Flat open sheets on the ground with their own material: haul roads, mud patches, camp floors laid as mesh
+    decals read as floor tiles or tarmac (hard edges, their own texture scale, no blend into the ground).
+    Skipped: water and what is parented to it, banks, wakes, fields, ground-class objects, objects tagged
+    wk_decal_ok."""
+    try:
+        from . import passes
+        cls = passes.class_of
+    except Exception:                                     # noqa: BLE001
+        cls = lambda o: None                              # noqa: E731
+    rows, users = [], {}
+    for o in scene.objects:
+        if o.type != "MESH" or not _visible(o) or not o.data.polygons:
+            continue
+        sc = o.matrix_world.to_scale()
+        area = sum(p.area for p in o.data.polygons) * abs(sc.x * sc.y)
+        for s in o.material_slots:
+            if s.material:
+                users.setdefault(s.material.name, []).append((o.name, area))
+        rows.append((o, area))
+    for o, area in rows:
+        if area < min_area or o.get("wk_decal_ok") or o.get("wk_fields") is not None or _is_water(o):
+            continue
+        if any(fnmatch.fnmatch(o.name, p) for p in DECAL_SKIP) or (o.parent is not None and _is_water(o.parent)):
+            continue
+        if cls(o) == "ground":
+            continue
+        x0, x1, y0, y1, z0, z1 = _world_bounds(o)
+        nz = [(o.matrix_world.to_3x3() @ p.normal).normalized().z for p in o.data.polygons]
+        flat = sum(1 for z in nz if z > 0.9) / len(nz)
+        mats = [s.material.name for s in o.material_slots if s.material]
+        shared = max([a for m in mats for n, a in users.get(m, ()) if n != o.name] + [0.0]) / max(area, 1e-6)
+        if decal_like(area, z1 - z0, flat, shared, min_area, max_thick):
+            add("ground_decal", o.name, None, round(area), f"a {area:.0f} m2 flat mesh sheet on the ground in "
+                f"{'/'.join(mats) or 'no material'}: reads as tiles or tarmac (hard edges, no blend); paint it into "
+                "the ground material (terrain.add_tracks, blend masks) or tag it wk_decal_ok")
+
+
 CHECKS = (placeholder_textures, flat_materials, fields_in_water, water_materials, wakes, proxies, open_tubes,
-          wet_materials, clone_grids, on_water)
+          wet_materials, clone_grids, on_water, ground_decals)
 
 
 def run(scene=None, add=None, frames=None, log=print):

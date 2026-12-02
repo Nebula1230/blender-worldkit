@@ -300,7 +300,7 @@ def _math(nt, op, a, b=None, clamp=False):
 
 def marked(m):
     """Copy of a block material with red-ochre masons' marks on the block's front face (-Y): a levelling line
-    and a crew-mark cartouche with strokes, brushed and faded."""
+    and the crew's name dashed off with a brush (marks.crew_mark, no ruled cartouche), brushed and faded."""
     name = m.name + "_marked"
     mm = bpy.data.materials.get(name)
     if mm:
@@ -318,20 +318,22 @@ def marked(m):
     L.new(tc.outputs["Normal"], nn.inputs[0])
     x, z = p.outputs["X"], p.outputs["Z"]
     front = _math(nt, "LESS_THAN", nn.outputs["Y"], -0.7)
-
-    def inside(x0, x1, z0, z1):
-        a = _math(nt, "MULTIPLY", _math(nt, "GREATER_THAN", x, x0), _math(nt, "LESS_THAN", x, x1))
-        b = _math(nt, "MULTIPLY", _math(nt, "GREATER_THAN", z, z0), _math(nt, "LESS_THAN", z, z1))
-        return _math(nt, "MULTIPLY", a, b)
     line = _math(nt, "COMPARE", z, 0.46)
     nt.links[-1].to_node.inputs[2].default_value = 0.011              # half-width of the levelling line
-    s = 0.024
-    cart = _math(nt, "SUBTRACT", inside(-0.36, 0.02, 0.10, 0.34), inside(-0.36 + s, 0.02 - s, 0.10 + s, 0.34 - s))
-    st1 = inside(-0.27, -0.245, 0.15, 0.29)
-    st2 = inside(-0.16, -0.135, 0.15, 0.29)
-    st3 = inside(-0.08, -0.03, 0.20, 0.225)
-    tick = inside(0.18, 0.205, 0.30, 0.62)
-    mask = _math(nt, "ADD", _math(nt, "ADD", line, cart), _math(nt, "ADD", _math(nt, "ADD", st1, st2), _math(nt, "ADD", st3, tick)))
+    # the crew's name: marks.crew_mark (a quick gang name, no ruled cartouche), mapped onto the face's left part
+    from ... import decal
+    from .marks import crew_mark
+    x0, x1, z0, z1 = -0.36, 0.30, 0.10, 0.43
+    tex = N.new("ShaderNodeTexImage")
+    tex.image = decal.image("masons_crew_mark", crew_mark(seed=9))
+    tex.extension = "CLIP"
+    uv = N.new("ShaderNodeCombineXYZ")
+    L.new(_math(nt, "MULTIPLY", _math(nt, "SUBTRACT", x, x0), 1.0 / (x1 - x0)), uv.inputs["X"])
+    L.new(_math(nt, "MULTIPLY", _math(nt, "SUBTRACT", z, z0), 1.0 / (z1 - z0)), uv.inputs["Y"])
+    L.new(uv.outputs[0], tex.inputs["Vector"])
+    sep = N.new("ShaderNodeSeparateColor")
+    L.new(tex.outputs["Color"], sep.inputs["Color"])
+    mask = _math(nt, "ADD", line, sep.outputs["Red"])
     mask = _math(nt, "MULTIPLY", _math(nt, "MINIMUM", mask, 1.0), front)
     nz = N.new("ShaderNodeTexNoise")
     nz.inputs["Scale"].default_value = 38.0

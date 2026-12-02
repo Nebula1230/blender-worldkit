@@ -13,7 +13,8 @@ it and records where it appears on screen (OUT/tracks.json, for an overlay ring 
 builder(size) -> a mesh object with origin at its bottom centre and `size` = (x, y, z) extents.
 
 Identity guards (a hero must look the same in every shot):
-    issues = hero.qa(scene)             # mark too faint, not its identity's size, set into an oversized socket
+    issues = hero.qa(scene)             # mark too faint or too thin, painted before its shot opens, not its
+                                        # identity's size, set into an oversized socket, lost among lookalikes
     sig = hero.signature(scene)         # {name: {size, materials, albedo, mark_contrast}} (into OUT/sceneqa.json)
     issues = hero.drift({"A": sigA, "Q": sigQ, ...})   # one hero, several looks between shots (pure python)
     python3 -m worldkit.hero drift OUT_A/sceneqa.json OUT_Q/sceneqa.json ...
@@ -28,6 +29,10 @@ except ImportError:                                      # drift() and the CLI r
     from . import decal
 
 MIN_CONTRAST = 0.30                     # Weber luminance contrast of the mark against its block, after wear
+MIN_STROKE_M = 0.025                    # median brush width of the mark on the object (a 1 cm line vanishes at 10 m)
+REVEAL_OPEN = 0.25                      # a revealed mark may be at most this share painted when its shot opens
+MIN_REVEAL_S = 0.8                      # and takes at least this long to paint (else it pops on)
+LOOKALIKE = (0.10, 0.025)               # neighbour stone within 10 % luminance and 0.025 chroma = the hero's look
 
 
 def face_toward(matrix, world_dir):
@@ -88,6 +93,7 @@ class Hero:
         d = decal.on_face(ob, face, size, m, name=ob.name + "_mark", fill=mark.get("fill", 0.86),
                           aspect=mark.get("aspect", 2.0))
         d["wk_hero_mark"] = self.name
+        d["wk_stroke_m"] = round(decal.stroke_m(mark["strokes"], mark.get("image_size", (1024, 512)), d["wk_decal_m"][0]), 4)
         return d
 
     def swap(self, old, builder, face=None, toward=None, mark=None, align="bottom"):
@@ -206,6 +212,61 @@ def socket_gap(ob, face=None, near=(0.04, 0.18), recess=0.04, n=24, scene=None):
     return bad / max(1, tot)
 
 
+def _chroma(c):
+    s_ = sum(c) or 1e-6
+    return (c[0] / s_, c[2] / s_)
+
+
+def same_look(a, b, tol=LOOKALIKE):
+    """Two linear albedos read as one stone: luminance within tol[0] (relative) and chromaticity within tol[1]."""
+    la, lb = decal._lum(a), decal._lum(b)
+    if abs(la - lb) > tol[0] * max(la, lb, 1e-6):
+        return False
+    (ra, ba), (rb, bb) = _chroma(a), _chroma(b)
+    return abs(ra - rb) <= tol[1] and abs(ba - bb) <= tol[1]
+
+
+def lookalikes(ob, radius=3.0, scene=None, tol=LOOKALIKE):
+    """Names of the materials of other meshes within `radius` m of a hero (world bounding boxes) whose albedo reads
+    like the hero's own: a set-in hero lost among stones of its tint."""
+    from . import lookdev
+    sc = scene or bpy.context.scene
+    mine = _albedo(ob)
+    if not mine:
+        return []
+    c = ob.matrix_world.translation
+    skip = {ob.name} | {k.name for k in ob.children}
+    out = set()
+    for o in sc.objects:
+        if o.type != "MESH" or o.name in skip or o.get("wk_hero") or o.get("wk_hero_mark"):
+            continue
+        bb = [o.matrix_world @ Vector(v) for v in o.bound_box]
+        lo = Vector([min(v[i] for v in bb) for i in range(3)])
+        hi = Vector([max(v[i] for v in bb) for i in range(3)])
+        near = Vector([min(max(c[i], lo[i]), hi[i]) for i in range(3)])
+        if (near - c).length > radius:
+            continue
+        used = set()                                     # material slots used by faces within the radius (a wall
+        me, M = o.data, o.matrix_world                    # is often one mesh: its bounding box says little)
+        if len(me.polygons) <= 200_000:
+            for pg in me.polygons:
+                if (M @ pg.center - c).length <= radius:
+                    used.add(pg.material_index)
+        else:
+            used = set(range(len(o.material_slots)))
+        for si, sl in enumerate(o.material_slots):
+            m = sl.material
+            if si not in used or m is None or m.name in out:
+                continue
+            try:
+                a = lookdev.mean_albedo(m)
+            except Exception:                            # noqa: BLE001
+                a = None
+            if a and same_look(mine, a, tol):
+                out.add(m.name)
+    return sorted(out)
+
+
 def signature(scene=None):
     """{hero name: {size, materials, albedo, mark_contrast, object}} of the heroes in a scene (wk_hero tags)."""
     sc = scene or bpy.context.scene
@@ -227,11 +288,33 @@ def qa(scene=None, min_contrast=MIN_CONTRAST):
     hero that is not its identity's size in this shot."""
     sc = scene or bpy.context.scene
     issues = []
+    fps = sc.render.fps / (sc.render.fps_base or 1.0)
     for n, s in signature(sc).items():
         if s["mark_contrast"] is not None and s["mark_contrast"] < min_contrast:
             issues.append(dict(kind="hero_mark_faint", object=s["object"], frame=None, value=s["mark_contrast"],
                                hint=f"mark contrast {s['mark_contrast']:.2f} < {min_contrast}: unreadable (opacity, wear, colour)"))
         o = sc.objects.get(s["object"])
+        for mk in ([c for c in o.children if c.get("wk_hero_mark")] if o is not None else []):
+            sm = mk.get("wk_stroke_m")
+            if sm is not None and sm < MIN_STROKE_M:
+                issues.append(dict(kind="hero_mark_thin", object=mk.name, frame=None, value=sm,
+                                   hint=f"brush {sm * 100:.1f} cm < {MIN_STROKE_M * 100:.1f} cm: the mark greys out at a distance"))
+            mm = mk.material_slots[0].material if mk.material_slots else None
+            rv = mm.get("wk_reveal") if mm is not None else None
+            if rv:
+                t0, t1 = float(rv[0]), float(rv[1])
+                share = decal.reveal_share(sc.frame_start / fps, (t0, t1))
+                if share > REVEAL_OPEN:
+                    issues.append(dict(kind="hero_reveal_early", object=mk.name, frame=sc.frame_start, value=round(share, 2),
+                                       hint=f"{share:.0%} of the mark is painted when the shot opens: the painting beat is lost"))
+                if t1 - t0 < MIN_REVEAL_S:
+                    issues.append(dict(kind="hero_reveal_fast", object=mk.name, frame=None, value=round(t1 - t0, 2),
+                                       hint=f"painted in {t1 - t0:.2f} s < {MIN_REVEAL_S} s: the mark pops on"))
+        if o is not None and o.get("wk_set_in") and not o.get("dressed_slope"):
+            look = lookalikes(o, scene=sc)                   # (a dressed casing face is one stone by design)
+            if look:
+                issues.append(dict(kind="hero_lookalike", object=o.name, frame=None, value=look,
+                                   hint="stones around the set-in hero share its tint: it is not singled out (" + ", ".join(look) + ")"))
         if o is not None and o.get("wk_set_in") and not o.get("dressed_slope"):
             g = socket_gap(o, scene=sc)
             if g > 0.15:

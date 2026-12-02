@@ -54,11 +54,12 @@ def _stone_bm(bm, x0, x1, z0, z1, depth, rnd, rough=True, y_off=0.0):
 
 
 def wall(name, length=12.0, height=6.0, origin=(0.0, 0.0, 0.0), facing=0.0, seed=1, spolia=0.10,
-         hero_at=(0.5, 0.4), hero_size=(1.3, 0.85), arch=None, thickness=0.9):
+         hero_at=(0.5, 0.4), hero_size=(1.3, 0.85), arch=None, thickness=0.9, hero_clear=1.4):
     """Build the wall in its own frame (x along the wall, front face toward -Y, z up), then place it at `origin`
     turned by `facing` (radians about Z). spolia: share of the face made of reused white casing blocks.
     hero_at: (u, v) in 0..1 of the wall where one casing block of hero_size (length, height) is set; returns
-    (root empty, hero block object)."""
+    (root empty, hero block object). hero_clear: no other reused casing block within this many metres of the hero
+    (preview: white spolia beside it shared its tint and diluted "this one is ours"; worldkit.hero.qa hero_lookalike)."""
     rnd = random.Random(seed)
     root = bpy.data.objects.new(name, None)
     bpy.context.scene.collection.objects.link(root)
@@ -105,10 +106,14 @@ def wall(name, length=12.0, height=6.0, origin=(0.0, 0.0, 0.0), facing=0.0, seed
                         _stone_bm(bm_rough, a0 + 0.01, a1 - 0.01, b0 + 0.01, b1 - 0.01, rnd.uniform(0.02, 0.05), rnd)
                         n_rough += 1
             elif not in_arch(xc, zc):
-                if rnd.random() < spolia and h > 0.38:          # a reused casing block: bigger, smooth, white
+                near_hero = not (x1 <= hb[0] - hero_clear or x >= hb[1] + hero_clear or z + h <= hb[2] - hero_clear
+                                 or z >= hb[3] + hero_clear)
+                if rnd.random() < spolia and h > 0.38 and not near_hero:   # a reused casing block: bigger, smooth, white
                     W = min(length - x, rnd.uniform(0.9, 1.5))
                     if not (x + W <= hb[0] - g or x >= hb[1] + g or z + h <= hb[2] - g or z >= hb[3] + g):
                         W = max(0.35, hb[0] - g - x)            # never over the hero
+                    if not (z + h <= hb[2] - hero_clear or z >= hb[3] + hero_clear) and x < hb[0] - hero_clear:
+                        W = min(W, max(0.35, hb[0] - hero_clear - x))   # nor into its clear zone
                     _stone_bm(bm_white, x + 0.015, x + W - 0.015, z + 0.015, z + h - 0.015, rnd.uniform(0.02, 0.05), rnd, rough=False)
                     n_white += 1
                     x1 = x + W

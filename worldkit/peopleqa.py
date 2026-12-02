@@ -25,8 +25,18 @@ sampled at the first, middle and last frame (or `frames`). Checks (each issue: k
   garment_drift a garment whose anchor (belt, yoke, crown: wk_anchor, stored at build in its anchor bone's space)
                moved more than `drift_m` m from that bone: the garment does not follow the pose (bad skinning,
                unparented cloth)
+  garment_standoff a fitted garment (`fitted_kinds`: headcloth...) with more than `stand_share` of its vertices
+               farther than `stand_m` off the body: a flap or band standing off the neck like a stiff plate (a bib, a
+               towel) instead of lying on the body
+  rigid_garment a cloth, hair or costume piece of an agent that nothing deforms or carries: no armature modifier
+               with bone weights, no bone parent (directly or through an empty): it stays in the rest pose while the
+               body moves (a stiff sheet hanging off the person)
+  hand_prop_detached a hand-held prop (worldkit.agents hand_tag: wk_hand_prop, wk_palm, wk_grip) whose grip is more
+               than `grip_tol` m from its palm at a sampled frame: a staff, brush or tool floating beside the hand
+               or through the forearm (worldkit.garments.grip_gap)
 Every check is pure measurement (no scene change); frame_set is restored. garment_state(col, dg) gives the
-per-garment numbers (depth, share, tilt, drift) of one agent at the current frame, for tests and reports.
+per-garment numbers (depth, share, tilt, drift, stand) of one agent at the current frame, hand_props(col, dg) the
+grip gap of each hand-held prop, rigid_pieces(col) the pieces nothing deforms, for tests and reports.
 """
 import math
 
@@ -250,11 +260,12 @@ def _wearer(col):
     return body, gs
 
 
-def garment_state(col, dg, sample=2, tol=0.012, max_depth=0.15):
+def garment_state(col, dg, sample=2, tol=0.012, max_depth=0.15, stand_m=0.035):
     """Per garment of agent `col` at the current frame: dict(object, kind, depth (deepest vertex inside the body,
     m; a point farther than `max_depth` from the surface is never counted inside: past half a torso the nearest
     face's side is meaningless), share (of sampled vertices deeper than `tol`), tilt (deg, hanging garments, else None), drift (m from its
-    anchor bone, tagged garments, else None)). The collection's objects must be evaluated (in the scene, or
+    anchor bone, tagged garments, else None), stand (share of sampled vertices more than `stand_m` outside the body,
+    within 0.3 m)). The collection's objects must be evaluated (in the scene, or
     instanced by a visible empty)."""
     from mathutils.bvhtree import BVHTree
     body, gs = _wearer(col)
@@ -272,7 +283,7 @@ def garment_state(col, dg, sample=2, tol=0.012, max_depth=0.15):
         ev = o.evaluated_get(dg)
         me = ev.to_mesh()
         M = ev.matrix_world.copy()
-        deep, n_in, n = 0.0, 0, 0
+        deep, n_in, n_off, n = 0.0, 0, 0, 0
         for k in range(0, len(me.vertices), max(1, sample)):
             p = M @ me.vertices[k].co
             loc, nrm, _i, d = bvh.find_nearest(p)
@@ -282,6 +293,8 @@ def garment_state(col, dg, sample=2, tol=0.012, max_depth=0.15):
             if (p - loc).dot(nrm) < 0 and d < max_depth:
                 deep = max(deep, d)
                 n_in += d > tol
+            elif stand_m < d < 0.3:
+                n_off += 1
         dr = None
         bone = o.get("wk_anchor_bone")
         if bone and evr is not None and bone in evr.pose.bones and o.get("wk_anchor") is not None:
@@ -299,8 +312,65 @@ def garment_state(col, dg, sample=2, tol=0.012, max_depth=0.15):
                 from .garments import drift
                 dr = drift(tuple(o["wk_anchor"]), tuple(local)) * evr.matrix_world.to_scale()[0]
         out.append(dict(object=o.name, kind=str(o.get("wk_garment", "skirt")), depth=deep, share=n_in / max(n, 1),
-                        tilt=_hang_tilt(o, me, M), drift=dr))
+                        tilt=_hang_tilt(o, me, M), drift=dr, stand=n_off / max(n, 1)))
         ev.to_mesh_clear()
+    return out
+
+
+def hand_props(col, dg):
+    """Per hand-held prop of agent `col` (tagged by worldkit.agents.hand_tag) at the current frame: dict(object,
+    hand, gap): how far (m, collection space) its palm is from the prop's grip segment (garments.grip_gap)."""
+    from .garments import grip_gap
+    rig = _rig(col)
+    if rig is None:
+        return []
+    evr = rig.evaluated_get(dg)
+    out = []
+    for o in col.all_objects:
+        if o.type != "MESH" or not o.get("wk_hand_prop") or o.get("wk_grip") is None or o.get("wk_palm") is None:
+            continue
+        bn = o.get("wk_hand_bone")
+        if bn not in evr.pose.bones:
+            continue
+        palm = evr.matrix_world @ (evr.pose.bones[bn].matrix @ Vector(tuple(o["wk_palm"])))
+        M = o.evaluated_get(dg).matrix_world
+        z0, z1, r = (float(v) for v in o["wk_grip"])
+        p0, p1 = M @ Vector((0.0, 0.0, z0)), M @ Vector((0.0, 0.0, z1))
+        out.append(dict(object=o.name, hand=str(o["wk_hand_prop"]),
+                        gap=grip_gap(tuple(palm), tuple(p0), tuple(p1), r * M.to_scale()[0])))
+    return out
+
+
+def _carried(o, rig):
+    """True when the rig moves `o`: bone-parented to it, or under a parent it moves (an empty on a bone)."""
+    p = o
+    while p is not None:
+        if p.parent == rig and p.parent_type == "BONE" and p.parent_bone:
+            return True
+        if any(c.type in ("DAMPED_TRACK", "CHILD_OF", "COPY_TRANSFORMS", "COPY_LOCATION") and c.target is not None
+               and c.target != rig for c in p.constraints):
+            return True                                  # aimed at / pinned to a hand target (a planted staff)
+        p = p.parent
+    return False
+
+
+def rigid_pieces(col):
+    """Mesh pieces of agent `col` other than the body and its hand props that nothing deforms or carries: no
+    armature modifier on the agent's rig with weights on its bones, and not carried by a bone (rigid_garment)."""
+    rig = _rig(col)
+    if rig is None:
+        return []
+    bones = set(rig.data.bones.keys())
+    out = []
+    for o in col.all_objects:
+        if o.type != "MESH" or o.data is None or o.get("wk_hand_prop") or o.data.name.startswith("prop_"):
+            continue
+        if o.data.attributes.get("ag_dust") is not None or o.name.startswith("agbody_"):
+            continue                                     # the body
+        skinned = any(m.type == "ARMATURE" and m.object == rig for m in o.modifiers) and \
+            any(vg.name in bones for vg in o.vertex_groups)
+        if not skinned and not _carried(o, rig):
+            out.append(o.name)
     return out
 
 
@@ -388,7 +458,7 @@ def _sig(col):
 
 def run(scene=None, frames=None, twin_m=3.0, look_m=1.5, near_m=30.0, gesture_share=0.25, stretch=1.15, inside_m=2.5,
         crowd_tol=0.04, rope_tol=0.12, kilt_deg=30.0, clip_tol=0.012, clip_share=0.03, drift_m=0.05, garment_max=24,
-        max_rows=80, log=print):
+        stand_m=0.035, stand_share=0.03, fitted_kinds=("headcloth",), grip_tol=None, max_rows=80, log=print):
     sc = scene or bpy.context.scene
     cam = sc.camera
     try:
@@ -411,6 +481,9 @@ def run(scene=None, frames=None, twin_m=3.0, look_m=1.5, near_m=30.0, gesture_sh
     ropes = [o for o in sc.objects if "rope" in o.name.lower() and o.type in ("CURVE", "MESH") and not o.hide_render]
     seen_twin, seen_pose, seen_in, seen_crowd, seen_rope, seen_kilt = set(), set(), set(), set(), set(), set()
     seen_clip, seen_drift, checked = set(), set(), {}
+    seen_stand, seen_rigid, seen_grip = set(), set(), set()
+    if grip_tol is None:
+        from .garments import GRIP_TOL as grip_tol
     gest = {}                                            # agent collection -> (frames above head, spread, n)
     for f in frames:
         sc.frame_set(f)
@@ -536,7 +609,7 @@ def run(scene=None, frames=None, twin_m=3.0, look_m=1.5, near_m=30.0, gesture_sh
                                                              len(set(checked.values())) < garment_max):
                 checked[key] = col.name
                 try:
-                    rows = garment_state(col, dg, tol=clip_tol)
+                    rows = garment_state(col, dg, tol=clip_tol, stand_m=stand_m)
                 except Exception:                    # noqa: BLE001
                     rows = []
                 for r in rows:
@@ -549,6 +622,28 @@ def run(scene=None, frames=None, twin_m=3.0, look_m=1.5, near_m=30.0, gesture_sh
                         seen_drift.add((col.name, r["object"]))
                         add("garment_drift", n, f, f"{kind} {r['kind']} {r['drift'] * 100:.0f} cm off its anchor bone",
                             "garment does not follow the pose: skin it like the body / parent it to the rig")
+                    if r["kind"] in fitted_kinds and r.get("stand", 0.0) > stand_share \
+                            and (col.name, r["object"]) not in seen_stand:
+                        seen_stand.add((col.name, r["object"]))
+                        add("garment_standoff", n, f, f"{kind} {r['kind']} {r['stand']:.0%} of it more than "
+                            f"{stand_m * 100:.1f} cm off the body", "a stiff flap or band off the body: lay it on the "
+                            "body surface and skin it like the body under it (worldkit.garments head_shell flap)")
+                if col.name not in seen_rigid:
+                    seen_rigid.add(col.name)
+                    for piece in rigid_pieces(col):
+                        add("rigid_garment", n, f, f"{kind} {piece}", "a piece nothing deforms or carries: skin it "
+                            "(armature modifier + bone weights) or parent it to a bone")
+                try:
+                    grips_ = hand_props(col, dg)
+                except Exception:                    # noqa: BLE001
+                    grips_ = []
+                s_ = J[n][2]
+                for r in grips_:
+                    if r["gap"] * s_ > grip_tol and (col.name, r["object"]) not in seen_grip:
+                        seen_grip.add((col.name, r["object"]))
+                        add("hand_prop_detached", n, f, f"{kind} {r['object']} {r['gap'] * s_ * 100:.0f} cm from the "
+                            f"{r['hand']} palm", "the prop does not follow the hand: bone-parent it at the grip "
+                            "(worldkit.agents hand modes, costume prop_grip)")
     for name, (up, spread, nfr, who, kind) in gest.items():
         col = bpy.data.collections.get(name)
         allowed = (col is not None and col.get("gesture")) or any(w in kind for w in GESTURE_WORDS)

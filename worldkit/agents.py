@@ -52,7 +52,9 @@ Roles (the dict values; every key optional except clip / fbx):
                      strike (mallet hitting the top of the other hand's work tool, col["strike_gap"]),
                      lever (pole on a fulcrum ahead, tip near the ground, col[key+"_tip"]; the costume's
                      "fulcrum" mesh, if any, is set under it: fulcrum_mesh=None to skip), pen (brush),
-                     staff (upright, down to the ground), upright (pot held level), shoulder (sack), head (jar)
+                     staff (planted on the ground, aimed at the palm: the hand slides on it; hand="auto" or a
+                     gesturing hand passes it to the calmer hand), upright (pot held level), shoulder (sack),
+                     head (jar). Hand-held props are tagged (hand_tag: wk_hand_prop, wk_palm, wk_grip)
               cmu_mb rig only (hand frames use its finger bones).
 
 Costume plugin (module, object or dotted module name; imported only when the library is built; every hook
@@ -62,6 +64,7 @@ optional; `body` is a dict: rig, mesh, parts, spec, name, seed, dom, hv, center,
     dress(body) -> dict(skirt=[bone names], colliders=[(bone_a, bone_b, radius)], clothes=[objects])
     bake(body, rig, action, frames, walker) -> {"max_swing", "max_depth"} | None   (baked cloth sway)
     prop_mesh(name, length=None) -> mesh
+    prop_grip(name, length=None) -> (z0, z1, radius) | None   where a hand holds it (peopleqa hand_prop_detached)
     signature(spec, seed) -> str            what tells two people apart at a glance (head, tone, garment)
 Without a costume the bodies get a plain skin and no clothes, heads or props.
 
@@ -563,11 +566,40 @@ def _bone_parent(ob, rig, bone_, basis):
     ob.matrix_basis = basis
 
 
+def _grip_of(costume, kind, me, length=None):
+    """(z0, z1, radius) of the part of a prop a hand holds: the costume's prop_grip(kind, length) hook, else the
+    mesh's whole Z extent and its widest radius."""
+    g = None
+    if hasattr(costume, "prop_grip"):
+        try:
+            g = costume.prop_grip(kind, length)
+        except (KeyError, TypeError):
+            g = None
+    if g is None and me is not None and len(me.vertices):
+        zs = [v.co.z for v in me.vertices]
+        g = (min(zs), max(zs), max(math.hypot(v.co.x, v.co.y) for v in me.vertices))
+    return g
+
+
+def hand_tag(ob, rig, side, grip):
+    """Tag a hand-held prop for worldkit.peopleqa (hand_prop_detached): the hand ("Left" / "Right"), its bone, the
+    palm in that bone's rest space, and the grip segment (prop-local z0..z1 along Z, radius) the palm must stay on."""
+    palm, _f, _g, _n, hb = hand_frame(rig, side)
+    ob["wk_hand_prop"] = side
+    ob["wk_hand_bone"] = hb
+    ob["wk_palm"] = list(rig.data.bones[hb].matrix_local.inverted() @ palm)
+    if grip is not None:
+        z0, z1, r = grip
+        ob["wk_grip"] = [float(z0), float(z1), float(r)]
+    return ob
+
+
 def _prop_work(p, rig, col, act, frames, geo, costume):
     """A tool held in the hand whose tip tracks a work point under the hand (chisel on stone)."""
     palm, fdir, g, n, hb = hand_frame(rig, p.get("hand", "Left"))
     ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"]), col)
     attach(ob, rig, hb, _frame(palm + n * 0.02, -g, fdir))
+    hand_tag(ob, rig, p.get("hand", "Left"), _grip_of(costume, p["mesh"], ob.data))
     if "work_at" not in geo:
         pts = _palm_track(rig, act, frames, p.get("hand", "Left"))
         m = sum(pts, Vector()) / len(pts)
@@ -614,6 +646,7 @@ def _prop_strike(p, rig, col, act, frames, geo, costume):
     if "strike_basis" not in geo:
         geo["strike_basis"] = _strike(rig, act, frames, geo, hand, geo.get("work_hand", "Left"))
     _bone_parent(ob, rig, hb, geo["strike_basis"])
+    hand_tag(ob, rig, hand, _grip_of(costume, p["mesh"], ob.data))
     col["strike_gap"] = geo["strike_gap"]
     return ob
 
@@ -632,6 +665,7 @@ def _prop_lever(p, rig, col, act, frames, geo, costume):
         geo.update(fulcrum=F, lever_len=reach, tip=m + d.normalized() * reach)
     ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"], geo["lever_len"]), col)
     attach(ob, rig, hb, _frame(palm + n * 0.022, g, fdir))
+    hand_tag(ob, rig, hand, _grip_of(costume, p["mesh"], ob.data, geo["lever_len"]))
     tc = ob.constraints.new("DAMPED_TRACK")
     tc.target = _target(f"{rig.name}_fulcrum", rig, col, geo["fulcrum"])
     tc.track_axis = "TRACK_NEGATIVE_Z"
@@ -654,6 +688,7 @@ def _prop_pen(p, rig, col, act, frames, geo, costume):
     palm, fdir, g, n, hb = hand_frame(rig, p.get("hand", "Right"))
     ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"]), col)
     attach(ob, rig, hb, _frame(palm + n * 0.016 + g * 0.012, (fdir + n * 0.45).normalized(), g))
+    hand_tag(ob, rig, p.get("hand", "Right"), _grip_of(costume, p["mesh"], ob.data))
     return ob
 
 
@@ -663,15 +698,41 @@ def _upright(ob, rig):
 
 
 def _prop_staff(p, rig, col, act, frames, geo, costume):
-    """A staff held upright, reaching down to the ground (its length from the hand's mean height)."""
-    hand = p.get("hand", "Left")
+    """A staff planted on the ground beside the hand that holds it (worldkit.garments.staff_plan): its foot fixed
+    under the mean palm, its axis aimed at the palm on every frame (DAMPED_TRACK on a grip target bone-parented to
+    the hand), so the hand always holds it and slides along it; never a pole carried by the wrist, swung through
+    the forearm or left beside an open hand (preview audit DEFG-15). hand: "Left" / "Right" / "auto" (the calmer
+    hand); a listed hand that gestures (staff lean > garments.STAFF_LEAN) hands the staff to the calmer other hand,
+    whose fingers then close on it."""
+    from . import garments as GM
+    if "staff" not in geo:
+        want = p.get("hand", "Left")
+        plans = {}
+        for side in ("Left", "Right"):
+            pts = _palm_track(rig, act, frames, side)
+            plans[side] = GM.staff_plan([tuple(q) for q in pts], side=1.0 if hand_frame(rig, side)[0].x > 0 else -1.0,
+                                        top=p.get("top", GM.STAFF_TOP))
+        hand = GM.staff_hand({k: v["lean"] for k, v in plans.items()}, want)
+        if hand != want:
+            _curl(rig, act, hand, hand_frame(rig, hand)[3], p.get("grip_amount", 1.1))
+            log(f"{rig.name}: staff moved to the {hand} hand (the {want} hand gestures: lean "
+                f"{plans.get(want, {}).get('lean', 0):.0f} deg)")
+        geo["staff"] = (hand, plans[hand])
+    hand, plan = geo["staff"]
     palm, fdir, g, n, hb = hand_frame(rig, hand)
-    if "staff_len" not in geo:
-        pts = _palm_track(rig, act, frames, hand)
-        geo["staff_len"] = max(0.6, sum(q.z for q in pts) / len(pts) - 0.01)
-    ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"], geo["staff_len"]), col)
-    attach(ob, rig, hb, Matrix.Translation(palm + n * 0.022))
-    _upright(ob, rig)
+    below = max(0.3, plan["length"] - 0.755)                       # the costume's staff: -below .. its 0.755 m top
+    me = costume.prop_mesh(p["mesh"], below)
+    grip = _target(f"{rig.name}_staff_grip", rig, col, Vector())
+    attach(grip, rig, hb, Matrix.Translation(palm + n * 0.018))
+    foot = _target(f"{rig.name}_staff_foot", rig, col, Vector(plan["foot"]))
+    tc = foot.constraints.new("DAMPED_TRACK")
+    tc.target = grip
+    tc.track_axis = "TRACK_Z"
+    ob = _new_obj(f"{rig.name}_{p['mesh']}", me, col)
+    ob.parent = foot
+    ob.location = (0.0, 0.0, below)
+    hand_tag(ob, rig, hand, _grip_of(costume, p["mesh"], me, below))
+    col["staff_lean"] = round(plan["lean"], 1)
     return ob
 
 
@@ -681,6 +742,7 @@ def _prop_upright(p, rig, col, act, frames, geo, costume):
     ob = _new_obj(f"{rig.name}_{p['mesh']}", costume.prop_mesh(p["mesh"]), col)
     attach(ob, rig, hb, Matrix.Translation(palm + n * 0.03 + Vector((0, 0, -0.01))))
     _upright(ob, rig)
+    hand_tag(ob, rig, p.get("hand", "Left"), _grip_of(costume, p["mesh"], ob.data))
     return ob
 
 
@@ -2239,15 +2301,23 @@ def to_library(prefix, licence="CC0 (MakeHuman assets, procedural) + CMU mocap (
                              for t in rig.animation_data.nla_tracks for st in t.strips]
             ent["pose"] = {pb.name: [list(map(float, pb.location)), list(map(float, pb.rotation_quaternion))] for pb in rig.pose.bones
                            if pb.location.length > 1e-6 or abs(pb.rotation_quaternion.w - 1.0) > 1e-6}
+            def _cons(o):
+                return [dict(type=k.type, target=("rig" if k.target == rig else k.target.name if k.target else None),
+                             track_axis=getattr(k, "track_axis", None)) for k in o.constraints]
+
+            def _par(o):                                     # a parent other than the rig (a staff's foot empty)
+                return o.parent.name if o.parent is not None and o.parent != rig else None
             ent["empties"] = [dict(name=e.name, bone=e.parent_bone or None, loc=list(map(float, e.location)),
-                                   size=e.empty_display_size) for e in p["empties"]]
+                                   size=e.empty_display_size, parent_type=e.parent_type, parent=_par(e),
+                                   basis=[list(map(float, r)) for r in e.matrix_basis], constraints=_cons(e))
+                              for e in p["empties"]]
             ent["prop_list"] = []
             for o in p["props"]:
                 pr = unit("prop", o.data.name[5:], o, ["prop"])
-                cons = [dict(type=k.type, target=("rig" if k.target == rig else k.target.name if k.target else None),
-                             track_axis=getattr(k, "track_axis", None)) for k in o.constraints]
+                tags = {k: _plain(o[k]) for k in o.keys() if k.startswith("wk_")}
                 ent["prop_list"].append(dict(unit=pr, name=o.name, bone=o.parent_bone, parent_type=o.parent_type,
-                                             basis=[list(map(float, r)) for r in o.matrix_basis], constraints=cons))
+                                             parent=_par(o), basis=[list(map(float, r)) for r in o.matrix_basis],
+                                             constraints=_cons(o), tags=tags))
             agents.append(ent)
         L.add("crowd_role", f"{prefix}_{role}", recipe={"motion": mref,
                                                        "units": sorted({u for e in agents for u in
@@ -2332,26 +2402,40 @@ def assemble(ref, register_as=None):
                 if m.type == "ARMATURE":
                     m.object = rig
         named = {}
+
+        def _place(o, e):                                # parent (rig, one of its bones or an empty), basis, constraints
+            o.parent = named.get(e.get("parent")) or rig
+            if o.parent == rig and e.get("bone") and e.get("parent_type", "BONE") == "BONE":
+                o.parent_type = "BONE"
+                o.parent_bone = e["bone"]
+            o.matrix_parent_inverse = Matrix.Identity(4)
+            if e.get("basis"):
+                o.matrix_basis = Matrix(e["basis"])
+            else:
+                o.location = e["loc"]
         for e in ent.get("empties", []):
             t = bpy.data.objects.new(e["name"], None)
             col.objects.link(t)
-            t.parent = rig
-            t.location = e["loc"]
             t.empty_display_size = e["size"]
             named[e["name"]] = t
-        for p in ent.get("prop_list", []):
-            o = bpy.data.objects.new(p["name"], _load_unit(p["unit"])["objects"][0].data)
-            col.objects.link(o)
-            o.parent = rig
-            o.parent_type = p["parent_type"]
-            o.parent_bone = p["bone"] or ""
-            o.matrix_parent_inverse = Matrix.Identity(4)
-            o.matrix_basis = Matrix(p["basis"])
-            for k in p["constraints"]:
+        for e in ent.get("empties", []):
+            _place(named[e["name"]], e)
+
+        def _constrain(o, cons):
+            for k in cons or ():
                 c = o.constraints.new(k["type"])
                 c.target = rig if k["target"] == "rig" else named.get(k["target"])
                 if k.get("track_axis") and hasattr(c, "track_axis"):
                     c.track_axis = k["track_axis"]
+        for e in ent.get("empties", []):
+            _constrain(named[e["name"]], e.get("constraints"))
+        for p in ent.get("prop_list", []):
+            o = bpy.data.objects.new(p["name"], _load_unit(p["unit"])["objects"][0].data)
+            col.objects.link(o)
+            _place(o, p)
+            _constrain(o, p["constraints"])
+            for k, v in (p.get("tags") or {}).items():
+                o[k] = v
         for k, v in ent.get("props", {}).items():
             col[k] = v
         col["kind"], col["body"] = ent.get("kind", ""), ent["body"]

@@ -2,51 +2,89 @@
 
     from worldkit import decal
     from worldkit.kits.egypt_ok import marks
-    img = decal.image("crew_mark", marks.crew_mark())
+    img = decal.image("crew_mark", marks.crew_mark())                 # "Friends of Khufu", quick and broad
+    S = marks.crew_mark("friends_of_khufu", seed=7, slant=0.18)       # another hand: other jitter and slant
+    decal.handmade_issues(S) == []                                     # no ruled frame, no ruled guide line
 
-crew_mark(): a gang name in stylised hieratic, Khufu's cartouche (sieve, quail chick, horned viper, chick) and
-the masons' levelling line with ticks, painted in that order. Gang names such as "Friends of Khufu" are real
-(red-ochre graffiti in the relieving chambers); this particular mark is illustrative: label it as such.
+crew_mark(): a gang name dashed off in red ochre with a broad brush, the way quarry and relieving-chamber
+graffiti were written: one line of cursive (hieratic-like) signs, read right to left, no cartouche frame and no
+ruled levelling line. Every sign is a real one, named by its Gardiner code in GANGS and drawn by SIGNS (simplified
+cursive forms: no invented glyphs). Gang names such as "Friends of Khufu" (smrw Hwfw) are attested at Giza; this
+particular mark is illustrative: label it as such. Strokes are ~36 px on a 1024 px image (3-4 cm on a 1.1 m wide
+mark): readable from a few metres (worldkit.hero.qa flags marks thinner than hero.MIN_STROKE_M).
 """
 import math
+import random
 
 from ... import decal
 
 OCHRE = decal.OCHRE                                       # dark, light red ochre (decal.material colour)
 
-
-def _chick(S_, cx, cy):
-    S_.append(decal.arc(cx, cy, 44, 34, 0.9 * math.pi, 2.35 * math.pi, w=10))
-    S_.append(decal.arc(cx + 38, cy - 50, 15, 15, w=9))
-    S_.append(decal.line([(cx + 52, cy - 52), (cx + 70, cy - 46)], 7))
-    S_.append(decal.line([(cx - 8, cy + 32), (cx - 14, cy + 86)], 8))
-    S_.append(decal.line([(cx + 18, cy + 32), (cx + 24, cy + 86)], 8))
-    S_.append(decal.line([(cx - 44, cy - 6), (cx - 66, cy + 22)], 8))
+# gang names as Gardiner sign codes, in reading order (right to left on the stone)
+GANGS = {
+    "friends_of_khufu": ("S29", "U23", "G43", "Z2", "Aa1", "G43", "I9", "G43"),   # smr-w (plural) | Kh-w-f-w
+    "khufu_is_pure": ("Aa1", "G43", "I9", "G43", "D60", "G43"),                     # Hwfw | wab-w (simplified)
+}
 
 
-def crew_mark():
-    S_ = []
-    # the gang name, stylised hieratic (left)
-    S_.append(decal.line([(112, 112), (116, 250), (110, 402)], 13))
-    S_.append(decal.arc(186, 168, 34, 36, 0.15 * math.pi, 1.85 * math.pi, w=11))
-    for y in (252, 292, 332):
-        S_.append(decal.line([(166, y), (248, y - 4)], 10))
-    S_.append(decal.arc(300, 352, 50, 40, 0.0, math.pi, w=12))
-    S_.append(decal.line([(332, 118), (362, 196), (334, 276)], 11))
-    # the cartouche and its tie
-    S_.append(decal.rounded_rect(420.0, 990.0, 95.0, 415.0, 120.0, w=13))
-    S_.append(decal.line([(1008, 108), (1006, 402)], 15))
-    # Kh: the sieve
-    S_.append(decal.arc(505, 255, 56, 56, w=11))
-    for y in (228, 255, 282):
-        S_.append(decal.line([(462, y), (548, y)], 8))
-    _chick(S_, 636, 282)
-    S_.append(decal.line([(718 + i * 5.5, 300 - 10 * math.sin(i * 0.55)) for i in range(26)], 11))   # f: horned viper
-    S_.append(decal.line([(732, 290), (725, 262)], 7))
-    S_.append(decal.line([(746, 288), (751, 262)], 7))
-    _chick(S_, 906, 282)
-    # the masons' levelling line with ticks (bottom)
-    S_.append(decal.line([(30, 476), (1000, 468)], 9))
-    for x in range(80, 1000, 130):
-        S_.append(decal.line([(x, 452), (x + 2, 492)], 7))
-    return S_
+def _sieve(x, y, h, w):                                   # Aa1, kh: a quick loop with one stroke across it
+    r = 0.2 * h
+    return [decal.arc(x, y, r, r * 0.95, 0.35 * math.pi, 2.25 * math.pi, n=20, w=w),
+            decal.line([(x - 0.6 * r, y - 0.55 * r), (x + 0.65 * r, y + 0.5 * r)], w * 0.8)]
+
+
+def _chick(x, y, h, w):                                   # G43, w: the hieratic curl of the quail chick
+    return [decal.line([(x - 0.05 * h, y - 0.36 * h), (x + 0.12 * h, y - 0.2 * h), (x + 0.1 * h, y + 0.02 * h),
+                        (x - 0.1 * h, y + 0.2 * h), (x - 0.02 * h, y + 0.36 * h), (x + 0.16 * h, y + 0.3 * h)], w)]
+
+
+def _viper(x, y, h, w):                                   # I9, f: a low wavy body, a horn flick at the head
+    body = [(x - 0.32 * h + 0.64 * h * i / 10, y + 0.12 * h - 0.07 * h * math.sin(i * 0.7)) for i in range(11)]
+    return [decal.line(body, w),
+            decal.line([(x - 0.3 * h, y + 0.06 * h), (x - 0.36 * h, y - 0.08 * h)], w * 0.7)]
+
+
+def _cloth(x, y, h, w):                                   # S29, s: the folded cloth, a stem hooked at the top
+    return [decal.line([(x + 0.1 * h, y - 0.3 * h), (x - 0.02 * h, y - 0.38 * h), (x - 0.06 * h, y - 0.2 * h),
+                        (x - 0.02 * h, y + 0.38 * h)], w)]
+
+
+def _chisel(x, y, h, w):                                  # U23, mr: a stem with its head
+    return [decal.line([(x, y - 0.38 * h), (x + 0.03 * h, y + 0.38 * h)], w),
+            decal.line([(x - 0.12 * h, y - 0.26 * h), (x + 0.14 * h, y - 0.3 * h)], w * 0.8)]
+
+
+def _plural(x, y, h, w):                                  # Z2: the plural strokes, three quick dabs
+    return [decal.line([(x + dx, y + 0.12 * h), (x + dx + 2, y + 0.3 * h)], w * 0.75) for dx in (-0.12 * h, 0.0, 0.12 * h)]
+
+
+def _vase(x, y, h, w):                                    # D60, wab (simplified): a pouring vessel and its stream
+    return [decal.arc(x, y + 0.12 * h, 0.12 * h, 0.2 * h, -0.4 * math.pi, 1.4 * math.pi, n=16, w=w),
+            decal.line([(x + 0.12 * h, y - 0.1 * h), (x + 0.26 * h, y - 0.34 * h)], w * 0.8)]
+
+
+SIGNS = {"Aa1": (_sieve, 0.5), "G43": (_chick, 0.36), "I9": (_viper, 0.72), "S29": (_cloth, 0.32),
+         "U23": (_chisel, 0.34), "Z2": (_plural, 0.36), "D60": (_vase, 0.5)}   # code -> (draw, advance in h)
+
+
+def crew_mark(gang="friends_of_khufu", seed=4, slant=0.12, width=36.0, size=(1024, 512), h=None):
+    """Strokes of a gang name: GANGS[gang] signs right to left, centred, brush `width` px, slanted like a quick
+    hand (`slant` = shear of x by -y), each stroke and point jittered (seeded). h: sign height in px (default:
+    fits the image). Paint order = reading order, so a decal reveal writes the name as a scribe would."""
+    codes = GANGS[gang]
+    W, H = size
+    rnd = random.Random(seed)
+    h = h or min(0.62 * H, 0.92 * W / sum(SIGNS[c][1] for c in codes))
+    adv = [SIGNS[c][1] * h for c in codes]
+    x = W / 2 + sum(adv) / 2
+    yc = H * 0.5
+    out = []
+    for c, a in zip(codes, adv):
+        draw = SIGNS[c][0]
+        cx, cy = x - a / 2, yc + rnd.uniform(-0.04, 0.04) * h
+        for pts, w in draw(cx, cy, h, width * rnd.uniform(0.9, 1.1)):
+            ox, oy = rnd.uniform(-3.0, 3.0), rnd.uniform(-3.0, 3.0)
+            out.append(([(px - slant * (py - yc) + ox + rnd.uniform(-1.2, 1.2), py + oy + rnd.uniform(-1.2, 1.2))
+                         for px, py in pts], w))
+        x -= a
+    return out

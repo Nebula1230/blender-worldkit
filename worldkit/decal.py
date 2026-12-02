@@ -11,6 +11,10 @@ Helpers: `line(pts, w)`, `arc(cx, cy, rx, ry, a0, a1, n, w)` and `rounded_rect(.
 Image and material are cached by name; the image is packed into the .blend (render jobs need no files).
 Readability guard: `contrast(material, base_albedo)` estimates the mark's Weber luminance contrast against the
 surface it is painted on, after opacity and wear (worldkit.hero.qa flags marks below hero.MIN_CONTRAST).
+Hand-made guards (pure python): `handmade_issues(strokes, size)` flags ruled geometry in a mark meant to be
+painted by hand (a closed frame such as a neat cartouche, a ruled guide line); `stroke_m(strokes, size, width_m)`
+is the brush width in metres once on the object (thin strokes vanish at a distance: hero.MIN_STROKE_M);
+`reveal_share(t, reveal)` the share painted at time t (hero.qa: a mark already painted when its shot opens).
 """
 import math
 
@@ -47,6 +51,49 @@ def contrast(m, base_albedo, coverage=1.0):
     base = _lum(base_albedo) or 1e-6
     a = float(get("wk_opacity", 0.93)) * survival(float(get("wk_wear", 0.0))) * coverage
     return max(0.0, a * (base - paint) / base)
+
+
+def reveal_share(t, reveal):
+    """Share of a mark painted at time t (s) for material(reveal=(t0, t1)) (None: always fully painted)."""
+    if not reveal:
+        return 1.0
+    t0, t1 = reveal
+    return min(1.0, max(0.0, (t - t0) / max(1e-6, t1 - t0)))
+
+
+def stroke_m(strokes, size, width_m):
+    """Median brush width of `strokes` in metres when the `size` (W, H) px image spans `width_m` m."""
+    ws = sorted(w for _p, w in strokes) or [0.0]
+    return ws[len(ws) // 2] * width_m / float(size[0])
+
+
+def _closed(pts, tol):
+    return len(pts) > 3 and math.dist(pts[0], pts[-1]) <= tol
+
+
+def _straightness(pts):
+    """Largest distance (px) of a polyline's points from its end-to-end chord, and the chord length."""
+    (ax, ay), (bx, by) = pts[0], pts[-1]
+    L = math.hypot(bx - ax, by - ay) or 1e-6
+    return max(abs((bx - ax) * (ay - y) - (ax - x) * (by - ay)) / L for x, y in pts), L
+
+
+def handmade_issues(strokes, size=(1024, 512), frame=0.35, line=0.45, straight=0.012):
+    """Ruled geometry in a mark meant to be dashed off by hand: [(kind, stroke index, value)].
+    ruled_frame: a closed stroke enclosing > `frame` of the image width or > 2x `frame` of its height (a neat
+    cartouche or border); ruled_line: a stroke longer than `line` x width whose points stay within `straight` x its
+    length of the chord (a ruled guide line). Small closed loops (a sign's ring) and short strokes are fine."""
+    W, H = size
+    out = []
+    for i, (pts, _w) in enumerate(strokes):
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        if _closed(pts, 0.02 * W) and (max(xs) - min(xs) > frame * W or max(ys) - min(ys) > 2 * frame * H):
+            out.append(("ruled_frame", i, round((max(xs) - min(xs)) / W, 2)))
+            continue
+        dev, L = _straightness(pts)
+        if L > line * W and dev <= straight * L:
+            out.append(("ruled_line", i, round(L / W, 2)))
+    return out
 
 
 def line(pts, w=11.0):
@@ -133,6 +180,8 @@ def material(name, img, colour=OCHRE, roughness=0.88, opacity=0.93,
     m["wk_colour"] = [list(c) for c in colour]
     m["wk_opacity"] = float(opacity)
     m["wk_wear"] = float(wear)
+    if reveal:
+        m["wk_reveal"] = [float(reveal[0]), float(reveal[1])]
     m.use_nodes = True
     nt = m.node_tree
     b = nt.nodes["Principled BSDF"]
@@ -222,4 +271,5 @@ def on_face(obj, face, size, material, name=None, fill=0.86, aspect=2.0, height=
     ob.parent = obj
     ob.visible_shadow = False
     ob["detailed"] = 1
+    ob["wk_decal_m"] = (round(w, 4), round(h, 4))            # its size on the object (hero.qa: stroke width in m)
     return ob

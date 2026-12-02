@@ -19,7 +19,8 @@ The garments, skin and hair are the engine's (worldkit.garments); this kit only 
     hanging ties; it hangs from N_SKIRT skirt bones whose fall from the belt (HANG), sway and leg collisions are
     simulated once per motion and keyed into the action (garments.bake): the cloth moves at no render cost.
   - Hand tools: a one-piece wooden mallet, a copper chisel, wooden levers and staffs, a reed brush with a pot
-    of red ochre, a linen grain sack, a clay jar.
+    of red ochre, a grain sack of coarse sack cloth (garments "sackcloth", tied neck), a clay jar. prop_grip(kind)
+    gives where a hand holds each (agents tags the prop; peopleqa hand_prop_detached checks the hand stays on it).
 Material names keep the v5 suffixes (skin5_, linen5_, hair5_, wood5, copper5, ochre5, jar_clay) so caches
 built before the split still match; garment units go to the library as garment/egypt_kilt_<hash> and
 garment/egypt_headcloth_<hash>.
@@ -234,6 +235,98 @@ def ochre_material():
     return AG.plain_material("ochre5", (0.36, 0.06, 0.025), 0.45, grain=0.1)
 
 
+def sack_material():
+    """Grain sack: garments "sackcloth" (coarse, dark tan, matte; preview audit AQBC-24: a linen sack read as a white
+    plastic cylinder in the sun)."""
+    return G.cloth_material(dict(preset="sackcloth", name="sack5"))
+
+
+def cord_material():
+    return AG.plain_material("sack_cord5", (0.20, 0.14, 0.075), 0.92, grain=0.3)
+
+
+def sack_mesh(name, mat, length=0.58, girth=0.13, seed=5):
+    """A full grain sack slung over a shoulder: long axis Y, a heavy belly sagging at both ends (it drapes over the
+    shoulder), flatter underneath, lumpy, the neck gathered and tied with a cord near +Y and a tuft of cloth past
+    the tie. UVs in metres (the weave reads at its real size). Origin at the shoulder contact."""
+    rnd = random.Random(seed)
+    ph = [rnd.uniform(0, 6.3) for _ in range(3)]
+    NS, NR = 18, 26
+    y0 = -0.47 * length
+    bm = bmesh.new()
+    uvl = bm.loops.layers.uv.new("UVMap")
+    rings = []
+    for j in range(NR + 1):
+        t = j / NR
+        y = y0 + length * t
+        if t < 0.80:                                                      # the belly, rounded at the bottom end
+            r = girth * math.sin(math.pi * (0.08 + 0.72 * t / 0.80)) ** 0.45
+        elif t < 0.90:                                                    # gathered toward the tie
+            r = girth * (0.79 - 0.59 * (t - 0.80) / 0.10)
+        else:                                                             # the tuft past the cord
+            r = girth * (0.20 + 0.25 * (t - 0.90) / 0.10)
+        r = max(r, 0.012)
+        sag = -1.1 * (y - 0.03) ** 2                                      # both ends hang lower than the shoulder
+        ring = []
+        for k in range(NS):
+            a = 2 * math.pi * k / NS
+            ca, sa = math.cos(a), math.sin(a)
+            lump = 1.0 + 0.07 * math.sin(3 * a + ph[0] + 9 * t) * math.sin(11 * t + ph[1]) + 0.04 * math.sin(5 * a + ph[2])
+            rz = r * (0.82 if sa > 0 else 0.62)                           # settled: flatter underneath
+            ring.append(bm.verts.new((r * ca * lump, y, sag + rz * sa * lump)))
+        rings.append(ring)
+    for j in range(NR):
+        a, b = rings[j], rings[j + 1]
+        for k in range(NS):
+            f = bm.faces.new((a[k], a[(k + 1) % NS], b[(k + 1) % NS], b[k]))
+            f.smooth = True
+            for lp, (kk, jj) in zip(f.loops, ((k, j), (k + 1, j), (k + 1, j + 1), (k, j + 1))):
+                lp[uvl].uv = (2 * math.pi * girth * kk / NS, y0 + length * jj / NR)
+    bm.faces.new(rings[0][::-1]).smooth = True
+    bm.faces.new(rings[-1]).smooth = True
+    yt = y0 + length * 0.88                                               # the tie: a cord ring around the neck
+    zt = -1.1 * (yt - 0.03) ** 2
+    rt = girth * 0.25
+    cord = []
+    for k in range(NS):
+        a = 2 * math.pi * k / NS
+        cord.append([bm.verts.new((math.cos(a) * (rt + 0.008 * math.cos(b_)), yt + 0.008 * math.sin(b_),
+                                   zt + math.sin(a) * (rt + 0.008 * math.cos(b_)) * 0.75))
+                     for b_ in (2 * math.pi * i / 6 for i in range(6))])
+    cord_faces = []
+    for k in range(NS):
+        a, b = cord[k], cord[(k + 1) % NS]
+        for i in range(6):
+            cord_faces.append(bm.faces.new((a[i], b[i], b[(i + 1) % 6], a[(i + 1) % 6])))
+    for f in cord_faces:
+        f.material_index = 1
+        f.smooth = True
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    me.materials.append(mat)
+    me.materials.append(cord_material())
+    return me
+
+
+# where a hand holds each prop (worldkit.agents tags it, worldkit.peopleqa hand_prop_detached checks it): the grip
+# segment along the mesh's local Z (z0, z1) and its radius
+GRIPS = {"mallet": (-0.075, 0.06, 0.016), "chisel": (-0.08, 0.075, 0.009), "brush": (-0.09, 0.09, 0.005),
+         "pot": (-0.03, 0.006, 0.055), "jar": (0.0, 0.33, 0.13)}
+
+
+def prop_grip(kind, length=None):
+    """(z0, z1, radius) of the part of prop `kind` a hand may hold (worldkit.agents hook); None: not hand-held.
+    lever / staff: `length` is the prop_mesh length (the pole runs from -length to its top)."""
+    if kind == "lever":
+        L = length or 1.8
+        return (-min(0.9, L - 0.3), 0.32, 0.036)
+    if kind == "staff":
+        L = length or 1.0
+        return (-L, 0.755, 0.02)
+    return GRIPS.get(kind)
+
+
 
 
 # ---------------------------------------------------------------- costume hooks: hand props
@@ -275,24 +368,11 @@ def prop_mesh(kind, length=None):
             if p.center.z < -0.005 and abs(p.normal.z) > 0.9 and p.center.z > -0.02:
                 p.material_index = 1
         return me
-    if kind == "sack":       # linen sack of grain, lumpy
+    if kind == "sack":       # grain sack of coarse sack cloth: a full belly, a gathered neck tied with cord
         me = bpy.data.meshes.get("prop_sack")
         if me:
             return me
-        bm = bmesh.new()
-        bmesh.ops.create_uvsphere(bm, u_segments=20, v_segments=12, radius=1.0)
-        rnd = random.Random(5)
-        ph = [rnd.uniform(0, 6) for _ in range(3)]
-        for v in bm.verts:
-            x, y, z = v.co
-            v.co = Vector((x * 0.13, y * 0.25, z * 0.11 * (1 - 0.25 * max(0.0, -z))))
-            v.co *= 1.0 + 0.06 * math.sin(7 * x + ph[0]) * math.sin(5 * y + ph[1]) + 0.04 * math.sin(9 * z + ph[2])
-        for f in bm.faces:
-            f.smooth = True
-        me = bpy.data.meshes.new("prop_sack")
-        bm.to_mesh(me)
-        bm.free()
-        me.materials.append(linen_material(3))
+        me = sack_mesh("prop_sack", sack_material())
         return me
     if kind == "fulcrum":    # squared timber block a lever rests on (top at `length` m), weathered, rope-worn
         H = round(length or 0.22, 3)

@@ -33,11 +33,13 @@ def configure(ctx, res):
                   "hero_at": P("vec2", [0.5, 0.4], doc="(u, v) on the wall face, 0..1"),
                   "hero_size": P("vec2", [1.3, 0.85], doc="(length, height) of the hero block"),
                   "arch": P("dict", None, doc="{at, width, height}: a pointed-arch doorway"),
-                  "thickness": P("float", 0.9, range=(0.1, 5))},
+                  "thickness": P("float", 0.9, range=(0.1, 5)),
+                  "hero_clear": P("float", 1.4, range=(0.0, 10), doc="m kept free of other spolia around the hero")},
           cost="cpu-build,network", licence=LIC,
           example={"length": 12, "height": 6, "arch": {"at": 0.25, "width": 2.2, "height": 3.4}})
-def wall(ctx, name, length, height, origin, facing, seed, spolia, hero_at, hero_size, arch, thickness):
+def wall(ctx, name, length, height, origin, facing, seed, spolia, hero_at, hero_size, arch, thickness, hero_clear=1.4):
     from worldkit.kits import medieval_cairo as MC
     root, hero = MC.wall(name, length=length, height=height, origin=tuple(origin), facing=facing, seed=seed,
-                         spolia=spolia, hero_at=tuple(hero_at), hero_size=tuple(hero_size), arch=arch, thickness=thickness)
+                         spolia=spolia, hero_at=tuple(hero_at), hero_size=tuple(hero_size), arch=arch, thickness=thickness,
+                         hero_clear=hero_clear)
     return {"root": root, "hero": hero}

@@ -103,6 +103,31 @@ def terrain_material(ctx, name, layers, res):
     return terrain.blend_material(name, lys, res=res)
 
 
+@register("terrain.tracks", doc="Trodden haul roads painted into a terrain material (worldkit.terrain.add_tracks): "
+          "compacted darker ground, runner grooves, no ripples, soft edges; never a mesh decal. Calls accumulate.",
+          params={"material": P("str"), "paths": P("list", doc="[[[x, y], ...], ...] or [{pts, width}, ...]"),
+                  "width": P("float", 6.0, range=(0.5, 60.0)), "gauge": P("float", 0.84)},
+          cost="cpu-build", licence="procedural", stage="ground",
+          example={"material": "terrain_mat", "paths": [[[-200, 0], [0, 40], [120, 40]]], "width": 7})
+def terrain_tracks(ctx, material, paths, width, gauge):
+    import bpy
+    from worldkit import terrain
+    return terrain.add_tracks(bpy.data.materials[material], paths, width=width, gauge=gauge)
+
+
+@register("shores.reeds", doc="Reed clumps in patches along the real banks of rectangular water surfaces "
+          "(worldkit.shores): none where another surface continues the water, none in open water.",
+          params={"props": P("ref"), "rects": P("list", doc="[[x0, x1, y0, y1], ...] water surfaces"),
+                  "kind": P("str", "reed"), "seed": P("int", 99), "probe": P("float", 1.5), "name": P("str", "reeds"),
+                  "cell": P("float", 60.0)},
+          cost="cpu-build", licence="procedural", stage="water",
+          example={"props": "@egypt_ok.props", "rects": [[310, 450, -70, 70], [450, 1600, -22, 22]]})
+def shore_reeds(ctx, props, rects, kind, seed, probe, name, cell):
+    from worldkit import shores
+    pts = shores.reeds([tuple(r) for r in rects], props["kinds"].get(kind, []), seed=seed, probe=probe)
+    return {"points": pts, "objects": _place(ctx, name, props, pts, cell)}
+
+
 @register("terrain.dem", doc="Real elevation (SRTM GL1, public domain) around a place, as a height function in scene "
           "metres (worldkit.terrain.DEM): pass it as terrain.landforms base (@dem). Tiles download once.",
           params={"lat": P("float", range=(-90, 90)), "lon": P("float", range=(-180, 180)),

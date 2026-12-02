@@ -7,7 +7,7 @@
     # or one hero: worldkit.characters.cast("human", FAM.spec("woman", 7), costume=FAM)
 
 A costume plugin with the same hooks as worldkit.kits.egypt_ok.costume (skin, prepare, head, dress, bake,
-prop_mesh); men's kilts, heads and tools are delegated to it, so the two mix in one library. The garments are
+prop_mesh, prop_grip); men's kilts, heads and tools are delegated to it, so the two mix in one library. The garments are
 worldkit.garments patterns with this kit's values (dress_params, the base costume's kilt_params).
 Body spec keys read here (on top of the base costume's tone / head):
     kind      a worldkit.characters PRESETS kind (woman, girl, boy, child, toddler, elder_man, elder_woman...)
@@ -322,3 +322,12 @@ def prop_mesh(kind, length=None):
         return AG.lathe("prop_bread_mould", [(0.0, -0.22), (0.03, -0.21), (0.08, -0.08), (0.11, 0.0), (0.105, 0.01),
                                              (0.0, 0.0)], 18, BASE.clay_material())
     return BASE.prop_mesh(kind, length)
+
+
+def prop_grip(kind, length=None):
+    """Where a hand holds a prop (base costume's GRIPS; the basket by its rim)."""
+    if kind == "basket":
+        return (0.0, 0.115, 0.19)
+    if kind == "bread_mould":
+        return (-0.22, 0.0, 0.11)
+    return BASE.prop_grip(kind, length)

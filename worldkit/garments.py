@@ -70,6 +70,10 @@ PRESETS = {
                     sss=0.1, weave=620.0, weave_trim=320.0, crease=2.0, bump=0.14, grain=0.0, aniso=0.0, coat=0.0),
     "silk":    dict(color=(0.70, 0.62, 0.50), warm=(0.97, 0.95, 0.92), rough=0.32, sheen=0.3, sheen_rough=None,
                     sss=0.15, weave=1200.0, weave_trim=700.0, crease=1.5, bump=0.05, grain=0.0, aniso=0.6, coat=0.0),
+    # coarse sack cloth (grain sacks, bags: hessian, palm fibre, halfa grass): loose heavy weave, dark tan, fully
+    # matte; never a bleached linen (a pale smooth sack in the sun reads as a white plastic cylinder)
+    "sackcloth": dict(color=(0.29, 0.22, 0.14), warm=(0.94, 0.9, 0.84), rough=0.97, sheen=0.25, sheen_rough=0.7,
+                      sss=0.0, weave=95.0, weave_trim=60.0, crease=1.8, bump=0.45, grain=0.0, aniso=0.0, coat=0.0),
 }
 DYES = {   # natural dyes, linear RGB of a full-strength dye on undyed cloth
     "undyed": None, "madder": (0.42, 0.07, 0.045), "kermes": (0.45, 0.03, 0.05), "indigo": (0.04, 0.07, 0.2),
@@ -462,6 +466,56 @@ def tilt_deg(top, bottom):
 def drift(rest, now):
     """Distance between a garment anchor at rest and now, both in the anchor bone's space (m)."""
     return _dist(rest, now)
+
+
+# ---------------------------------------------------------------- hand props (pure: agents placement, peopleqa guards)
+GRIP_TOL = 0.06          # m between a palm and the surface of the prop it holds (peopleqa hand_prop_detached)
+STAFF_LEAN = 25.0        # deg off vertical: a planted staff leaning more is held by a gesturing hand
+STAFF_TOP = 0.32         # m of staff above the farthest palm (an official's staff reaches the shoulder)
+
+
+def seg_dist(p, a, b):
+    """Distance from point p to the segment a-b (3-tuples)."""
+    ab = [b[i] - a[i] for i in range(3)]
+    L2 = sum(c * c for c in ab)
+    t = 0.0 if L2 < 1e-12 else min(1.0, max(0.0, sum((p[i] - a[i]) * ab[i] for i in range(3)) / L2))
+    return _dist(p, [a[i] + ab[i] * t for i in range(3)])
+
+
+def grip_gap(palm, p0, p1, radius=0.0):
+    """How far (m) a palm is from the surface of the prop it should hold, the prop's grip being the segment p0-p1
+    of `radius` (0: the palm touches it or closes around it)."""
+    return max(0.0, seg_dist(palm, p0, p1) - radius)
+
+
+def staff_plan(palm_track, side=1.0, out=0.10, ahead=0.06, top=STAFF_TOP, ground=0.0):
+    """A staff planted on the ground beside the hand that holds it, from that palm's positions over the motion
+    (armature space, the rig facing -Y; side +1 when the hand is on the +X side): dict(foot, length, lean, slide).
+    foot: under the mean palm, `out` m outward and `ahead` m forward, on `ground` (fixed: the staff does not walk);
+    length: the farthest palm from the foot + `top` (the hand never runs off the staff's end); lean: the largest
+    angle (deg) of foot -> palm off vertical (> STAFF_LEAN: the hand gestures, the staff would swing like a pole);
+    slide: how far (m) the hand slides along the staff over the motion."""
+    pts = [tuple(float(c) for c in q) for q in palm_track]
+    if not pts:
+        raise ValueError("staff_plan: empty palm track")
+    n = len(pts)
+    m = [sum(q[i] for q in pts) / n for i in range(3)]
+    foot = (m[0] + (1.0 if side >= 0 else -1.0) * out, m[1] - ahead, ground)
+    ds = [_dist(q, foot) for q in pts]
+    lean = max(tilt_deg(q, foot) for q in pts)
+    return dict(foot=foot, length=max(ds) + top, lean=lean, slide=max(ds) - min(ds))
+
+
+def staff_hand(leans, want="Left", limit=STAFF_LEAN):
+    """Which hand holds a planted staff: `want` ("Left" / "Right"), unless it gestures (lean > limit) and the other
+    hand is calmer; "auto": the calmer hand. leans: {"Left": deg, "Right": deg} (staff_plan lean)."""
+    other = {"Left": "Right", "Right": "Left"}
+    if want not in other:
+        return min(sorted(leans), key=lambda k: leans[k])
+    o = other[want]
+    if leans.get(want, 0.0) > limit and o in leans and leans[o] < leans[want]:
+        return o
+    return want
 
 
 # ---------------------------------------------------------------- library units (pure)
@@ -1659,15 +1713,33 @@ def head_shell(ctx, style, material=None, offset=None, hairline=None, name=None,
         for k in range(K):
             faces.append((bm.faces.new((a[k], b[k], b[k + 1], a[k + 1])), ia, k))
         faces.append((bm.faces.new((a[K], b[K], pole)), ia, K))
-    if st["flap"]:                                                        # flap hanging over the nape
+    if st["flap"]:                                                        # flap lying over the nape
+        # the cloth lies on the neck and the top of the back (each row on the body surface, `off` out, skinned like
+        # the body under it), its hem rounded toward the sides: never a stiff plate standing off the neck that
+        # swings with the head like a bib or a towel (preview audit DEFG-18; peopleqa garment_standoff)
         back = [ia for ia in range(NAZ) if abs(math.degrees(2 * math.pi * ia / NAZ) - 180) < 52]
+        try:
+            skin_tree = _bvh_rest(ctx, worn=False)[0]
+        except Exception:                                                 # noqa: BLE001  (no body mesh: plain drop)
+            skin_tree = None
         flap = {}
         for ia in back:
             a = 2 * math.pi * ia / NAZ
-            p0 = cols[ia][0].co
+            p0 = cols[ia][0].co.copy()
             outw = Vector((math.sin(a), -math.cos(a), 0))
-            flap[ia] = [cols[ia][0]] + [bm.verts.new(p0 + Vector((0, 0, -0.045 * s)) + outw * (0.006 * s))
-                                        for s in range(1, st["flap"] + 1)]
+            side = abs(math.degrees(a) - 180) / 52.0                       # 0 at the spine, 1 at the flap's edge
+            drop = 0.045 * (1.0 - 0.45 * side * side) * (1.0 + 0.08 * (rnd.random() - 0.5))
+            row = [cols[ia][0]]
+            for s in range(1, st["flap"] + 1):
+                p = p0 + Vector((0, 0, -drop * s)) + outw * (0.006 * s)
+                if skin_tree is not None:
+                    loc, nrm, _i, d = skin_tree.find_nearest(p)
+                    if loc is not None and d < 0.08:
+                        if nrm.dot(outw) < 0:
+                            nrm = -nrm
+                        p = loc + nrm * (off + 0.002 * s)
+                row.append(bm.verts.new(p))
+            flap[ia] = row
         for ia in back:
             if (ia + 1) % NAZ in flap:
                 a, b = flap[ia], flap[(ia + 1) % NAZ]

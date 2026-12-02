@@ -389,62 +389,119 @@ def blend_material(name, layers, res="2k"):
     return mat
 
 
-def add_tracks(mat, paths, width=6.0, cell=0.25, gauge=0.84, name=None, max_px=4096):
-    """Trodden haul tracks on an existing terrain material (any blend_material, or any material whose objects
-    sit at the world origin): along each path (a polyline of (x, y)) a band `width` m wide of compacted, darker,
-    smoother ground with no wind ripples, scored by sledge-runner grooves `gauge` m apart (many passages, so
-    several offset pairs) and fading out at its edges. A busy work site is never pristine ripple sand.
-    Baked once into a small mask image (R: track, G: lateral offset), packed into the .blend. Returns the image."""
+def track_paths(paths, width=6.0):
+    """Normalise track paths: each entry a polyline [(x, y), ...], a (polyline, width) pair or a dict
+    {"pts": polyline, "width": w}; returns [{"pts": [[x, y], ...], "width": w}] (polylines of < 2 points dropped)."""
+    out = []
+    for p in paths or ():
+        if isinstance(p, dict):
+            pts, w = p.get("pts", ()), p.get("width", width)
+        elif len(p) == 2 and isinstance(p[1], (int, float)) and not isinstance(p[0], (int, float)):
+            pts, w = p
+        else:
+            pts, w = p, width
+        pts = [[float(q[0]), float(q[1])] for q in pts]
+        if len(pts) >= 2 and float(w) > 0:
+            out.append({"pts": pts, "width": float(w)})
+    return out
+
+
+def track_mask(paths, width=6.0, cell=0.25, max_px=4096):
+    """The haul-track mask of add_tracks, pure numpy (no Blender): dict(rgba (ny, nx, 4) float32, x0, y0, cell, nx,
+    ny, wref). R: the track (1 on it, a soft edge from 0.7 to 1.3 of each path's half width, 0 beyond), G: the
+    signed lateral offset from the nearest path's axis / (2 wref) + 0.5 (wref: the widest path; the runner grooves
+    read it). Paths as track_paths() takes them (each its own width). None when there is no segment."""
     import numpy as np
-    segs = []
-    for pts in paths:
-        segs += [((float(a[0]), float(a[1])), (float(b[0]), float(b[1]))) for a, b in zip(pts[:-1], pts[1:])]
+    tracks = track_paths(paths, width)
+    segs = [((a[0], a[1]), (b[0], b[1]), t["width"] / 2) for t in tracks for a, b in zip(t["pts"][:-1], t["pts"][1:])]
     if not segs:
         return None
-    pad = width * 1.5
-    x0 = min(min(a[0], b[0]) for a, b in segs) - pad
-    x1 = max(max(a[0], b[0]) for a, b in segs) + pad
-    y0 = min(min(a[1], b[1]) for a, b in segs) - pad
-    y1 = max(max(a[1], b[1]) for a, b in segs) + pad
+    wref = max(t["width"] for t in tracks)
+    pad = wref * 1.5
+    x0 = min(min(a[0], b[0]) for a, b, _ in segs) - pad
+    x1 = max(max(a[0], b[0]) for a, b, _ in segs) + pad
+    y0 = min(min(a[1], b[1]) for a, b, _ in segs) - pad
+    y1 = max(max(a[1], b[1]) for a, b, _ in segs) + pad
     c = max(cell, (x1 - x0) / max_px, (y1 - y0) / max_px)
     nx, ny = int(math.ceil((x1 - x0) / c)), int(math.ceil((y1 - y0) / c))
     X, Y = np.meshgrid(x0 + (np.arange(nx) + 0.5) * c, y0 + (np.arange(ny) + 0.5) * c)
-    best = np.full(X.shape, 1e9, np.float32)
+    best = np.full(X.shape, 1e9, np.float32)                 # distance / half width (1 = the path's edge)
     lat = np.zeros(X.shape, np.float32)
-    for (ax, ay), (bx, by) in segs:
+    for (ax, ay), (bx, by), hw in segs:
         dx, dy = bx - ax, by - ay
         L2 = max(dx * dx + dy * dy, 1e-9)
         u = np.clip(((X - ax) * dx + (Y - ay) * dy) / L2, 0.0, 1.0)
         px, py = X - (ax + u * dx), Y - (ay + u * dy)
         d = np.hypot(px, py)
+        q = d / hw
         side = np.sign(px * -dy + py * dx)
-        nearer = d < best
-        best = np.where(nearer, d, best)
+        nearer = q < best
+        best = np.where(nearer, q, best)
         lat = np.where(nearer, d * side, lat)
-    hw = width / 2
-    t = np.clip((best - hw * 0.7) / (hw * 0.6), 0.0, 1.0)
-    mask = 1.0 - t * t * (3 - 2 * t)
+    t = np.clip((best - 0.7) / 0.6, 0.0, 1.0)
     rgba = np.zeros((ny, nx, 4), np.float32)
-    rgba[..., 0] = mask
-    rgba[..., 1] = np.clip(lat / (2 * width) + 0.5, 0.0, 1.0)
+    rgba[..., 0] = 1.0 - t * t * (3 - 2 * t)
+    rgba[..., 1] = np.clip(lat / (2 * wref) + 0.5, 0.0, 1.0)
     rgba[..., 3] = 1.0
-    name = name or f"wk_tracks_{mat.name}"
+    return dict(rgba=rgba, x0=x0, y0=y0, cell=c, nx=nx, ny=ny, wref=wref)
+
+
+def add_tracks(mat, paths, width=6.0, cell=0.25, gauge=0.84, name=None, max_px=4096):
+    """Trodden haul tracks on an existing terrain material (any blend_material, or any material whose objects
+    sit at the world origin): along each path (a polyline of (x, y), or (polyline, width) / {"pts", "width"} for
+    its own width) a band `width` m wide of compacted, darker, smoother ground with no wind ripples, scored by
+    sledge-runner grooves `gauge` m apart (many passages, so several offset pairs) and fading out at its edges.
+    A busy work site is never pristine ripple sand, and a road is never a mesh decal laid over the ground (hard
+    edges, its own tiled texture, floating over or buried in the relief: worldqa ground_decal).
+    Baked once into a small mask image (R: track, G: lateral offset), packed into the .blend. Calls accumulate:
+    a second call on the same material adds its paths to the ones already there (one mask, one node chain), so
+    project glue and builders can each lay their roads. Returns the image."""
+    import json
+    old = []
+    if mat.get("wk_tracks_paths"):
+        try:
+            old = json.loads(mat["wk_tracks_paths"])
+        except ValueError:
+            old = []
+    new = [p for p in track_paths(paths, width) if p not in old]
+    tracks = old + new
+    mk_ = track_mask(tracks, width, cell, max_px)
+    if mk_ is None:
+        return None
+    x0, y0, c, nx, ny, wref = (mk_[k] for k in ("x0", "y0", "cell", "nx", "ny", "wref"))
+    name = mat.get("wk_tracks_image") or name or f"wk_tracks_{mat.name}"
     img = bpy.data.images.get(name)
     if img is not None:
         bpy.data.images.remove(img)
     img = bpy.data.images.new(name, nx, ny, alpha=False)
     img.colorspace_settings.name = "Non-Color"
-    img.pixels.foreach_set(rgba.ravel())
+    img.pixels.foreach_set(mk_["rgba"].ravel())
     img.pack()
+    mat["wk_tracks_paths"] = json.dumps(tracks)
+    mat["wk_tracks_image"] = name
+    mat["wk_tracks"] = len(tracks)
     nt = mat.node_tree
     N, L = nt.nodes, nt.links
+    loc = (-x0 / (nx * c), -y0 / (ny * c), 0.0)
+    scl = (1.0 / (nx * c), 1.0 / (ny * c), 1.0)
+    groove = 2 * wref / (gauge * 0.5)
+    if N.get("wk_tracks_tex") is not None:                 # already laid: new mask, same node chain
+        N["wk_tracks_tex"].image = img
+        N["wk_tracks_map"].inputs["Location"].default_value = loc
+        N["wk_tracks_map"].inputs["Scale"].default_value = scl
+        N["wk_tracks_groove"].inputs[1].default_value = groove
+        print(f"TERRAIN tracks on {mat.name}: +{len(new)} path(s), {len(tracks)} in all, mask {nx}x{ny} @ {c:.2f} m",
+              flush=True)
+        return img
     b = next(n for n in N if n.bl_idname == "ShaderNodeBsdfPrincipled")
     tc = N.new("ShaderNodeTexCoord")
     mp = N.new("ShaderNodeMapping")
-    mp.inputs["Location"].default_value = (-x0 / (nx * c), -y0 / (ny * c), 0.0)
-    mp.inputs["Scale"].default_value = (1.0 / (nx * c), 1.0 / (ny * c), 1.0)
+    mp.name = "wk_tracks_map"
+    mp.inputs["Location"].default_value = loc
+    mp.inputs["Scale"].default_value = scl
     L.new(tc.outputs["Object"], mp.inputs["Vector"])
     tex = N.new("ShaderNodeTexImage")
+    tex.name = "wk_tracks_tex"
     tex.image = img
     tex.extension = "CLIP"
     tex.interpolation = "Linear"
@@ -491,9 +548,10 @@ def add_tracks(mat, paths, width=6.0, cell=0.25, gauge=0.84, name=None, max_px=4
         L.new(mix.outputs[2], sock)
     # runner grooves: pairs `gauge` apart, several offset passages, broken along their length
     off = N.new("ShaderNodeMath")
+    off.name = "wk_tracks_groove"
     off.operation = "MULTIPLY_ADD"
     L.new(sep.outputs["Green"], off.inputs[0])
-    off.inputs[1].default_value = 2 * width / (gauge * 0.5)
+    off.inputs[1].default_value = groove
     off.inputs[2].default_value = 0.37
     fr = N.new("ShaderNodeMath")
     fr.operation = "PINGPONG"
@@ -524,8 +582,7 @@ def add_tracks(mat, paths, width=6.0, cell=0.25, gauge=0.84, name=None, max_px=4
     if nsock.is_linked:
         L.new(nsock.links[0].from_socket, bp.inputs["Normal"])
     L.new(bp.outputs["Normal"], nsock)
-    mat["wk_tracks"] = len(paths)
-    print(f"TERRAIN tracks on {mat.name}: {len(paths)} path(s), {len(segs)} segments, mask {nx}x{ny} @ {c:.2f} m", flush=True)
+    print(f"TERRAIN tracks on {mat.name}: {len(tracks)} path(s), mask {nx}x{ny} @ {c:.2f} m", flush=True)
     return img
 
 

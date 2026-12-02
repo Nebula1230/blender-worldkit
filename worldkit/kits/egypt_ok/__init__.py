@@ -23,7 +23,8 @@ Modules
   proplib    the prop library (props), camp clutter and features, scatter_place (cells, FOOTPRINTS kept clear)
   hauling    hauling sledge with lashed crossbars and the block roped down
   boats      Old Kingdom cargo boat: hull, bipod mast, rig, breathing sail, rowers and oars, steering oars
-  settlement workers' town: houses (yards, roof stairs, clutter), bakeries, jars, galleries
+  settlement workers' town: houses (yards, roof stairs, clutter), bakeries, jars, galleries (used roofs, hatches)
+  masonry    harbour quay (courses, waterline, coping, paving, stairs), long battered walls, mastaba tombs
   marks      painted crew marks as decal strokes (see marks.py)
   costume    workers' linen kilts, headcloths and skin (see costume.py)
 
@@ -56,6 +57,8 @@ _EXPORTS = {
     "hauling": ("sledge",),
     "boats": ("boat", "hull", "bring_to_life", "ROW_STATS"),
     "settlement": ("town", "house", "house_shell", "bakery", "jar", "galleries", "scatter_town_props", "TOWN_PROPS"),
+    "masonry": ("quay", "quay_layout", "battered_wall", "wall_segments", "mastabas", "mastaba_courses", "M_quay",
+                "M_wall", "M_mastaba"),
 }
 _WHERE = {name: mod for mod, names in _EXPORTS.items() for name in names}
 

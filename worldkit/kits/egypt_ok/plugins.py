@@ -134,12 +134,14 @@ def pyramid(ctx, name, half, full_h, height, center, ring, dressed_from, ramp, r
     return PY.build(name, spec, st, at=(center[0], center[1], 0.0), near=near, near_dist=near_dist)
 
 
-@register("egypt_ok.crew_mark", kind="strokes", doc="A work gang's painted mark (stylised hieratic gang name, Khufu's "
-          "cartouche, levelling line): illustrative, label it as such.", params={}, cost="free", licence="procedural",
-          example={})
-def crew_mark(ctx):
+@register("egypt_ok.crew_mark", kind="strokes", doc="A work gang's painted name, dashed off in red ochre with a broad "
+          "brush (real signs in a quick cursive hand, no cartouche frame, no ruled line): illustrative, label it as such.",
+          params={"gang": P("str", "friends_of_khufu", doc="a key of egypt_ok.marks.GANGS"),
+                  "seed": P("int", 4, doc="the scribe's hand (jitter)")},
+          cost="free", licence="procedural", example={"gang": "friends_of_khufu"})
+def crew_mark(ctx, gang="friends_of_khufu", seed=4):
     from worldkit.kits.egypt_ok import marks
-    return marks.crew_mark()
+    return marks.crew_mark(gang, seed=seed)
 
 
 # ---------------------------------------------------------------- close-up surfaces (detail.py)
@@ -237,3 +239,36 @@ def cut_face(ctx, name, a, b, z0, z1, spacing, steps, seed):
 def debris(ctx, name, area, n, seed, z, clumps):
     from worldkit.kits.egypt_ok import detail
     return detail.debris(name, tuple(area), n=n, seed=seed, z=z, clumps=clumps)
+
+
+@register("egypt_ok.quay", kind="builder", doc="A stone harbour quay (masonry.quay): facing courses with a dark "
+          "waterline course, an uneven coping flush with the face, paving, stairs into the water, mooring posts, cargo.",
+          params={"name": P("str", "quay"), "bounds": P("bounds", doc="x0, x1, y0, y1, z0, z1"),
+                  "water": P("str", "+x", choices=("+x", "-x", "+y", "-y")), "seed": P("int", 31),
+                  "stairs": P("int", 3, range=(0, 20)), "posts": P("bool", True), "cargo": P("int", 70, range=(0, 2000))},
+          cost="cpu-build", licence=LIC, example={"bounds": [304, 310, -70, 70, 0, 1.6], "water": "+x"})
+def quay(ctx, name, bounds, water, seed, stairs, posts, cargo):
+    from worldkit.kits.egypt_ok import masonry
+    return masonry.quay(name, *bounds, water=water, seed=seed, stairs=stairs, posts=posts, cargo=cargo)
+
+
+@register("egypt_ok.wall", kind="builder", doc="A long battered wall of big limestone blocks (masonry.battered_wall): "
+          "courses, stretches of weathered uneven height, an optional roofed gateway, rubble at its foot.",
+          params={"name": P("str", "wall"), "a": P("vec2"), "b": P("vec2"), "height": P("float", 9.8),
+                  "base": P("float", 10.0), "top": P("float", 6.4), "gate": P("list", None, doc="[distance from a, width, clear height]"),
+                  "seed": P("int", 0)},
+          cost="cpu-build", licence=LIC, example={"a": [95, -172], "b": [295, -172], "gate": [120, 2.4, 7.0]})
+def wall(ctx, name, a, b, height, base, top, gate, seed):
+    from worldkit.kits.egypt_ok import masonry
+    return masonry.battered_wall(name, tuple(a), tuple(b), height=height, base=base, top=top,
+                                 gate=tuple(gate) if gate else None, seed=seed)
+
+
+@register("egypt_ok.mastabas", kind="builder", doc="A field of mastaba tombs (masonry.mastabas): battered bodies "
+          "laid in courses, chamfered tops, false-door niches and offering chapels on the facing side.",
+          params={"name": P("str", "mastabas"), "sites": P("list", doc="[[cx, cy, w, d, h], ...]"),
+                  "facing": P("str", "+x", choices=("+x", "-x")), "niches": P("int", 2, range=(1, 4)), "chapel": P("bool", True)},
+          cost="cpu-build", licence=LIC, example={"sites": [[222, -45, 12, 24, 5.5], [241, -45, 13, 25, 6.0]]})
+def mastabas(ctx, name, sites, facing, niches, chapel):
+    from worldkit.kits.egypt_ok import masonry
+    return masonry.mastabas(name, [tuple(s) for s in sites], facing=facing, niches=niches, chapel=chapel)

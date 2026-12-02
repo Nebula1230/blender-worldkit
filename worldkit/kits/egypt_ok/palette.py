@@ -21,6 +21,7 @@ PALETTE = {
     "desert_sand": _lin(0.38, 0.30, 0.21),
     "plateau_gravel": _lin(0.38, 0.30, 0.21),      # the same ground as the open desert: no seam between shots
     "wet_sand": _lin(0.21, 0.16, 0.105),
+    "wet_stone": _lin(0.22, 0.19, 0.15),          # masonry at the waterline (quays): darker than the dry courses
     "silt": _lin(0.16, 0.12, 0.085),
     "core_limestone": _lin(0.40, 0.345, 0.27),
     "core_weathered": _lin(0.36, 0.31, 0.24),
@@ -34,13 +35,15 @@ PALETTE = {
 # (palette key, material-name globs); first match wins, Blender's ".001" copies included
 RULES = [
     ("wet_sand", ["wet_sand*"]),
+    ("wet_stone", ["quay_wet*"]),
     ("silt", ["silt*"]),
     ("plateau_gravel", ["plateau*"]),
     ("desert_sand", ["sand*", "dune*", "desert*", "terrain_blend*"]),
     ("tura_limestone", ["tura*", "casing*", "white_block*", "causeway_stone*", "pave*"]),
     ("core_weathered", ["ruin*"]),
     ("core_limestone", ["core_stone*", "core_inst*", "crow_stone*", "chevron*", "fallen*", "rubble*", "debris*",
-                        "nfc_limestone*", "block_stone*", "stair_stone*", "quarry*"]),
+                        "nfc_limestone*", "block_stone*", "stair_stone*", "quarry*", "quay*",
+                        "mastaba*"]),
     ("tafla", ["tafla*"]),
     ("mudbrick", ["mudbrick*"]),
     ("mud_plaster", ["mud_plaster*"]),
