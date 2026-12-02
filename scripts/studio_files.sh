@@ -13,7 +13,8 @@
 #
 # NAME: a tool env (tools/NAME/PYTHON, tools/NAME/.venv) or a conda env (NAME, wk-NAME). A parked env's tool fails
 # with "parked: unpark NAME" instead of running. Renders need none of them; the realism pass needs ComfyUI, the
-# AI 3D tasks gen3d. Env: WORLDKIT_FILE_LIMIT (95000), WORLDKIT_STUDIO_ROOT (the folder the limit counts:
+# AI 3D tasks gen3d. The conda installation outside the workspace counts too (Lightning jobs copy it:
+# /home/zeus/miniconda3; WORLDKIT_COUNT_ALSO=dir1:dir2 overrides). Env: WORLDKIT_FILE_LIMIT (95000), WORLDKIT_STUDIO_ROOT (the folder the limit counts:
 # /teamspace/studios/this_studio when it exists, else $HOME), WORLDKIT_PARKED (<root>/.worldkit_parked).
 set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,6 +33,24 @@ conda_bin() {
            "$(command -v conda 2>/dev/null)"; do
     [[ -n "$c" && -x "$c" ]] && { echo "$c"; return 0; }
   done
+  return 1
+}
+
+# folders counted besides ROOT: the conda installation when it lives outside ROOT (Lightning: /home/zeus/miniconda3,
+# which jobs copy with the Studio, so its envs count against the limit). WORLDKIT_COUNT_ALSO=dir1:dir2 overrides.
+ALSO=()
+if [[ -n "${WORLDKIT_COUNT_ALSO+x}" ]]; then
+  IFS=: read -ra ALSO <<< "$WORLDKIT_COUNT_ALSO"
+elif _c="$(conda_bin)"; then
+  _b="$(cd "$(dirname "$(dirname "$_c")")" && pwd -P)"
+  [[ "$_b" == "$(cd "$ROOT" && pwd -P)"/* ]] || ALSO=("$_b")
+fi
+
+total() { local t n r; t=$(count "$ROOT"); for r in "${ALSO[@]}"; do [[ -d "$r" ]] && t=$((t + $(count "$r"))); done; echo "$t"; }
+
+in_roots() {          # is folder $1 inside a counted folder?
+  local r real; real="$(cd "$1" 2>/dev/null && pwd -P)" || return 1
+  for r in "$ROOT" "${ALSO[@]}"; do [[ -d "$r" && "$real" == "$(cd "$r" && pwd -P)"/* ]] && return 0; done
   return 1
 }
 
@@ -69,9 +88,12 @@ env_dir() {
 }
 
 report() {
-  local total d n
-  total=$(count "$ROOT")
-  echo "== $ROOT: $total files (limit $LIMIT)"
+  local total d n r
+  total=$(total)
+  echo "== $total files counted (limit $LIMIT)"
+  printf "%8d  %s\n" "$(count "$ROOT")" "$ROOT"
+  for r in "${ALSO[@]}"; do [[ -d "$r" ]] && printf "%8d  %s\n" "$(count "$r")" "$r"; done
+  echo "-- largest folders"
   { for d in "$ROOT"/* "$ROOT"/.[!.]* "$TOOLS"/* "$ROOT"/.cache/*; do
       [[ -d "$d" && ! -L "$d" ]] || continue
       printf "%8d  %s\n" "$(count "$d")" "${d#"$ROOT"/}"
@@ -80,7 +102,7 @@ report() {
   for n in "${ORDER[@]}"; do
     d="$(env_dir "$n")"
     if [[ -n "$d" && -d "$d" ]]; then
-      printf "%8d  %-10s %s%s\n" "$(count "$d")" "$n" "$d" "$([[ "$d" == "$ROOT"/* ]] || echo "  (outside $ROOT: not counted)")"
+      printf "%8d  %-10s %s%s\n" "$(count "$d")" "$n" "$d" "$(in_roots "$d" || echo "  (not counted)")"
     elif [[ -f "$PARKED/$n.tar" || -f "$PARKED/$n.tar.zst" || -f "$PARKED/$n.tar.gz" ]]; then
       printf "%8s  %-10s parked\n" "-" "$n"
     fi
@@ -90,7 +112,7 @@ report() {
 
 clean() {
   local before c d
-  before=$(count "$ROOT")
+  before=$(total)
   echo "== clean (caches only)"
   if c="$(conda_bin)"; then "$c" clean -a -y -q >/dev/null 2>&1 && echo "  conda package cache emptied"; fi
   command -v pip >/dev/null && pip cache purge >/dev/null 2>&1
@@ -103,7 +125,7 @@ clean() {
     d="$(env_dir "$n")"
     [[ -n "$d" && -d "$d" && "$d" != "$ROOT"/* ]] && find "$d" -xdev -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null
   done
-  echo "  $before -> $(count "$ROOT") files"
+  echo "  $before -> $(total) files"
 }
 
 park_one() {
@@ -158,10 +180,10 @@ case "$cmd" in
     [[ "${1:-}" == --keep ]] && KEEP=",${2:-},"
     clean
     for n in "${ORDER[@]}"; do
-      (( $(count "$ROOT") <= LIMIT )) && break
+      (( $(total) <= LIMIT )) && break
       [[ "$KEEP" == *",$n,"* ]] && continue
       d="$(env_dir "$n")"
-      [[ -n "$d" && -d "$d" && "$d" == "$ROOT"/* ]] && park_one "$n"
+      [[ -n "$d" && -d "$d" ]] && in_roots "$d" && park_one "$n"
     done
     report
     [[ -d "$PARKED" ]] && echo "restore later with: bash scripts/studio_files.sh unpark NAME (or --all)";;
