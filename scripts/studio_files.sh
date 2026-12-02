@@ -35,17 +35,37 @@ conda_bin() {
   return 1
 }
 
-# the folder of env NAME (the prefix of its interpreter), or nothing
+# a real, parkable Python environment: a venv (pyvenv.cfg) or a conda env (conda-meta) that is not a system
+# folder nor a conda base install (its envs/ would go with it)
+is_env() {
+  local d="$1"
+  [[ -n "$d" && -d "$d" && ! -L "$d" ]] || return 1
+  local real slashes
+  real="$(cd "$d" && pwd -P)"
+  slashes="${real//[^\/]/}"
+  (( ${#slashes} >= 3 )) || return 1                                # /, /usr, /opt/conda...: never a tool's env
+  case "$real" in /usr/*|/bin/*|/lib*|/etc/*|/var/*) return 1;; esac
+  [[ "$real" == "$(cd "$ROOT" && pwd -P)" || "$real" == "$(cd "$HOME" && pwd -P)" ]] && return 1
+  [[ -d "$d/envs" && -d "$d/pkgs" ]] && return 1                    # a conda base installation
+  [[ -f "$d/pyvenv.cfg" || -d "$d/conda-meta" ]]
+}
+
+# the folder of env NAME (the prefix of its interpreter), or nothing when it is not a proper env of its own
 env_dir() {
-  local n="$1" p c
+  local n="$1" p d c
+  [[ -d "$TOOLS/$n/.venv" ]] && is_env "$TOOLS/$n/.venv" && { echo "$TOOLS/$n/.venv"; return 0; }
   if [[ -s "$TOOLS/$n/PYTHON" ]]; then
     p="$(head -1 "$TOOLS/$n/PYTHON")"
-    [[ -n "$p" ]] && { dirname "$(dirname "$p")"; return 0; }
+    if [[ "$p" == /* ]]; then
+      d="$(dirname "$(dirname "$p")")"
+      is_env "$d" && { echo "$d"; return 0; }
+    fi
   fi
-  [[ -d "$TOOLS/$n/.venv" ]] && { echo "$TOOLS/$n/.venv"; return 0; }
   if c="$(conda_bin)"; then
-    "$c" env list 2>/dev/null | awk -v a="$1" -v b="wk-$1" '($1 == a || $1 == b) && NF > 1 { print $NF; exit }'
+    d="$("$c" env list 2>/dev/null | awk -v a="$1" -v b="wk-$1" '($1 == a || $1 == b) && NF > 1 { print $NF; exit }')"
+    is_env "$d" && { echo "$d"; return 0; }
   fi
+  return 0
 }
 
 report() {
@@ -89,7 +109,7 @@ clean() {
 park_one() {
   local n="$1" d size free arch comp
   d="$(env_dir "$n")"
-  [[ -n "$d" && -d "$d" ]] || { echo "  $n: no environment here"; return 1; }
+  [[ -n "$d" ]] && is_env "$d" || { echo "  $n: no environment of its own here (left alone)"; return 1; }
   mkdir -p "$PARKED"
   size=$(du -sk "$d" | cut -f1); free=$(df -Pk "$PARKED" | awk 'NR == 2 { print $4 }')
   (( free > size + 1048576 )) || { echo "  $n: not enough disk to park it (needs $((size / 1048576 + 1)) GB free)"; return 1; }
