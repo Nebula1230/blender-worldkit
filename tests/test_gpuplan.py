@@ -1199,3 +1199,13 @@ def test_fake_builds_never_exceed_ram(fake):
         live += d
         peak = max(peak, live)
     assert peak <= 1, f"{peak} builds at once with a 1000 GB build peak"
+
+
+def test_fake_build_only_builds_every_shot_and_renders_nothing(fake):
+    shots = [{"id": f"S{i}"} for i in range(1, 5)]
+    r, calls = fake(shots, "--build-only", est={s["id"]: 3000 for s in shots}, frames=2, mode_args=("--preview",),
+                    env_extra={"FAKE_BUILD_S": "0.5", "WORLDKIT_PROBE": "0"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sum(1 for c in calls if c.startswith("BUILD ")) == 4      # every shot built once
+    assert not any(c.startswith("START") for c in calls)            # nothing rendered
+    assert "4/4 built" in r.stdout

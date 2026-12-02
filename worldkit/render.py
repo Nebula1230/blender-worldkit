@@ -543,6 +543,18 @@ def device(scale=None):
     if sc.render.engine == "CYCLES" and sc.cycles.device == "GPU":
         if gpu.require_gpu() is None:      # CPU on purpose (WORLDKIT_ALLOW_CPU=1)
             sc.cycles.device = "CPU"
+    elif sc.render.engine == "CYCLES" and sc.cycles.device == "CPU" and os.environ.get("WORLDKIT_ALLOW_CPU") != "1":
+        # a scene built on a CPU-only machine (job.py --build-only) renders on this machine's GPU, with the GPU-side
+        # settings the build could not set there (compositor and denoiser on the GPU, full GI)
+        from worldkit import finish
+        if finish.enable_gpu():
+            sc.cycles.device = "GPU"
+            if hasattr(sc.render, "compositor_device"):
+                sc.render.compositor_device = "GPU"
+            if hasattr(sc.cycles, "denoising_use_gpu"):
+                sc.cycles.denoising_use_gpu = True
+            sc.cycles.use_fast_gi = False
+            print("[render] scene built on a CPU machine: rendering on the GPU", flush=True)
     rq = os.environ.get("WORLDKIT_RENDER_QUALITY")
     if rq:
         render_quality(sc, rq)

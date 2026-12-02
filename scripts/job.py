@@ -15,6 +15,8 @@
                                                 # RIFE: post/reelpost.py --step 2), a quality preset, a fixed
                                                 # number of render workers per shot (no automatic growth)
     python3 scripts/job.py --no-prebuild        # don't build the next shot on the CPU while one renders
+    python3 scripts/job.py --preview --build-only   # only build every shot's scene (CPU machine, no GPU), in
+                                                # parallel; the render run on the GPU then reuses them at once
     python3 scripts/job.py --look --pack        # also pack everything into one archive (scripts/results.py)
     python3 scripts/job.py --parallel-shots 2   # at most 2 shots at once on the GPU(s), 1 render each
                                                 # (WORLDKIT_JOBS_PER_SHOT=2 for 2 each); a shot starts only
@@ -346,6 +348,44 @@ def _mem_available_gb():
     return 0.0
 
 
+def build_all(cmds, env, max_builds=None):
+    """--build-only: render_scene.sh --build-only for every shot, several at once (cores/2, RAM total - 4 GB divided
+    by WORLDKIT_BUILD_RAM_GB (10), WORLDKIT_MAX_BUILDS), each one waiting while free RAM is under its peak.
+    Returns the number of failed builds (the exit code)."""
+    cores = os.cpu_count() or 2
+    try:
+        tot = next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemTotal:")) / 1024 ** 2
+    except (OSError, StopIteration):
+        tot = 16.0
+    per = float(os.environ.get("WORLDKIT_BUILD_RAM_GB", "10"))
+    cap = max(1, min(int(max_builds or 64), cores // 2, int(max(0.0, tot - 4.0) // per)))
+    env = dict(env, WORLDKIT_ALLOW_CPU=env.get("WORLDKIT_ALLOW_CPU", "1"))
+    print(f"\n== build only: {len(cmds)} shot(s), up to {cap} at once ({cores} cores, {tot:.0f} GB RAM)", flush=True)
+    todo, running, failed, t0 = list(cmds), {}, [], time.time()
+    while todo or running:
+        for sid in list(running):
+            p, ts = running[sid]
+            if p.poll() is not None:
+                running.pop(sid)
+                ok = p.returncode == 0
+                failed += [] if ok else [sid]
+                print(f"   {sid}: {'built' if ok else 'FAILED (see its logs/build.log)'} in {(time.time() - ts) / 60:.1f} min",
+                      flush=True)
+        while todo and len(running) < cap and (not running or _mem_available_gb() >= per + 2.0):
+            sid, q, cmd = todo.pop(0)
+            out = cmd[cmd.index("--out") + 1]
+            os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+            bcmd = cmd[:cmd.index("--") if "--" in cmd else len(cmd)] + ["--build-only"] + \
+                (cmd[cmd.index("--"):] if "--" in cmd else [])
+            log = open(os.path.join(out, "logs", "prebuild.log"), "w")
+            running[sid] = (subprocess.Popen(bcmd, env=env, stdout=log, stderr=subprocess.STDOUT), time.time())
+            print(f"   {sid}: building", flush=True)
+        time.sleep(float(os.environ.get("WORLDKIT_POLL_S", "5")))
+    print(f"== build only: {len(cmds) - len(failed)}/{len(cmds)} built in {(time.time() - t0) / 60:.1f} min"
+          + (f"; failed: {', '.join(failed)}" if failed else ""), flush=True)
+    return len(failed)
+
+
 def main():
     args = sys.argv[1:]
     if "--list" in args:
@@ -422,6 +462,11 @@ def main():
               flush=True)
     if plan_only:
         return
+    if "--build-only" in args:
+        # build every shot's scene and stop (no render, no GPU needed: e.g. on a cheap many-core CPU machine whose
+        # disk the GPU machine then uses): builds in parallel up to cores/2 and the RAM at their peak; scenes
+        # already built from the same inputs are kept (build keys), so a later render starts at once
+        sys.exit(build_all(cmds, env, os.environ.get("WORLDKIT_MAX_BUILDS")))
     poll = float(os.environ.get("WORLDKIT_POLL_S", "5"))
 
     t0 = time.time()
