@@ -496,7 +496,8 @@ def test_fake_heavy_shots_never_overlap_on_16gb_budget(fake):
     iv = intervals(calls)
     assert not overlap(iv, "H1", "H2")
     assert overlap(iv, "H1", "L1")                              # the light shot went ahead of H2
-    assert re.search(r"shot L1 .*started: .*ahead of H2", r.stdout)
+    # the light shot starts ahead of a heavy one (built first: shortest build first; or H2 does not fit next to H1)
+    assert re.search(r"shot L1 .*started: .*ahead of .*H2 \((building|not built yet|does not fit yet)\)", r.stdout)
     assert "label heavy" in r.stdout
 
 

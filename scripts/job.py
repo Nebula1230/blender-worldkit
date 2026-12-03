@@ -759,14 +759,17 @@ def main():
                 if hw["gpus"] and not hw_profile:
                     ram_left = min(ram_left, gpuplan.ram_free_now(hw) -
                                    float(os.environ.get("WORLDKIT_RAM_RESERVE_GB", "4")) * 1024)
+                held = {}                                    # shot ahead in the queue -> why it waits
                 for qi, i in enumerate(queue):
                     sid, q, cmd = cmds[i]
                     if sid in pending:
+                        held[sid] = "building"
                         continue                             # its build is running: never build twice
                     sh_out = out_of(cmd)
                     built = os.path.exists(os.path.join(sh_out, "scene.json")) and \
                         os.path.exists(os.path.join(sh_out, "scene.blend"))
                     if not built and prebuild and (pending or running) and sid not in built_skip:
+                        held[sid] = "not built yet"
                         continue                             # build it first (prebuild) to learn its memory
                     info = gpuplan.shot_info(sid, shot_def[sid], sh_out, mode == "look")
                     need, rr = info["need_mb"], info["ram_mb"]
@@ -776,6 +779,7 @@ def main():
                         slots, block = [], False             # no GPU memory to protect (CPU test runs)
                     elif need is None:
                         if running:
+                            held[sid] = "memory unknown"
                             continue
                         slots, block = [], True              # unknown and alone: it plans itself after its build
                     else:
@@ -788,6 +792,7 @@ def main():
                         block = False
                         if not slots:
                             if running:
+                                held[sid] = "does not fit yet"
                                 continue                     # does not fit next to the running shots yet
                             avail = {g["index"]: gpuplan.budget_mb(g) for g in hw["gpus"] if g["index"] not in hot} \
                                 or {g["index"]: gpuplan.budget_mb(g) for g in hw["gpus"]}
@@ -810,7 +815,8 @@ def main():
                            f"each ({info['source']})") if need and slots else \
                         ("memory unknown: alone, plans after its build" if block else "no GPU")
                     if qi:
-                        why += f"; ahead of {', '.join(cmds[j][0] for j in queue[:qi])} (they do not fit yet)"
+                        why += "; ahead of " + ", ".join(f"{cmds[j][0]} ({held.get(cmds[j][0], 'waiting')})"
+                                                         for j in queue[:qi])
                     print(f"\n######## shot {sid} ({q}) started: {why} (log: {fh.name})", flush=True)
                     running.append({"sid": sid, "q": q, "i": i, "slots": slots, "need": need or 0, "ram": rr,
                                     "block": block, "overlap": bool(running), "t": time.time(), "fh": fh,
