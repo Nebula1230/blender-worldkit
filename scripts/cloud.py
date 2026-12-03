@@ -12,7 +12,8 @@ data and results each have their own home, so a machine is destroyed after every
     python3 scripts/cloud.py logs RUN [--job]               # the boot log (or job.py's log)
     python3 scripts/cloud.py fetch RUN                      # results -> results.py import; then clean storage
     python3 scripts/cloud.py stop RUN                       # destroy the machine now (outputs so far stay in storage)
-    python3 scripts/cloud.py list                           # runs launched from here, and your live instances
+    python3 scripts/cloud.py list                           # runs launched from here (with their bill), live instances
+    python3 scripts/cloud.py watch [RUN...]                 # the guard launch starts in the background (see below)
 
     --provider docker: the same image and boot on THIS machine (docker run; --gpus all when nvidia-smi works), e.g.
     to try a manifest end to end before renting. WORLDKIT_CLOUD_STORE_DIR=/some/dir uses a folder as the storage
@@ -29,6 +30,13 @@ Layers (docs/gpu.md "Container image" and "Cloud runs"):
          ~/.config/worldkit/vast_key (one line). The storage keys go to the machine as environment variables (scope
          the R2 token to the bucket); the Vast account key never leaves this machine: an instance destroys itself
          with the per-instance key Vast gives it (CONTAINER_API_KEY).
+Guard (`watch`, started by launch unless --no-watch; log in out/cloud/watch-<run>.log): every minute it reads the
+run's heartbeat (status.json, rewritten every 60 s by the machine) and destroys the machine when it never started
+the boot (--boot-min, 25), its heartbeat stopped while it runs (--stale-min, 20), it is past --max-hours + 30 min,
+or it finished and its self-destroy did not happen. A paused interruptible machine is left alone (it resumes).
+It stops when the run is over; it needs this computer awake (`cloud.py watch` again after a reboot).
+Bill: the prices are recorded at rental (price/h, the host's $/GB in and out, $/GB-month disk) and the run is billed
+from its real times (rented -> ended): compute + bandwidth + storage, an estimate shown by status and list.
 Machine choice: offers matching --gpu and the filters, ranked by estimated cost for the run (price x --hours +
 the host's bandwidth prices x the GB moved + its storage price), cheapest first; the plan is printed and confirmed
 before anything is rented (--yes skips the question). Tools: bash scripts/cloud_setup.sh (rclone + vastai CLI).
@@ -249,6 +257,56 @@ def estimate(offer, hours, down_gb, up_gb, disk_gb, interruptible=False):
 def rank(offers, hours, down_gb, up_gb, disk_gb, interruptible=False):
     return sorted(offers, key=lambda o: (estimate(o, hours, down_gb, up_gb, disk_gb, interruptible),
                                          -float(o.get("reliability2") or o.get("reliability") or 0)))
+
+
+def _ts(x):
+    """ISO time (or epoch seconds) -> epoch seconds; None when absent."""
+    if x in (None, ""):
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+    return datetime.datetime.fromisoformat(str(x).replace("Z", "+00:00")).timestamp()
+
+
+def bill(rec, status=None, now=None):
+    """Estimated cost of a run from its rental record and its heartbeat: {hours, compute, bandwidth, storage, total}.
+    Ends at the machine's own end time, else the time it was destroyed, else now (still running)."""
+    p = rec.get("pricing") or {}
+    t0 = _ts(rec.get("rented"))
+    if t0 is None or not p:
+        return None
+    t1 = _ts((status or {}).get("ended")) or _ts(rec.get("ended")) or (now if now is not None else time.time())
+    h = max(0.0, (t1 - t0) / 3600)
+    compute = h * float(p.get("price") or 0)
+    bandwidth = (float(p.get("down_gb") or 0) * float(p.get("inet_down_cost") or 0)
+                 + float(rec.get("out_gb", p.get("up_gb") or 0)) * float(p.get("inet_up_cost") or 0))
+    storage = float(p.get("disk") or 0) * float(p.get("storage_cost") or 0) * h / (30 * 24)
+    return {"hours": round(h, 3), "compute": round(compute, 3), "bandwidth": round(bandwidth, 3),
+            "storage": round(storage, 3), "total": round(compute + bandwidth + storage, 2)}
+
+
+def watch_decision(rec, status, finished, state, now, boot_min=25, stale_min=20):
+    """(action, reason) for one run: "destroy", "gone" (nothing left to watch) or "wait".
+    state: the machine's state ("running", "loading", "created", "stopped", "exited", "offline"...) or None if gone."""
+    if state is None:
+        return "gone", "the machine no longer exists"
+    rented = _ts(rec.get("rented")) or now
+    age_min = (now - rented) / 60
+    if finished:
+        return "destroy", f"run {finished} but the machine still exists (self-destroy did not happen)"
+    cap = float(rec.get("max_hours") or 12) + 0.5
+    if age_min > cap * 60:
+        return "destroy", f"past the time cap ({cap - 0.5:g} h + 30 min)"
+    if not status:
+        if age_min > boot_min:
+            return "destroy", f"no heartbeat {age_min:.0f} min after renting (the boot never started: image pull, host?)"
+        return "wait", "starting"
+    if state in ("stopped", "paused") and rec.get("bid"):
+        return "wait", "paused by the host (interruptible): resumes by itself"
+    beat_min = (now - (_ts(status.get("time")) or rented)) / 60
+    if beat_min > stale_min:
+        return "destroy", f"heartbeat stopped {beat_min:.0f} min ago (machine {state})"
+    return "wait", f"{status.get('phase')}, {status.get('frames')} frame(s)"
 
 
 def run_id(name, mode, now=None):
@@ -539,9 +597,28 @@ def cmd_launch(a):
     if not iid:
         die(f"Vast did not create the instance: {res}", 1)
     save_run(run, {"provider": "vast", "instance": iid, "job": job_local, "image": image, "created": spec.get("created"),
-                   "offer": {k: best.get(k) for k in ("id", "gpu_name", "dph_total", "geolocation")}, "bid": bid})
+                   "rented": _now_iso(), "max_hours": a.max_hours, "ended": None, "bill": None,
+                   "offer": {k: best.get(k) for k in ("id", "gpu_name", "dph_total", "geolocation")}, "bid": bid,
+                   "pricing": {"price": bid or float(best.get("dph_total") or 0), "down_gb": round(down_gb, 2),
+                               "up_gb": a.up_gb, "disk": a.disk, "inet_down_cost": best.get("inet_down_cost"),
+                               "inet_up_cost": best.get("inet_up_cost"), "storage_cost": best.get("storage_cost")}})
     print(f"== instance {iid} starting. Follow it:  python3 scripts/cloud.py status {run}")
+    if not a.no_watch:
+        spawn_watch(run)
     return 0
+
+
+def _now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def spawn_watch(run):
+    """The guard in the background, detached from this terminal (survives closing it, not a reboot)."""
+    os.makedirs(STATE, exist_ok=True)
+    log = open(os.path.join(STATE, f"watch-{run}.log"), "a")
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "watch", run], stdout=log, stderr=subprocess.STDOUT,
+                     stdin=subprocess.DEVNULL, start_new_session=True)
+    print(f"== guard watching it in the background (log: {os.path.join(STATE, f'watch-{run}.log')})")
 
 
 def launch_docker(a, run, spec, image, env, conf, job_local):
@@ -564,8 +641,10 @@ def launch_docker(a, run, spec, image, env, conf, job_local):
     if r.returncode != 0:
         die(f"docker run failed: {r.stderr.strip()[-400:]}", 1)
     save_run(run, {"provider": "docker", "instance": name, "job": job_local, "image": image,
-                   "created": spec.get("created")})
+                   "created": spec.get("created"), "rented": _now_iso(), "max_hours": a.max_hours, "ended": None})
     print(f"== container {name} started. Follow it:  python3 scripts/cloud.py status {run}")
+    if not a.no_watch:
+        spawn_watch(run)
     return 0
 
 
@@ -579,6 +658,27 @@ def _destroy(rec):
         subprocess.run(["docker", "rm", "-f", rec["instance"]], capture_output=True)
     else:
         Vast(vast_key()).destroy(rec["instance"])
+
+
+def machine_state(rec):
+    """The machine's state string, or None when it no longer exists."""
+    if rec.get("provider") == "docker":
+        st = _docker_state(rec["instance"])
+        return None if st in (None, "removing", "dead") else st
+    i = _vast_state(Vast(vast_key()), rec["instance"])
+    return (i.get("actual_status") or i.get("cur_state") or "unknown") if i else None
+
+
+def conclude(run, st, reason=None):
+    """Record the end of a run's machine and its bill (once)."""
+    rec = load_runs().get(run, {})
+    status = json.loads(st.cat("runs", run, "status.json") or "null")
+    upd = {"ended": rec.get("ended") or (status or {}).get("ended") or _now_iso()}
+    if reason:
+        upd["end_reason"] = reason
+    upd["bill"] = bill({**rec, **upd}, status)
+    save_run(run, upd)
+    return upd
 
 
 def _vast_state(vast, iid):
@@ -611,6 +711,66 @@ def cmd_status(a):
                 vast.destroy(rec["instance"])
         else:
             print(f"instance {rec['instance']}: gone")
+    b = (rec.get("bill") if rec.get("ended") else bill(rec, s)) if rec.get("pricing") else None
+    if b:
+        print(f"bill {'(final) ' if rec.get('ended') else 'so far '}~${b['total']:.2f}: {b['hours']:.2f} h compute "
+              f"${b['compute']:.2f} + bandwidth ${b['bandwidth']:.2f} + disk ${b['storage']:.2f}"
+              + (f"  [{rec['end_reason']}]" if rec.get("end_reason") else ""))
+    return 0
+
+
+def cmd_watch(a):
+    st = Store(store_conf())
+    runs = load_runs()
+    todo = a.runs or [r for r, x in runs.items() if x.get("instance") and not x.get("ended")]
+    if not todo:
+        print("nothing to watch")
+        return 0
+    pid_files = {}
+    for r in list(todo):                                         # one guard per run
+        pf = os.path.join(STATE, f"watch-{r}.pid")
+        try:
+            other = int(open(pf).read())
+            if other != os.getpid() and os.path.exists(f"/proc/{other}"):
+                print(f"{r}: already watched by process {other}")
+                todo.remove(r)
+                continue
+        except (OSError, ValueError):
+            pass
+        os.makedirs(STATE, exist_ok=True)
+        open(pf, "w").write(str(os.getpid()))
+        pid_files[r] = pf
+    try:
+        while todo:
+            for r in list(todo):
+                rec = load_runs().get(r, {})
+                status = json.loads(st.cat("runs", r, "status.json") or "null")
+                fin = "DONE" if st.exists("runs", r, "DONE") else "FAILED" if st.exists("runs", r, "FAILED") else None
+                state = machine_state(rec)
+                action, why = watch_decision(rec, status, fin, state, time.time(), a.boot_min, a.stale_min)
+                stamp = time.strftime("%H:%M:%S")
+                if action == "destroy":
+                    print(f"[{stamp}] {r}: DESTROY - {why}", flush=True)
+                    _destroy(rec)
+                    b = conclude(r, st, why)["bill"]
+                    print(f"[{stamp}] {r}: destroyed; bill ~${(b or {}).get('total', 0):.2f}", flush=True)
+                    todo.remove(r)
+                elif action == "gone":
+                    b = conclude(r, st, fin and f"run {fin}" or why)["bill"]
+                    print(f"[{stamp}] {r}: {why}{' (' + fin + ')' if fin else ''}; bill ~${(b or {}).get('total', 0):.2f}",
+                          flush=True)
+                    todo.remove(r)
+                else:
+                    print(f"[{stamp}] {r}: {why}", flush=True)
+            if a.once or not todo:
+                break
+            time.sleep(a.interval)
+    finally:
+        for pf in pid_files.values():
+            try:
+                os.unlink(pf)
+            except OSError:
+                pass
     return 0
 
 
@@ -655,6 +815,8 @@ def cmd_fetch(a):
         if _vast_state(vast, rec["instance"]):
             vast.destroy(rec["instance"])
             print(f"instance {rec['instance']} destroyed")
+    if not load_runs().get(run, {}).get("ended"):
+        conclude(run, st)
     if not a.keep_remote and not a.partial:
         st.run("purge", st.path("runs", run))
         print(f"storage cleaned: runs/{run} (logs kept in {dest})")
@@ -668,17 +830,25 @@ def cmd_stop(a):
     if not a.yes and input(f"destroy instance {rec['instance']} of {a.run}? [y/N] ").strip().lower() not in ("y", "yes"):
         return 1
     _destroy(rec)
-    print(f"{rec['instance']} destroyed")
+    b = conclude(a.run, Store(store_conf()), "stopped by hand")["bill"]
+    print(f"{rec['instance']} destroyed" + (f"; bill ~${b['total']:.2f}" if b else ""))
     print(f"outputs so far stay in storage: cloud.py fetch {a.run} --partial, or launch --resume {a.run}")
     return 0
 
 
 def cmd_list(a):
     runs = load_runs()
+    total = 0.0
     for r in sorted(runs, key=lambda r: runs[r].get("created", "")):
         x = runs[r]
-        print(f"  {r:<40} instance {x.get('instance')}  {(x.get('offer') or {}).get('gpu_name', '')}"
-              + (f"  fetched {x['fetched']}" if x.get("fetched") else ""))
+        b = x.get("bill") if x.get("ended") else (bill(x) if x.get("pricing") else None)
+        total += (b or {}).get("total", 0)
+        print(f"  {r:<40} {x.get('instance')!s:<12} {(x.get('offer') or {}).get('gpu_name', x.get('provider', ''))!s:<10}"
+              + (f" ~${b['total']:.2f}{'' if x.get('ended') else ' so far'}" if b else "")
+              + (f"  fetched {x['fetched'][:16]}" if x.get("fetched") else "")
+              + (f"  [{x['end_reason']}]" if x.get("end_reason") else ""))
+    if runs:
+        print(f"  total ~${total:.2f}")
     if os.path.isfile(os.path.join(CONF, "vast_key")):
         live = Vast(vast_key()).instances() or []
         print(f"live instances on the account: {len(live)}")
@@ -723,6 +893,7 @@ def main(argv=None):
     la.add_argument("--no-sync", action="store_true", help="skip the data/inputs upload (nothing changed)")
     la.add_argument("--allow-dirty", action="store_true")
     la.add_argument("--keep", action="store_true", help="do not self-destroy at the end (debugging)")
+    la.add_argument("--no-watch", action="store_true", help="no background guard (run cloud.py watch yourself)")
     la.add_argument("--dry-run", action="store_true", help="plan and offers only: no upload, no rental")
     la.add_argument("-y", "--yes", action="store_true")
     for name in ("status", "logs", "fetch"):
@@ -740,13 +911,19 @@ def main(argv=None):
     p.add_argument("run")
     p.add_argument("-y", "--yes", action="store_true")
     sub.add_parser("list")
+    w = sub.add_parser("watch")
+    w.add_argument("runs", nargs="*", help="default: every run whose machine has not ended")
+    w.add_argument("--interval", type=float, default=60.0, help="seconds between checks (60)")
+    w.add_argument("--boot-min", type=float, default=25.0, help="minutes allowed before the first heartbeat (25)")
+    w.add_argument("--stale-min", type=float, default=20.0, help="minutes without heartbeat before destroying (20)")
+    w.add_argument("--once", action="store_true", help="one check, then exit")
     argv = list(sys.argv[1:] if argv is None else argv)
     extra = argv[argv.index("--") + 1:] if "--" in argv else []      # after --: job.py's own arguments (--only E,F)
     argv = argv[:argv.index("--")] if "--" in argv else argv
     a = ap.parse_args(argv)
     a.job_args = extra
     return {"check": cmd_check, "sync": cmd_sync, "launch": cmd_launch, "status": cmd_status, "logs": cmd_logs,
-            "fetch": cmd_fetch, "stop": cmd_stop, "list": cmd_list}[a.cmd](a)
+            "fetch": cmd_fetch, "stop": cmd_stop, "list": cmd_list, "watch": cmd_watch}[a.cmd](a)
 
 
 if __name__ == "__main__":

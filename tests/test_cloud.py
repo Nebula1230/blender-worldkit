@@ -151,3 +151,50 @@ def test_sync_follows_links_in_engine_data(tmp_path, monkeypatch):
             calls.append((src, dst, list(extra)))
     C.do_sync(FakeStore(), None, ["hf/**"])
     assert calls and "--copy-links" in calls[0][2]
+
+
+T0 = datetime.datetime(2026, 12, 3, 12, 0, tzinfo=datetime.timezone.utc).timestamp()
+
+
+def _iso(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()
+
+
+def _rec(**kw):
+    r = {"rented": _iso(T0), "max_hours": 12, "bid": None,
+         "pricing": {"price": 0.40, "down_gb": 10, "up_gb": 2, "disk": 80, "inet_down_cost": 0.01,
+                     "inet_up_cost": 0.02, "storage_cost": 0.15}}
+    r.update(kw)
+    return r
+
+
+def test_bill_from_real_times():
+    # machine ended 2.5 h after renting: 2.5 x 0.40 + (10 x 0.01 + 2 x 0.02) + 80 x 0.15 x 2.5 / 720
+    b = C.bill(_rec(), {"ended": _iso(T0 + 2.5 * 3600)})
+    assert b["hours"] == pytest.approx(2.5) and b["compute"] == pytest.approx(1.0)
+    assert b["bandwidth"] == pytest.approx(0.14) and b["storage"] == pytest.approx(80 * 0.15 * 2.5 / 720, abs=1e-3)
+    assert b["total"] == pytest.approx(1.18, abs=0.01)
+    assert C.bill(_rec(), None, now=T0 + 3600)["hours"] == pytest.approx(1.0)      # still running: up to now
+    assert C.bill(_rec(ended=_iso(T0 + 1800)), None)["hours"] == pytest.approx(0.5)  # destroyed by the guard
+    assert C.bill({"rented": _iso(T0)}) is None                                    # docker run: no pricing
+
+
+@pytest.mark.parametrize("status,finished,state,minutes,action,why", [
+    (None, None, None, 5, "gone", "no longer exists"),
+    (None, None, "loading", 10, "wait", "starting"),
+    (None, None, "loading", 30, "destroy", "never started"),                       # image pull failed, host broken
+    ({"time": 0, "phase": "running"}, None, "running", 50, "destroy", "heartbeat stopped"),
+    ({"time": 45, "phase": "running", "frames": 3}, None, "running", 50, "wait", "running"),
+    ({"time": 45, "phase": "done"}, "DONE", "running", 50, "destroy", "self-destroy did not happen"),
+    ({"time": 12 * 60 + 40, "phase": "running"}, None, "running", 12 * 60 + 41, "destroy", "time cap"),
+])
+def test_watch_decision(status, finished, state, minutes, action, why):
+    st = dict(status, time=_iso(T0 + status["time"] * 60)) if status else None
+    got, reason = C.watch_decision(_rec(), st, finished, state, T0 + minutes * 60)
+    assert got == action and why in reason
+
+
+def test_watch_leaves_a_paused_interruptible_machine():
+    st = {"time": _iso(T0), "phase": "running"}
+    assert C.watch_decision(_rec(bid=0.2), st, None, "stopped", T0 + 90 * 60)[0] == "wait"
+    assert C.watch_decision(_rec(), st, None, "stopped", T0 + 90 * 60)[0] == "destroy"    # on-demand: stuck, billing

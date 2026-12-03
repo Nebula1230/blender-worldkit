@@ -7,6 +7,9 @@
 #   runs/<run>/out/                      <-> outputs: pulled first (a restarted interruptible instance resumes,
 #                                            job.py skips the frames on disk), pushed every WK_SYNC_EVERY seconds
 #   runs/<run>/status.json, boot.log, job.log, DONE | FAILED
+# status.json is a heartbeat: rewritten every WK_HEARTBEAT seconds (60) with the phase, the frame count, when this
+# machine started and (at the end) when it ended. scripts/cloud.py watch destroys a machine whose heartbeat stops,
+# and bills the run from those times.
 # Then the instance destroys itself (Vast sets CONTAINER_ID and CONTAINER_API_KEY in every instance; WK_KEEP=1 keeps
 # it for debugging). Env from the launch: WK_RUN, WK_BUCKET, RCLONE_CONFIG_WK_* (storage), WK_MAX_HOURS.
 set -uo pipefail
@@ -20,9 +23,13 @@ EXCL=(--exclude "*.blend" --exclude "*.blend1" --exclude "**/__pycache__/**")
 now() { date -u +%FT%TZ; }
 log() { echo "[$(now)] $*"; }
 frames() { find "$W/out" -type f \( -name '*.png' -o -name '*.exr' -o -name '*.jpg' \) 2>/dev/null | wc -l; }
-status() {   # phase detail
-  printf '{"run": "%s", "phase": "%s", "detail": "%s", "frames": %s, "time": "%s", "host": "%s"}\n' \
-    "$WK_RUN" "$1" "${2//\"/\'}" "$(frames)" "$(now)" "$(hostname)" > "$W/status.json"
+[[ -f "$W/started" ]] || now > "$W/started"          # this machine's first boot (kept across restarts)
+status() {   # [phase [detail]]: no argument = heartbeat (same phase and detail, fresh time)
+  [[ $# -ge 1 ]] && echo "$1" > "$W/phase"
+  [[ $# -ge 2 ]] && printf '%s' "${2//\"/\'}" | tr -d '\n\\' | cut -c1-200 > "$W/detail"
+  printf '{"run": "%s", "phase": "%s", "detail": "%s", "frames": %s, "time": "%s", "started": "%s", "ended": "%s", "host": "%s"}\n' \
+    "$WK_RUN" "$(cat "$W/phase" 2>/dev/null)" "$(cat "$W/detail" 2>/dev/null)" "$(frames)" "$(now)" \
+    "$(cat "$W/started")" "$(cat "$W/ended" 2>/dev/null)" "$(hostname)" > "$W/status.json"
   "${RCLONE[@]}" copyto "$W/status.json" "$R/status.json" || true
 }
 push_out() {
@@ -45,6 +52,8 @@ self_destroy() {   # the log is uploaded once more first: nothing after the DELE
 finish() {   # exit code
   local code="$1"
   [[ -n "${SYNC_PID:-}" ]] && kill "$SYNC_PID" 2>/dev/null
+  [[ -n "${BEAT_PID:-}" ]] && kill "$BEAT_PID" 2>/dev/null
+  now > "$W/ended"
   status "$([[ $code == 0 ]] && echo done || echo failed)" "exit $code"
   push_out
   echo "$code" > "$W/EXIT"
@@ -54,7 +63,10 @@ finish() {   # exit code
 }
 
 log "boot $WK_RUN on $(hostname): $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | head -1)"
+rm -f "$W/ended"
 status boot "fetching the run"
+( while sleep "${WK_HEARTBEAT:-60}"; do status; done ) &
+BEAT_PID=$!
 "${RCLONE[@]}" copyto "$R/run.json" "$W/run.json" || { log "no run.json at $R"; finish 2; }
 "${RCLONE[@]}" copy "$R/code" "$W/code" || finish 2
 eval "$(python3 - "$W/run.json" <<'PY'
@@ -95,7 +107,7 @@ fi
 log "resume: $(frames) frame(s) already done"
 
 # ---- the job, with outputs streamed out while it runs
-( while sleep "${WK_SYNC_EVERY:-120}"; do push_out; status running "$(tail -n 1 "$W/job.log" 2>/dev/null | cut -c1-200)"; done ) &
+( while sleep "${WK_SYNC_EVERY:-120}"; do push_out; status running "$(tail -n 1 "$W/job.log" 2>/dev/null)"; done ) &
 SYNC_PID=$!
 status running "job.py $JOB_REL ${JOB_ARGS[*]}"
 cd "$PROJECT" || finish 5
