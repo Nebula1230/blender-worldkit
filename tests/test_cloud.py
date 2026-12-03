@@ -239,3 +239,16 @@ def test_r2_key_file_checks_the_values_and_stays_private(tmp_path):
     p = tmp_path / "conf" / "r2"
     C.write_secret(str(p), t)
     assert (p.stat().st_mode & 0o777) == 0o600 and C.r2_conf(str(p))["R2_BUCKET"] == "worldkit"
+
+
+def test_download_size_follows_links_and_skips_excluded(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "clip.bvh").write_bytes(b"x" * 1000)
+    data = tmp_path / "data"
+    (data / "mocap").mkdir(parents=True)
+    (data / "mocap" / "cmu").symlink_to(shared)                    # like data/mocap/cmu -> the reels' clips
+    (data / "hf").mkdir()
+    (data / "hf" / "model.bin").write_bytes(b"y" * 5000)           # excluded from the upload
+    assert C.du_gb([str(data)], ["hf/**"]) == pytest.approx(1000 / 1e9)
+    assert C.du_gb([str(data)]) == pytest.approx(6000 / 1e9)

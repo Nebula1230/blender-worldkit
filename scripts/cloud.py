@@ -386,14 +386,19 @@ def stage(items, into):
         os.symlink(os.path.abspath(src), dst)
 
 
-def du_gb(paths):
+def du_gb(paths, exclude=()):
+    """GB of files under `paths`, following links (as the upload does), minus the "<dir>/**" patterns of `exclude`
+    (relative to each path): the size the machine will download."""
+    skip = {e[:-3].strip("/") for e in exclude if e.endswith("/**")}
     n = 0
     for p in paths:
         if os.path.isfile(p):
             n += os.path.getsize(p)
-        else:
-            for d, _, fs in os.walk(p):
-                n += sum(os.path.getsize(os.path.join(d, f)) for f in fs if os.path.isfile(os.path.join(d, f)))
+            continue
+        for d, dirs, fs in os.walk(p, followlinks=True):
+            rel = os.path.relpath(d, p)
+            dirs[:] = [x for x in dirs if os.path.normpath(os.path.join(rel, x)) not in skip]
+            n += sum(os.path.getsize(os.path.join(d, f)) for f in fs if os.path.isfile(os.path.join(d, f)))
     return n / 1e9
 
 
@@ -611,7 +616,8 @@ def cmd_launch(a):
                            do_sync(st, job_path, a.data_exclude if a.data_exclude is not None else DEFAULT_DATA_EXCLUDE,
                                    dry=a.dry_run))
         from worldkit import config
-        down_gb = 3.6 + du_gb([config.DATA]) + du_gb([s for s, _ in items])
+        excl = a.data_exclude if a.data_exclude is not None else DEFAULT_DATA_EXCLUDE
+        down_gb = 3.6 + du_gb([config.DATA], excl) + du_gb([s for s, _ in items])
         spec = {"run": run, "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                 "image": image, "mode": mode, "job": os.path.relpath(job_path, proj["top"]), "job_args": job_args,
                 "engine": {k: eng[k] for k in ("dir", "branch", "commit")},
