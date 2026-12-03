@@ -38,8 +38,11 @@ push_out() {   # [live]: while the job runs, files still being written (logs, a 
   local live=()
   [[ "${1:-}" == live ]] && live=(--ignore-checksum --local-no-check-updated --retries 1)
   [[ -d "$W/out" ]] && "${RCLONE[@]}" copy "$W/out" "$R/out" "${EXCL[@]}" "${live[@]}" || true
-  [[ -f "$W/job.log" ]] && "${RCLONE[@]}" copyto "$W/job.log" "$R/job.log" "${live[@]}" || true
-  "${RCLONE[@]}" copyto "$LOG" "$R/boot.log" "${live[@]}" || true
+  # the logs grow while they upload, even in the final push (this script and rclone itself write to boot.log): never
+  # checksum them
+  local grow=(--ignore-checksum --local-no-check-updated)
+  [[ -f "$W/job.log" ]] && "${RCLONE[@]}" copyto "$W/job.log" "$R/job.log" "${grow[@]}" || true
+  "${RCLONE[@]}" copyto "$LOG" "$R/boot.log" "${grow[@]}" || true
 }
 send_mail() {   # exit code: the run-end email, from this machine (WK_MAIL set by launch; no settings = none sent)
   local code="$1" result="DONE" why gpu dur="" cost="" logf
