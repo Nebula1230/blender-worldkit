@@ -83,3 +83,21 @@ def test_run_util_summary_and_lines():
     busy = [{"t": 1000.0 + 2 * i, "util": 85.0, "mem": 0, "card": 0} for i in range(50)]
     assert "on target" in "\n".join(gpuplan.run_util_lines(busy, target=70))
     assert gpuplan.run_util_lines([]) == []
+
+
+def test_builds_start_longest_first(tmp_path):
+    cmds = [_shot(tmp_path, "A"), _shot(tmp_path, "B"), _shot(tmp_path, "C"), _shot(tmp_path, "D")]
+    shots = [{"id": "A", "weight": "light"}, {"id": "B", "build_min": 18}, {"id": "C", "weight": "heavy"},
+             {"id": "D"}]
+    # the shortest first (light 4: the GPU starts early), then 18 min, heavy 15, default 7
+    assert job.longest_first(cmds, shots) == [0, 1, 2, 3]
+    cmds2 = cmds + [_shot(tmp_path, "E")]
+    shots2 = shots + [{"id": "E", "build_min": 2}]
+    assert job.longest_first(cmds2, shots2) == [4, 1, 2, 3, 0]
+
+
+def test_a_measured_build_beats_the_labels(tmp_path):
+    cmds = [_shot(tmp_path, "A", {"build_steps": {"scene": 2000.0}}), _shot(tmp_path, "B")]
+    shots = [{"id": "A", "weight": "light"}, {"id": "B", "weight": "heavy"}]
+    assert job.longest_first(cmds, shots) == [0, 1]
+    assert job.build_cost_s({}, cmds[1][2][3]) == 420.0

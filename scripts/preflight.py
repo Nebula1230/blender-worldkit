@@ -76,7 +76,7 @@ JOB_KEYS = ("name", "type", "out", "quality", "preview_every", "look_every", "fi
             "parallel_shots", "vram_hints", "env", "shots", "after", "bundle", "results", "gpu_tasks", "about", "note",
             "source", "repository")                  # repository: the git URL codecheck's fix commands use
 SHOT_KEYS = ("id", "scene", "args", "frames", "quality", "vram_gb", "weight", "jobs", "look_jobs", "preview_every",
-             "look_every", "final_every", "note", "about")
+             "look_every", "final_every", "note", "about", "build_min")
 TASK_KEYS = ("id", "cmd", "vram_gb", "priority", "env", "after", "note", "about")
 BUNDLE_KEYS = ("root", "prefix", "out", "files", "dirs", "map", "licensed", "private", "exclude")
 RESULTS_KEYS = ("extra", "auto_pack")

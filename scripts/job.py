@@ -365,6 +365,38 @@ def _mem_available_gb():
     return 0.0
 
 
+WEIGHT_BUILD_MIN = {"heavy": 15.0, "medium": 7.0, "light": 4.0}
+
+
+def build_cost_s(shot, sh_out):
+    """How long this shot's build is expected to take (s): measured on an earlier build (scene.json build_steps
+    "scene", else build_s), else the manifest's "build_min", else its "weight" label (heavy 15 / medium 7 / light
+    4 min), else 7 min. Builds start longest first, so the last one to finish is a short one and the GPU is not left
+    waiting at the end of the run (2026-12-03: shot G finished building 54 min after the others had rendered)."""
+    try:
+        meta = json.load(open(os.path.join(sh_out, "scene.json")))
+        st = (meta.get("build_steps") or {}).get("scene") or meta.get("build_s")
+        if st:
+            return float(st)
+    except (OSError, ValueError):
+        pass
+    if shot.get("build_min"):
+        return 60.0 * float(shot["build_min"])
+    return 60.0 * WEIGHT_BUILD_MIN.get(str(shot.get("weight", "")).lower(), 7.0)
+
+
+def longest_first(cmds, shots):
+    """Build order: the SHORTEST expected build first (the GPU gets a scene to render within minutes), then the
+    others longest first (the last build to finish is a short one: no GPU idle at the end). Stable for equal costs."""
+    by_id = {s["id"]: s for s in shots}
+    cost = [build_cost_s(by_id.get(sid, {}), c[c.index("--out") + 1]) for sid, _, c in cmds]
+    order = sorted(range(len(cmds)), key=lambda i: (-cost[i], i))
+    if len(order) > 2:
+        first = min(range(len(cmds)), key=lambda i: (cost[i], i))
+        order = [first] + [i for i in order if i != first]
+    return order
+
+
 def build_peak_gb(sh_out):
     """RAM one build of this shot needs at its peak: 1.25 x the peak RSS its last build measured (scene.json
     build_rss_mb) + 0.5 GB, else WORLDKIT_BUILD_RAM_GB (6: the preview's builds peaked at 2.3-5.2 GB, 2026-12-03).
@@ -377,7 +409,7 @@ def build_peak_gb(sh_out):
     return max(2.0, 1.25 * rss / 1024.0 + 0.5) if rss else dflt
 
 
-def build_all(cmds, env, max_builds=None):
+def build_all(cmds, env, max_builds=None, shots=()):
     """--build-only: render_scene.sh --build-only for every shot, several at once: one core each (a build is mostly
     single-threaded Python; cores - 1, one left for the system), as many as the RAM holds at their measured peaks
     (build_peak_gb, 4 GB kept free), at most WORLDKIT_MAX_BUILDS; each start waits for its peak in free RAM.
@@ -392,7 +424,7 @@ def build_all(cmds, env, max_builds=None):
     cap = max(1, min(int(max_builds or 64), max(1, cores - 1), int(max(0.0, tot - 4.0) // per)))
     env = dict(env, WORLDKIT_ALLOW_CPU=env.get("WORLDKIT_ALLOW_CPU", "1"))
     print(f"\n== build only: {len(cmds)} shot(s), up to {cap} at once ({cores} cores, {tot:.0f} GB RAM)", flush=True)
-    todo, running, failed, t0 = list(cmds), {}, [], time.time()
+    todo, running, failed, t0 = [cmds[i] for i in longest_first(cmds, list(shots))], {}, [], time.time()
     while todo or running:
         for sid in list(running):
             p, ts = running[sid]
@@ -520,7 +552,7 @@ def main():
         # build every shot's scene and stop (no render, no GPU needed: e.g. on a cheap many-core CPU machine whose
         # disk the GPU machine then uses): builds in parallel up to cores/2 and the RAM at their peak; scenes
         # already built from the same inputs are kept (build keys), so a later render starts at once
-        sys.exit(build_all(cmds, env, os.environ.get("WORLDKIT_MAX_BUILDS")))
+        sys.exit(build_all(cmds, env, os.environ.get("WORLDKIT_MAX_BUILDS"), shots))
     poll = float(os.environ.get("WORLDKIT_POLL_S", "5"))
 
     t0 = time.time()
@@ -693,7 +725,8 @@ def main():
             if prebuild:
                 cap = _builds_cap(hw)
                 busy = cpu_meter.busy if hw["gpus"] else None
-                for i in queue:
+                order = longest_first(cmds, shots)            # longest builds first: no long build at the end
+                for i in [j for j in order if j in queue]:
                     if len(pending) >= cap or (pending and busy is not None and busy * 100 >= elastic.cpu_high):
                         break
                     sid = cmds[i][0]
