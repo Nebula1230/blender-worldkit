@@ -161,24 +161,8 @@ def instance(placements, library, seed=0, ground=None, scale_jitter=0.04, collec
 
 # ---------------------------------------------------------------- people never inside solids
 def _solid_bvh(objs):
-    from mathutils import Vector  # noqa: F401
-    from mathutils.bvhtree import BVHTree
-    dg = bpy.context.evaluated_depsgraph_get()
-    verts, polys = [], []
-    for o in objs:
-        ev = o.evaluated_get(dg)
-        try:
-            me = ev.to_mesh()
-        except RuntimeError:
-            continue
-        if me is None:
-            continue
-        M = ev.matrix_world
-        base = len(verts)
-        verts += [M @ v.co for v in me.vertices]
-        polys += [[base + i for i in p.vertices] for p in me.polygons]
-        ev.to_mesh_clear()
-    return BVHTree.FromPolygons(verts, polys) if polys else None
+    from . import groundbvh                              # numpy: no Python object per vertex
+    return groundbvh.of_objects(objs)[0]
 
 
 def inside_depth(bvh, p, up=200.0):

@@ -737,32 +737,15 @@ def ground_z(ground_objects, cache_mm=1, max_cache=400000):
     The callable also has .normal(x, y) -> Vector | None. A callable passed in is returned as is."""
     if callable(ground_objects):
         return ground_objects
-    from mathutils.bvhtree import BVHTree
     objs = [ground_objects] if isinstance(ground_objects, bpy.types.Object) else list(ground_objects or ())
-    dg = bpy.context.evaluated_depsgraph_get()
-    verts, polys, ztop = [], [], -1e9
-    for o in objs:
-        ev = o.evaluated_get(dg)
-        try:
-            me = ev.to_mesh()
-        except RuntimeError:
-            continue
-        if me is None:
-            continue
-        M = ev.matrix_world
-        base = len(verts)
-        for v in me.vertices:
-            w = M @ v.co
-            verts.append(w)
-            ztop = max(ztop, w.z)
-        polys += [[base + i for i in p.vertices] for p in me.polygons]
-        ev.to_mesh_clear()
-    if not polys:
+    from . import groundbvh
+    bvh, verts = groundbvh.of_objects(objs)               # numpy: a displaced terrain in seconds
+    ztop = float(verts[:, 2].max()) if len(verts) else -1e9
+    if bvh is None:
         log("ground_z: skipped (no ground faces); every query returns None")
         fn = lambda x, y: None                                         # noqa: E731
         fn.normal = lambda x, y: None
         return fn
-    bvh = BVHTree.FromPolygons(verts, polys)
     top = ztop + 10.0
     cache = {}
     q = 1000.0 / cache_mm

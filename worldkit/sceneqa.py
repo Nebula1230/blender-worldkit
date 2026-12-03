@@ -83,44 +83,29 @@ def _classifier(scene):
         return lambda ob: None
 
 
-def _ground_bvh(objs):
+def _ground_bvh(objs, region=None, skip=None):
     """One BVH of the ground: the given objects AND the geometry they instance (course blocks of a monument, tiles):
-    people standing on instanced blocks are on the ground, not floating."""
-    from mathutils.bvhtree import BVHTree
-    dg = bpy.context.evaluated_depsgraph_get()
-    verts, polys = [], []
-    names = {o.name for o in objs}
-    for inst in dg.object_instances:                     # instanced geometry under a ground / monument object
-        if not inst.is_instance or inst.parent is None or inst.parent.original.name not in names:
-            continue
-        ob = inst.object
-        if ob.type != "MESH":
-            continue
-        try:
-            me = ob.to_mesh()
-        except RuntimeError:
-            continue
-        if me is None:
-            continue
-        M = inst.matrix_world.copy()
-        base = len(verts)
-        verts += [M @ v.co for v in me.vertices]
-        polys += [[base + i for i in p.vertices] for p in me.polygons]
-        ob.to_mesh_clear()
+    people standing on instanced blocks are on the ground, not floating. worldkit.groundbvh: numpy, one
+    triangulation per distinct mesh, instances too small to stand on and `skip(ob)` left out, `region`
+    (x0, x1, y0, y1) bounds the work, cached per frame until groundbvh.clear()."""
+    from . import groundbvh
+    return groundbvh.build(objs, region=region, skip=skip)
+
+
+def _region_of(objs, pad=10.0):
+    """(x0, x1, y0, y1) around the objects' world bounding boxes (+pad m), None when there are none."""
+    xs, ys = [], []
     for o in objs:
-        ev = o.evaluated_get(dg)
-        try:
-            me = ev.to_mesh()
-        except RuntimeError:
-            continue
-        if me is None:
-            continue
-        M = ev.matrix_world
-        base = len(verts)
-        verts += [M @ v.co for v in me.vertices]
-        polys += [[base + i for i in p.vertices] for p in me.polygons]
-        ev.to_mesh_clear()
-    return BVHTree.FromPolygons(verts, polys) if polys else None
+        for c in o.bound_box:
+            w = o.matrix_world @ Vector(c)
+            xs.append(w.x)
+            ys.append(w.y)
+    return (min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad) if xs else None
+
+
+def _skip_soft(cls):
+    """Instances nothing stands on: vegetation, people, water, sky (for groundbvh's skip)."""
+    return lambda ob: cls(ob) in ("vegetation", "people", "water", "sky")
 
 
 def _bottom(ob, M):
@@ -565,11 +550,14 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     lap("camera")
     smear_bvh = None
     solids = [o for o in ground if cls(o) == "monument"]
+    from . import groundbvh
+    groundbvh.clear()                                    # the scene may have changed since the last check
+    soft = _skip_soft(cls)
+    reg = _region_of(movers, pad=10.0)                   # only where people and props stand
     for f in frames:
         sc.frame_set(f)
-        bvh = _ground_bvh(ground) if ground else None
-        sbvh = _ground_bvh(solids) if solids else None
-        smear_bvh = smear_bvh or bvh
+        bvh = _ground_bvh(ground, region=reg, skip=soft) if ground and reg else None
+        sbvh = _ground_bvh(solids, region=reg, skip=soft) if solids and reg else None
         if bvh is not None:
             for o in movers:
                 if o.type == "EMPTY":
@@ -622,6 +610,10 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                 elif max(hi - lo) < 50.0 and cls(o) not in ("ground", "sky", "water"):
                     add("camera_inside", o.name, f, "solid", "camera inside the object's bounds: near-plane cut")
     lap("ground_contact")
+    if ground and camera_rows:                           # the near ground the lens smear check needs: around the camera
+        cxs = [r[0] for r in camera_rows.values()]
+        cys = [r[1] for r in camera_rows.values()]
+        smear_bvh = _ground_bvh(ground, region=(min(cxs) - 60, max(cxs) + 60, min(cys) - 60, max(cys) + 60), skip=soft)
     # people readable on screen, and the subject not hidden by people (quartile frames)
     qframes = sorted({f0, f0 + (f1 - f0) // 4, (f0 + f1) // 2, f0 + 3 * (f1 - f0) // 4, f1})
     min_people = int(sc.get("worldkit_min_people", 0) or 0)
@@ -732,11 +724,29 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: lens/framing checks skipped ({type(e).__name__}: {e})")
     lap("lens_framing")
+    try:                                                  # a light subject lit alike on its visible faces reads flat
+        sname = sc.get("worldkit_light_subject")
+        subj = bpy.data.objects.get(sname) if sname else None
+        if subj is not None and cam is not None:
+            from . import lightmodel, sky as _sky2
+            cur = _sky2.sun_from_scene(sc)
+            if cur:
+                rep = lightmodel.contrast(lightmodel.groups_of(subj), lightmodel.eyes_of(sc), cur[0], cur[1])
+                if rep and rep.get("ratio") is not None and rep["share2"] > 0.15 and rep["ratio"] < lightmodel.FLAT:
+                    add("flat_light", subj.name, None, round(rep["ratio"], 2),
+                        f"its two most visible faces get the same light (lit/shade {rep['ratio']:.2f} < "
+                        f"{lightmodel.FLAT}): it reads as one flat plane; cfg light az='model' (worldkit.lightmodel)")
+                elif rep and rep["main"] < 0.2:
+                    add("flat_light", subj.name, None, round(rep["main"], 2),
+                        "its most visible face is in shade or grazing light: cfg light az='model'")
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: flat light check skipped ({type(e).__name__}: {e})")
+    lap("flat_light")
     try:                                                  # props scattered as instance points: on the ground?
         from . import instancing as _inst
         pobjs = _inst.point_instancers(sc)
         if pobjs:
-            sup = _ground_bvh(_inst.supports(sc, cls))
+            sup = _ground_bvh(_inst.supports(sc, cls), region=_inst.points_region(pobjs), skip=_skip_soft(cls))
             if sup is not None:
                 for name, (n, fl, sk, worst) in _inst.point_gaps(pobjs, sup).items():
                     if n >= 3 and (fl + sk) > 0.05 * n:

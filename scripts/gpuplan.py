@@ -1158,6 +1158,7 @@ def worker_loop(out, k, render, log=None, level=0):
                 rec["comp_s"] = round(max(0.0, post - pre - rec["engine_s"]), 3)
         if post and wr:
             rec["save_s"] = round(wr - post, 3)
+        rec.update(marks.get("extra") or {})                # e.g. the noise ladder: speckle, noise_rung
         q.done(f, rec)
         n += 1
         print(f"WKFRAME done {f} {t1 - t0:.2f}s", flush=True)
@@ -1802,6 +1803,27 @@ def _median(v):
     return v[len(v) // 2] if v else None
 
 
+def noise_lines(recs, limit=None):
+    """REPORT.md lines for the render workers' noise ladder (worldkit/render.py): isolated-pixel share per frame
+    before / after, the rung that cleaned it, frames still speckled at the last rung."""
+    limit = limit if limit is not None else _env_f("WORLDKIT_SPECKLE_MAX", 0.5)
+    rs = [r for r in recs if r.get("speckle") is not None]
+    if not rs:
+        return []
+    up = [r for r in rs if r.get("noise_rung")]
+    bad = [r for r in rs if r["speckle"] > limit]
+    L = ["", f"**Noise** (isolated pixels, limit {limit:g} %): first renders "
+         f"{min(r.get('speckle_first', r['speckle']) for r in rs):.2f}-{max(r.get('speckle_first', r['speckle']) for r in rs):.2f} %, "
+         f"final {min(r['speckle'] for r in rs):.2f}-{max(r['speckle'] for r in rs):.2f} %"]
+    if up:
+        top = max(r["noise_rung"] for r in up)
+        L.append(f"- noise ladder: {len(up)} frame(s) rendered again, up to rung {top} (1 more samples / no early "
+                 f"stop, 2 4x samples + clamps + finer volumes, 3 despeckle): the cause shows in the rung that cleaned it")
+    if bad:
+        L.append(f"- **still speckled** at the last rung: frames {', '.join(str(r['frame']) for r in bad[:20])}")
+    return L
+
+
 def write_report(out, fs, fe, every, t_render0, t_render, quality, total, scale="", plan_why="", frames=None):
     """OUT/REPORT.md: frames, throughput, workers (start / most at once / timeline), per-frame phases (scene sync vs
     path tracing vs compositor + save, first frame = scene load apart), GPU/CPU/RAM over the render window,
@@ -1911,6 +1933,7 @@ def write_report(out, fs, fe, every, t_render0, t_render, quality, total, scale=
     if ev:
         L += ["", f"**Out of GPU memory** ({len(ev)} event(s) this run, all runs in oom.txt; started with "
               f"{wk.get('start', '?')} render(s), finished with {wk.get('end', '?')}):"] + [f"- {ln}" for ln in ev[-8:]]
+    L += noise_lines(recs)
     if wk.get("degraded"):
         dg = wk["degraded"]
         L += ["", f"**Degraded frames** ({len(dg)}, rendered with a lighter fallback after running out of GPU memory "

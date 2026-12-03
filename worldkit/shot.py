@@ -15,8 +15,10 @@ The project (a module or any object) provides:
 and optional hooks, each called as hook(ctx) when present (ctx.seg, ctx.quality, ctx.cfg, ctx.keys, ctx.scene):
     setup            libraries, kits, crowds (before the shot function)
     after_shot       dressing that needs the whole shot (camps, flocks, fixes)
-    CONFIG[seg] keys read here: sky (mood), light (sequence light: mood/asset, el, irradiance, exposure),
-    palette ((palette, rules) for worldkit.lookdev), frame_window, clip_start/end, scatter, dust, handheld...
+    CONFIG[seg] keys read here: sky (mood), light (sequence light: mood/asset, el, irradiance, exposure; az="model"
+    aims the sun at light_subject so it has a lit and a shaded face, worldkit.lightmodel), light_subject (mesh name
+    or glob: sceneqa flat_light), palette ((palette, rules) for worldkit.lookdev), frame_window, clip_start/end,
+    scatter, dust, handheld...
     camera           replaces the default camera stage (camera.rig if none, camera.animate, exposure)
     after_camera     hero focus and screen tracks (worldkit.hero), anything that needs the animated camera
     ground           terrain, ground planes, moving things onto it
@@ -122,7 +124,12 @@ def lens_physics(ctx, cls=None):
         from . import sceneqa
         cls = cls or classifier(ctx.project)
         ground = [o for o in sc.objects if o.type == "MESH" and not o.hide_render and cls(o) in ("ground", "monument")]
-        bvh = sceneqa._ground_bvh(ground) if ground else None
+        from . import groundbvh, track
+        groundbvh.clear()                                    # built after the whole shot: nothing cached is current
+        eyes = [track.camera_at(sc.camera, f)[0].translation for f in range(sc.frame_start, sc.frame_end + 1, 5)]
+        reg = (min(e.x for e in eyes) - 60, max(e.x for e in eyes) + 60, min(e.y for e in eyes) - 60,
+               max(e.y for e in eyes) + 60) if eyes else None  # the near ground the smear check reads
+        bvh = sceneqa._ground_bvh(ground, region=reg, skip=sceneqa._skip_soft(cls)) if ground else None
     except Exception as e:                                   # noqa: BLE001
         ctx.log(f"lens: ground for the smear check skipped ({type(e).__name__}: {e})")
     rep = camera.limit_motion_blur(sc, bvh=bvh, z0=ctx.cfg.get("ground_z", 0.0), log=ctx.log)
@@ -173,6 +180,29 @@ def run(project, quality, args):
         camera.finalize(ctx.scene, log=ctx.log, window=ctx.cfg.get("frame_window"))
     except Exception as e:
         ctx.log(f"framing check skipped ({type(e).__name__}: {e})")
+    subj_pat = ctx.cfg.get("light_subject")                 # modelling light: the subject sceneqa's flat_light reads
+    if subj_pat:
+        import fnmatch
+        subj = next((o for o in ctx.scene.objects if o.type == "MESH" and fnmatch.fnmatch(o.name, subj_pat)), None)
+        if subj is None:
+            ctx.log(f"light subject {subj_pat!r}: no mesh by that name")
+        else:
+            ctx.scene["worldkit_light_subject"] = subj.name
+            if light.get("az") == "model" and ctx.scene.camera is not None:
+                try:                                        # aim the sequence's sky so the subject has a lit and a shade side
+                    from . import lightmodel, sky
+                    cur = sky.sun_from_scene(ctx.scene)
+                    el = light.get("el") or (cur[1] if cur else 40.0)
+                    az = lightmodel.for_object(subj, ctx.scene, el, current=cur[0] if cur else None)
+                    info = sky.apply(ctx.scene, sun_az=az, mood=light.get("mood") or ctx.cfg.get("sky") or "golden_hour",
+                                     asset=light.get("asset"), sun_el=light.get("el"),
+                                     sun_irradiance=light.get("irradiance"))
+                    rep = lightmodel.contrast(lightmodel.groups_of(subj), lightmodel.eyes_of(ctx.scene), az,
+                                              info["sun_el"])
+                    ctx.log(f"modelling light on {subj.name}: sun {az:.0f} deg az"
+                            + (f", lit/shade {rep['ratio']:.2f}" if rep and rep.get("ratio") else ""))
+                except Exception as e:                      # noqa: BLE001
+                    ctx.log(f"modelling light skipped ({type(e).__name__}: {e})")
     hz = ctx.cfg.get("horizon", "thirds")                   # the horizon rule sceneqa checks (thirds | centre | free | y)
     ctx.scene["worldkit_horizon"] = float(hz) if isinstance(hz, (int, float)) else str(hz)
     if ctx.cfg.get("clear_edges", True) and ctx.scene.camera is not None:   # nobody sliced by the frame edge

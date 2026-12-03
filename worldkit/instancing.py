@@ -240,23 +240,8 @@ def drop_points(objs, ground, up=2.0, reach=6.0, max_shift=3.0):
     if not isinstance(ground, (list, tuple)):
         bvh = ground
     else:
-        from mathutils.bvhtree import BVHTree
-        dg = bpy.context.evaluated_depsgraph_get()
-        verts, polys = [], []
-        for g in ground:
-            ev = g.evaluated_get(dg)
-            try:
-                me = ev.to_mesh()
-            except RuntimeError:
-                continue
-            if me is None:
-                continue
-            M = ev.matrix_world
-            b = len(verts)
-            verts += [M @ v.co for v in me.vertices]
-            polys += [[b + i for i in p.vertices] for p in me.polygons]
-            ev.to_mesh_clear()
-        bvh = BVHTree.FromPolygons(verts, polys) if polys else None
+        from . import groundbvh                          # numpy, only the supports' triangles near the points
+        bvh, _ = groundbvh.of_objects(ground, region=points_region(objs, pad=reach + max_shift))
     if bvh is None:
         return 0
     moved = 0
@@ -314,6 +299,25 @@ def supports(scene=None, classify=None, skip=("people", "vegetation", "water", "
             continue
         out.append(o)
     return out
+
+
+def points_region(objs, pad=8.0):
+    """(x0, x1, y0, y1) around the points of these point instancers (world, +pad m), None without points: where a
+    ground BVH must reach to test them (worldkit.groundbvh region)."""
+    xs, ys = [], []
+    for o in objs:
+        me = o.data
+        n = len(me.vertices)
+        if not n:
+            continue
+        co = np.zeros(n * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(n, 3).astype(np.float64)
+        M = np.array(o.matrix_world, np.float64)
+        w = co @ M[:3, :3].T + M[:3, 3]
+        xs += [w[:, 0].min(), w[:, 0].max()]
+        ys += [w[:, 1].min(), w[:, 1].max()]
+    return (min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad) if xs else None
 
 
 def point_gaps(objs, bvh, sample=400, up=2.0, reach=6.0):

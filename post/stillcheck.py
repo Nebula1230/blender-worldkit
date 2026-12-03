@@ -14,6 +14,8 @@ Per frame:
               the columns spread over > 85 % of the width (a roof line or a pyramid's edges are not a horizon);
               WARN > 1 deg
   detail      edge density of the frame and of the non-sky part; WARN empty frame (flat or mostly sky / black)
+  speckle     % isolated bright / dark pixels (vs their 8-neighbour median); WARN > 0.5 % (clean ~0.05 %)
+  featureless share of the non-sky frame in 16 px tiles with no texture once a shading plane is removed; WARN > 0.45
   ui bands    edge density under the Reels UI bands (top 220 px, bottom 420 px at 1080x1920): busy detail there
               fights the captions
   hero        from tracks.json (worldkit.track: OUT/tracks.json, every track): centre in px at 1080x1920, inside the
@@ -154,6 +156,35 @@ def edges(a, thr=18.0):
     return np.hypot(gx, gy) > thr
 
 
+def speckle(a, thr=20.0):
+    """% of pixels that stand alone (worldkit.imagestats.speckle, the measure the render workers use too): clean
+    (denoised) ~0.05 %; salt-and-pepper the denoiser kept: 4-20 % (2026-12-03 preview, shots Q B J)."""
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from worldkit import imagestats
+    return imagestats.speckle(a, thr)
+
+
+def featureless(a, mask, tile=16, std=2.0):
+    """Share of the non-sky frame made of tiles with no texture: luma residual std < `std` levels once a plane (a
+    shading gradient) is removed. A plain plane, a white-out or a fog sheet reads ~0.5-0.95; a textured scene < 0.3
+    (2026-12-03: H's casing 0.56-0.94, F's flat ramp ~0.5, sand and crowds 0.0-0.15)."""
+    L = luma(a)
+    h, w = L.shape
+    hh, ww = h // tile * tile, w // tile * tile
+    if hh == 0 or ww == 0:
+        return 0.0
+    t = L[:hh, :ww].reshape(hh // tile, tile, ww // tile, tile).transpose(0, 2, 1, 3)
+    m = mask[:hh, :ww].reshape(hh // tile, tile, ww // tile, tile).transpose(0, 2, 1, 3).mean(axis=(2, 3))
+    c = (np.arange(tile) - (tile - 1) / 2.0)
+    xs, ys = np.meshgrid(c, c)
+    r = t - t.mean(axis=(2, 3), keepdims=True)
+    r = r - (r * xs).sum(axis=(2, 3), keepdims=True) / (xs * xs).sum() * xs \
+          - (r * ys).sum(axis=(2, 3), keepdims=True) / (ys * ys).sum() * ys
+    flat = r.std(axis=(2, 3)) < std
+    ground = m <= 0.5
+    return round(float(flat[ground].mean()), 3) if ground.any() else 0.0
+
+
 def sky_map(a):
     """Per column, the first row where the smooth region connected to the top edge ends (0 = no sky), and the
     boolean sky mask. Sky = rows whose colour changes slowly from the row above (a gradient sky changes ~2 levels
@@ -256,7 +287,15 @@ def check_frame(path, tracks=None, tracks_res=None):
     t = int(round(SAFE[0] / REF[1] * h))
     b = int(round(SAFE[1] / REF[1] * h))
     res["ui_band_detail"] = round(float((e[:t].mean() + e[h - b:].mean()) / 2 * 100), 2)
+    res["speckle_bright"], res["speckle_dark"] = speckle(img.astype(np.float32))   # full size: shrinking blends them
+    res["featureless"] = featureless(a, mask)
     warns = []
+    if res["speckle_bright"] + res["speckle_dark"] > 0.5:
+        warns.append(f"speckled: {res['speckle_bright'] + res['speckle_dark']:.1f}% isolated pixels (clean frames "
+                     "~0.05%): the denoiser left salt-and-pepper (samples, clamps, guide passes)")
+    if res["featureless"] > 0.45:
+        warns.append(f"featureless: {100 * res['featureless']:.0f}% of the non-sky frame has no texture (a plain "
+                     "plane, a white-out or a fog sheet: material detail, light direction, exposure)")
     if p50 < 45 or p99 < 140:
         warns.append(f"under-exposed (median luma {p50:.0f}, p99 {p99:.0f})")
     if p50 > 205 or res["clipped_white"] > 3:
@@ -317,7 +356,8 @@ def check_shot(shot, tracks_path=None, most=24):
     rows = [check_frame(f, tracks, tres) for f in files]
     summ = {"shot": os.path.basename(os.path.normpath(shot)), "frames": len(rows), "tracks": tp if tracks else None}
     if rows:
-        for k in ("luma_median", "clipped_white", "sky_fraction", "detail", "ui_band_detail"):
+        for k in ("luma_median", "clipped_white", "sky_fraction", "detail", "ui_band_detail", "speckle_bright",
+                  "speckle_dark", "featureless"):
             vals = [r[k] for r in rows]
             summ[k] = [min(vals), round(sum(vals) / len(vals), 2), max(vals)]
         tilts = [r["horizon"]["tilt_deg"] for r in rows if _clean(r["horizon"])]
@@ -343,7 +383,9 @@ def write_report(shot, summ, rows, out=None):
     if rows:
         L += ["| Measure | min | mean | max |", "|---|---|---|---|"]
         for k, lab in (("luma_median", "luma median (0-255)"), ("clipped_white", "clipped white %"),
-                       ("sky_fraction", "sky fraction"), ("detail", "detail (edge %)"), ("ui_band_detail", "detail under the UI bands %")):
+                       ("sky_fraction", "sky fraction"), ("detail", "detail (edge %)"), ("ui_band_detail", "detail under the UI bands %"),
+                       ("speckle_bright", "isolated bright pixels %"), ("speckle_dark", "isolated dark pixels %"),
+                       ("featureless", "featureless share of the non-sky frame")):
             L.append(f"| {lab} | {summ[k][0]} | {summ[k][1]} | {summ[k][2]} |")
         if summ.get("horizon_tilt_deg"):
             L.append(f"| horizon tilt (deg) | {summ['horizon_tilt_deg'][0]} | | {summ['horizon_tilt_deg'][1]} |")

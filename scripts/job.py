@@ -439,7 +439,12 @@ def main():
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import codecheck
         print("== code", flush=True)
-        ok, _ = codecheck.check_all([REPO, os.path.dirname(os.path.abspath(path))],
+        mdir = os.path.dirname(os.path.abspath(path))
+        try:                                                 # job.json "repository": the URL the fix commands use
+            hint = json.load(open(path)).get("repository")
+        except (OSError, ValueError):
+            hint = None
+        ok, _ = codecheck.check_all([REPO, mdir], hints={mdir: hint},
                                     pull=not plan_only and os.environ.get("WORLDKIT_AUTO_PULL", "1") != "0")
         if not ok:
             print("NO-GO: the code above is not current; fix it (commands above) or set WORLDKIT_ALLOW_STALE=1",

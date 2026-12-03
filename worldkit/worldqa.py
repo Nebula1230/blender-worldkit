@@ -326,24 +326,11 @@ def on_water(scene, add, inset=3.0, classes=("props", "vegetation", None, "other
     waters = [o for o in scene.objects if _is_water(o) and _visible(o) and o.type == "MESH"]
     if not waters:
         return
-    from mathutils.bvhtree import BVHTree
-    dg = bpy.context.evaluated_depsgraph_get()
-    verts, polys, boxes = [], [], []
-    for w in waters:
-        ev = w.evaluated_get(dg)
-        try:
-            me = ev.to_mesh()
-        except RuntimeError:
-            continue
-        M = ev.matrix_world
-        b = len(verts)
-        verts += [M @ v.co for v in me.vertices]
-        polys += [[b + i for i in p.vertices] for p in me.polygons]
-        ev.to_mesh_clear()
-        boxes.append(_world_bounds(w))
-    if not polys:
+    from . import groundbvh
+    boxes = [_world_bounds(w) for w in waters]
+    bvh, _ = groundbvh.of_objects(waters)                 # numpy: no Python object per vertex
+    if bvh is None:
         return
-    bvh = BVHTree.FromPolygons(verts, polys)
     try:
         from . import passes
         cls = passes.class_of

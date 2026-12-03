@@ -277,14 +277,19 @@ def _tilt_normal(g, bsdf, rand_col, amount):
 # ================================================================== 1. polished casing
 def casing(name="casing_hq", tex="rock_boulder_dry", tile=5.0, tint=(1.0, 0.96, 0.88), bright=1.35, course=1.15,
            length=1.8, irregular=0.25, joint=0.0015, wear=0.012, tone=0.05, polish=(0.14, 0.32), tilt=0.012,
-           dust=(0.66, 0.60, 0.50), disp=0.004, seed=0.0, flat=0.55, joint_shadow=0.012, shadow=0.16, obj_tone=0.05):
+           dust=(0.66, 0.60, 0.50), disp=0.004, seed=0.0, flat=0.55, joint_shadow=0.012, shadow=0.16, obj_tone=0.05,
+           read_px=0.0011, course_tone=0.03):
     """Polished fine limestone casing laid in courses: offset courses of varying height, hairline joints with
     faint dust, per-block tone, polish and a hair of tilt (glints block by block), worn arrises. Courses are
     horizontal in object space; blocks run along each face (any slope). disp: inward displacement (m) of joints
     and arrises where the mesh is dense (see refine_near). Returns the existing material when there is one.
     Read at every distance (no texture pop, no tiling): `flat` of the scan's contrast is removed (a polished fine
     limestone, not terrazzo), a faint `joint_shadow` m band darkens each joint by `shadow` so courses read from
-    afar as from near, and each object gets its own tone (+-obj_tone: neighbouring monuments separate)."""
+    afar as from near, and each object gets its own tone (+-obj_tone: neighbouring monuments separate).
+    Seen from afar the band widens with the view distance to about one pixel (`read_px`: radians per pixel, 1080
+    px across a ~30 mm lens), like a texture's level of detail, and each course gets its own tone (+-course_tone):
+    at 50-100 m a pixel covers 6-13 cm, a fixed 1.2 cm joint vanished and a sunlit face read as one flat white
+    plane (2026-12-03 preview, shot H)."""
     m = bpy.data.materials.get(name)
     if m:
         return m
@@ -306,7 +311,12 @@ def casing(name="casing_hq", tex="rock_boulder_dry", tile=5.0, tint=(1.0, 0.96, 
     col = g.mix(1.0, col, g.comb(*(g.rng(oi.outputs["Random"], 0.0, 1.0, 1 - obj_tone, 1 + obj_tone),) * 3), "MULTIPLY")
     col = g.mix(1.0, col, g.comb(*(g.rng(idr["Y"], 0.0, 1.0, 1 - tone, 1 + tone),) * 3), "MULTIPLY")
     col = g.mix(g.m("MULTIPLY", idr["Z"], 0.35), col, (1.0, 0.94, 0.84), "MULTIPLY")              # warm/cool stones
-    js = g.rng(edge, joint_shadow * 0.3, joint_shadow, shadow, 0.0, smooth=True)                 # joints read far
+    camd = g.N.new("ShaderNodeCameraData")
+    band = g.m("MAXIMUM", joint_shadow, g.m("MULTIPLY", camd.outputs["View Distance"], read_px))   # >= ~1 px wide
+    js = g.rng(edge, g.m("MULTIPLY", band, 0.3), band, shadow, 0.0, smooth=True)                  # joints read far
+    if course_tone:
+        col = g.mix(1.0, col, g.comb(*(g.rng(ms["Row"], 0.0, 1.0, 1 - course_tone, 1 + course_tone),) * 3),
+                    "MULTIPLY")                                                                   # courses read far
     col = g.mix(js, col, (0.55, 0.50, 0.44, 1.0), "MULTIPLY")
     col = g.mix(g.m("ADD", g.m("MULTIPLY", jl, 0.85), g.m("MULTIPLY", wz, 0.3), clamp=True), col, (*dust, 1.0))
     g.L.new(col, b.inputs["Base Color"])
