@@ -62,6 +62,23 @@ GPU_CLEAN = {
 TEXTURE_LIMIT = {"gpu_preview": "2048", "preview": "2048", "look": "1024"}
 
 
+# Render-time detail per quality (render_preset at build, render.render_quality when a build is reused): micropolygon
+# size in pixels for adaptive subdivision (x the scene's own wk_dicing_scale), and the volumes' ray-march step
+# multiplier and step cap. Built geometry never depends on them, so a preview and a final can share one build.
+DICING_RATE = {"gpu_preview": 2.0}                  # others: 1.0
+VOLUME_QUALITY = {"gpu_preview": (1.875, 128)}       # (step rate x, max steps); others: (1.0, 256)
+
+
+def render_detail(scene, quality):
+    """Apply DICING_RATE / VOLUME_QUALITY for `quality` (Cycles). Returns (dicing_rate, step_rate, max_steps)."""
+    if scene.render.engine != "CYCLES":
+        return None
+    c = scene.cycles
+    c.dicing_rate = DICING_RATE.get(quality, 1.0) * float(scene.get("wk_dicing_scale", 1.0))
+    c.volume_step_rate, c.volume_max_steps = VOLUME_QUALITY.get(quality, (1.0, 256))
+    return c.dicing_rate, c.volume_step_rate, c.volume_max_steps
+
+
 def texture_limit(scene, quality):
     """Apply TEXTURE_LIMIT[quality]; a quality without one lifts a cap this function set (a preview build rendered
     as a final), never the scene's own. Returns the limit in force ("OFF" when none)."""
@@ -191,9 +208,11 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
         c.ao_bounces_render = 1
         if displacement:
             c.feature_set = "EXPERIMENTAL"
-            c.dicing_rate = 1.0 if gpu else 2.0  # micropolygon size in pixels
             c.offscreen_dicing_scale = 8.0       # coarse dicing outside the camera view
             c.max_subdivisions = 12
+        render_detail(scene, quality)            # micropolygon size in pixels (DICING_RATE), volume steps
+        if not gpu:
+            c.dicing_rate *= 2.0
     return step
 
 

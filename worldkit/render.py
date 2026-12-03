@@ -326,10 +326,11 @@ def estimate_vram(sc, assume_gpu=None):
     limit = 0
     if r.use_simplify and getattr(cy, "texture_limit_render", "OFF") != "OFF":
         limit = int(cy.texture_limit_render)
-    tex_b, how, n_float = 0, {}, 0
+    tex_b, how, n_float, tex_full_b = 0, {}, 0, 0
     for img in imgs.values():
         b, h = _image_bytes(img, limit)
         tex_b += b
+        tex_full_b += _image_bytes(img, 0)[0] if limit else b     # without the cap: a reuse at a final quality
         how[h] = how.get(h, 0) + 1
         if os.path.splitext(img.filepath)[1].lower() in (".exr", ".hdr") or (img.has_data and img.is_float):
             n_float += 1
@@ -376,7 +377,8 @@ def estimate_vram(sc, assume_gpu=None):
     render_mb = scene_mb + (film_b + denoise_b) / MB
     # persistent data (the gpu_* presets) keeps Cycles' memory while the GPU compositor runs: both count
     total = kernel + (render_mb + comp_b / MB if r.use_persistent_data else max(render_mb, comp_b / MB))
-    bd = {"kernel_mb": round(kernel), "textures_mb": round(tex_b / MB), "geometry_mb": round(geo_b / MB),
+    bd = {"kernel_mb": round(kernel), "textures_mb": round(tex_b / MB), "textures_uncapped_mb": round(tex_full_b / MB),
+          "geometry_mb": round(geo_b / MB),
           "curves_points_mb": round(cp_b / MB), "instances_mb": round(n_inst * INST_B / MB),
           "volumes_mb": round(vol_b / MB), "film_mb": round(film_b / MB), "denoise_mb": round(denoise_b / MB),
           "compositor_mb": round(comp_b / MB),
@@ -425,6 +427,7 @@ def render_quality(sc, quality):
     r.resolution_x, r.resolution_y = (w, h) if r.resolution_x <= r.resolution_y else (h, w)
     r.resolution_percentage = 100
     finish.texture_limit(sc, quality)                       # a preview cap set at build time is lifted for a final
+    finish.render_detail(sc, quality)                       # dicing and volume steps of the target quality
     if r.engine == "CYCLES":
         c = sc.cycles
         c.samples = cy_samples

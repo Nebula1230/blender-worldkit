@@ -22,7 +22,8 @@ Anything different -> a normal build; --rebuild always builds.
 Quality: by default the quality name is part of the key (a scene may branch on it). A scene module that only
 lets finish.render_preset() depend on the quality declares `BUILD_QUALITY_INDEPENDENT = True`; its builds are then
 keyed by the quality's build class ("gpu" for gpu_preview/gpu_fast/gpu_final, but gpu_max/gpu_hero apart since
-they may bake displacement and dicing), and the render jobs apply the target preset's resolution, samples, noise
+they may bake displacement and dicing; `= "all"` puts every gpu_* quality in one class: the preview a team approved
+is the very scene the final renders), and the render jobs apply the target preset's resolution, samples, noise
 threshold and bounces at render time (render.py device, WORLDKIT_RENDER_QUALITY).
 """
 import hashlib
@@ -48,8 +49,11 @@ NOT_INPUTS = {"job.json", "scene.json", "vram_history.json"}      # manifests an
 SIDE_FILES = ("tracks.json", "CREDITS.md", "fingerprint.json")
 
 
-def quality_class(q):
-    if q in ("gpu_preview", "gpu_fast", "gpu_final"):
+def quality_class(q, independent=True):
+    """The build class of a quality: gpu_preview / gpu_fast / gpu_final share one; gpu_max / gpu_hero stay apart
+    unless the scene declares BUILD_QUALITY_INDEPENDENT = "all" (nothing it builds depends on the quality: dicing,
+    volume steps, texture caps, resolution and samples are all set at render time, render.render_quality)."""
+    if q in ("gpu_preview", "gpu_fast", "gpu_final") or (independent == "all" and str(q).startswith("gpu")):
         return "gpu"
     return q
 
@@ -97,7 +101,8 @@ def inputs(scene, args, quality, files, env_extra=(), independent=False):
         if g:
             commits[g[0]] = g[1]
     return {"scene": scene, "args": [str(a) for a in args], "quality": quality,
-            "quality_key": quality_class(quality) if independent else quality, "independent": bool(independent),
+            "quality_key": quality_class(quality, independent) if independent else quality,
+            "independent": independent if independent == "all" else bool(independent),
             "files": {f: file_hash(f) for f in allf},
             "env": {n: os.environ.get(n) for n in env_names(env_extra)}, "commits": commits}
 
@@ -115,7 +120,7 @@ def compare(inp, scene, args, quality):
         return "another scene file"
     if [str(a) for a in args] != inp["args"]:
         return f"args differ ({inp['args']} vs {[str(a) for a in args]})"
-    qk = quality_class(quality) if inp.get("independent") else quality
+    qk = quality_class(quality, inp.get("independent")) if inp.get("independent") else quality
     if qk != inp["quality_key"]:
         return f"quality {inp['quality']} vs {quality}"
     for f, h in inp["files"].items():
@@ -175,6 +180,13 @@ def link(src, out, quality):
         m.pop(k, None)                            # measured under another mode's render size: not ours
     if quality != m.get("quality"):
         m["render_quality"] = quality
+        bd0 = m.get("vram_breakdown") or {}
+        cap = _texture_cap(quality)
+        if not cap and bd0.get("textures_uncapped_mb") and bd0.get("textures_mb") is not None and \
+                bd0["textures_uncapped_mb"] > bd0["textures_mb"] and m.get("vram_estimate_mb"):
+            # built under a preview's texture cap, rendered without it: the full textures go to the GPU
+            m["vram_estimate_mb"] = round(m["vram_estimate_mb"] + bd0["textures_uncapped_mb"] - bd0["textures_mb"])
+            bd0["textures_mb"] = bd0["textures_uncapped_mb"]
         res = _preset_res(quality, m.get("res"))
         if res and res != m.get("res"):          # film/denoise/compositor scale with the pixels
             s = res[0] * res[1] / max(1, m["res"][0] * m["res"][1])
@@ -190,6 +202,20 @@ def link(src, out, quality):
         json.dump(m, fh, indent=1)
     os.makedirs(os.path.dirname(pat), exist_ok=True)
     return m
+
+
+def _texture_cap(quality):
+    """worldkit/finish.py TEXTURE_LIMIT[quality] read from the source (no Blender), None when uncapped."""
+    import ast
+    try:
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "worldkit",
+                                "finish.py"), encoding="utf-8").read()
+        for node in ast.parse(src).body:
+            if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "TEXTURE_LIMIT" for t in node.targets):
+                return ast.literal_eval(node.value).get(quality)
+    except (OSError, SyntaxError, ValueError):
+        pass
+    return None
 
 
 def _preset_res(quality, cur):

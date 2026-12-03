@@ -211,6 +211,22 @@ def test_buildkey_compare(tmp_path, monkeypatch):
     ind = buildkey.inputs(str(scene), [], "gpu_preview", [], independent=True)
     assert buildkey.compare(ind, str(scene), [], "gpu_final") is None      # opt-in: same build class
     assert buildkey.compare(ind, str(scene), [], "gpu_max") is not None
+    every = buildkey.inputs(str(scene), [], "gpu_preview", [], independent="all")    # one build for every gpu_*
+    for q in ("gpu_final", "gpu_max", "gpu_hero"):
+        assert buildkey.compare(every, str(scene), [], q) is None, q
+    assert buildkey.compare(every, str(scene), [], "final") is not None            # not the CPU qualities
+
+
+def test_buildkey_reuse_at_a_final_lifts_the_preview_texture_cap(tmp_path):
+    src, out = tmp_path / "preview" / "A", tmp_path / "final" / "A"
+    src.mkdir(parents=True)
+    (src / "scene.blend").write_bytes(b"blend")
+    meta = {"quality": "gpu_preview", "res": [1080, 1920], "pattern": str(src / "frames" / "f_####"),
+            "vram_estimate_mb": 9000, "vram_breakdown": {"textures_mb": 1100, "textures_uncapped_mb": 4200}}
+    (src / "scene.json").write_text(json.dumps(meta))
+    m = buildkey.link(str(src), str(out), "gpu_max")
+    assert m["render_quality"] == "gpu_max" and m["vram_estimate_mb"] == 12100
+    assert m["vram_breakdown"]["textures_mb"] == 4200
 
 
 # ---------------------------------------------------------------- job.py with a fake Blender

@@ -473,7 +473,10 @@ def _build_compositor(scene, P, sun, far_mist, L, H, z_ref, shimmer, res, haze_c
 
 # ---------------------------------------------------------------- the one call per shot
 def _quality(q):
-    return QUALITY["preview" if (q and "preview" in q) else "final"]
+    """The volumes are built alike for every quality (texture, segments, rings, step at final values): a preview
+    shows the final's atmosphere, and one build serves both. Only the ray-march step multiplier and step cap change
+    with the quality, at render time (finish.render_detail)."""
+    return QUALITY["final"]
 
 
 def apply(scene=None, preset="golden_hour", camera_far=None, regions=(), quality="gpu_final", z_ref=0.0,
@@ -552,7 +555,8 @@ def apply(scene=None, preset="golden_hour", camera_far=None, regions=(), quality
         made += obs
     if made and hasattr(scene, "cycles"):
         c = scene.cycles
-        c.volume_max_steps = min(c.volume_max_steps, Q["max_steps"])   # caps the ray-marched dust only
+        c.volume_max_steps = min(c.volume_max_steps, Q["max_steps"])   # caps the ray-marched dust only (the
+        # quality's own cap and step multiplier come at render time: finish.render_detail)
         if c.volume_bounces < 1:
             c.volume_bounces = 1                                 # single scattering is what draws the shafts
 
