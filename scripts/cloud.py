@@ -513,7 +513,20 @@ def cmd_check(a):
     if rc and (local or os.path.isfile(os.path.join(CONF, "r2"))):
         st = Store(store_conf())
         r = st.run("lsf", st.path(), "--max-depth", "1", capture=True, check=False)
-        line(r.returncode == 0, f"bucket {st.bucket} reachable", (r.stderr.strip().splitlines() or ["?"])[-1])
+        line(r.returncode == 0, f"bucket {st.bucket} readable", (r.stderr.strip().splitlines() or ["?"])[-1])
+        if r.returncode == 0:                                     # a read-only token lists fine and fails every run
+            probe = st.path("_check", f"probe-{os.getpid()}.txt")
+            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
+                fh.write("ok\n")
+            w = st.run("copyto", fh.name, probe, "--retries", "1", capture=True, check=False)
+            os.unlink(fh.name)
+            line(w.returncode == 0, f"bucket {st.bucket} writable",
+                 "the token is read-only: it needs Object Read & Write on this bucket" if "AccessDenied" in w.stderr
+                 else (w.stderr.strip().splitlines() or ["?"])[-1])
+            if w.returncode == 0:
+                d = st.run("deletefile", probe, "--retries", "1", capture=True, check=False)
+                line(d.returncode == 0, f"bucket {st.bucket} deletable (fetch cleans finished runs)",
+                     "the token cannot delete: it needs Object Read & Write")
     reg = a.registry or os.environ.get("WORLDKIT_REGISTRY")
     if reg:
         for t in ("render", "gen3d", "ai"):
