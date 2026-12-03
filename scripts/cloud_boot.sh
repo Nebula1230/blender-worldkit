@@ -30,11 +30,12 @@ push_out() {
   [[ -f "$W/job.log" ]] && "${RCLONE[@]}" copyto "$W/job.log" "$R/job.log" || true
   "${RCLONE[@]}" copyto "$LOG" "$R/boot.log" || true
 }
-self_destroy() {
-  [[ "${WK_KEEP:-0}" == 1 ]] && { log "WK_KEEP=1: instance kept"; return; }
-  [[ -n "${CONTAINER_ID:-}" && -n "${CONTAINER_API_KEY:-}" ]] || { log "no CONTAINER_ID/CONTAINER_API_KEY: not on Vast, nothing to destroy"; return; }
-  log "destroying instance $CONTAINER_ID"
+self_destroy() {   # the log is uploaded once more first: nothing after the DELETE gets out
+  if [[ "${WK_KEEP:-0}" == 1 ]]; then log "WK_KEEP=1: instance kept"
+  elif [[ -z "${CONTAINER_ID:-}" || -z "${CONTAINER_API_KEY:-}" ]]; then log "not on Vast (no CONTAINER_ID/CONTAINER_API_KEY): nothing to destroy"
+  else log "destroying instance $CONTAINER_ID"; fi
   "${RCLONE[@]}" copyto "$LOG" "$R/boot.log" || true
+  [[ "${WK_KEEP:-0}" != 1 && -n "${CONTAINER_ID:-}" && -n "${CONTAINER_API_KEY:-}" ]] || return 0
   curl -fsS -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" -H "Content-Type: application/json" -d '{}' \
     "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" \
     || curl -fsS -X PUT -H "Authorization: Bearer $CONTAINER_API_KEY" -H "Content-Type: application/json" \
@@ -88,7 +89,9 @@ log "data in $WORLDKIT_DATA ($(du -sh "$WORLDKIT_DATA" | cut -f1)), inputs in $P
 
 # ---- resume: whatever an earlier start of this run already pushed
 mkdir -p "$W/out"
-"${RCLONE[@]}" copy "$R/out" "$W/out" || true
+if [[ -n "$(rclone lsf "$R/out" --max-depth 1 2>/dev/null | head -1)" ]]; then
+  "${RCLONE[@]}" copy "$R/out" "$W/out" || log "WARN could not pull the earlier outputs: those frames render again"
+fi
 log "resume: $(frames) frame(s) already done"
 
 # ---- the job, with outputs streamed out while it runs
