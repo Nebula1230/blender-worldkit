@@ -424,7 +424,9 @@ def do_sync(st, job_path, data_exclude, dry=False):
     from worldkit import config
     extra = ["--dry-run"] if dry else []
     print(f"== engine data {config.DATA} -> {st.path(DATA_PREFIX)} (excluded: {', '.join(data_exclude) or 'none'})")
-    st.copy(config.DATA, st.path(DATA_PREFIX), excludes=SYNC_EXCLUDE + list(data_exclude), extra=extra)
+    # --copy-links: data folders are often links to a shared copy (mocap/cmu -> the reels' assets); upload the content
+    st.copy(config.DATA, st.path(DATA_PREFIX), excludes=SYNC_EXCLUDE + list(data_exclude),
+            extra=["--copy-links", *extra])
     if job_path:
         m = json.load(open(job_path))
         root_rel, items = input_plan(job_path)

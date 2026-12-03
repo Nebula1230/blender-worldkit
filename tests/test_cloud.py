@@ -136,3 +136,18 @@ def test_launch_options_after_the_manifest_and_job_args_after_dashes(monkeypatch
     C.main(["launch", "job.json", "--look", "--provider", "docker", "--gpu", "L40S", "--", "--only", "E,F"])
     assert seen["job"] == "job.json" and seen["look"] and seen["provider"] == "docker" and seen["gpu"] == "L40S"
     assert seen["job_args"] == ["--only", "E,F"]
+
+
+def test_sync_follows_links_in_engine_data(tmp_path, monkeypatch):
+    """data/mocap/cmu was a symlink to the reels' clips: rclone skips links by default, so 40 clips never reached
+    the GPU machine (which then had only the image's 14)."""
+    calls = []
+
+    class FakeStore:
+        def path(self, *p):
+            return "wk:b/" + "/".join(p)
+
+        def copy(self, src, dst, excludes=(), extra=()):
+            calls.append((src, dst, list(extra)))
+    C.do_sync(FakeStore(), None, ["hf/**"])
+    assert calls and "--copy-links" in calls[0][2]
