@@ -43,12 +43,13 @@ conda activate gen3d
 say "PyTorch 2.4.0 + CUDA 12.1"
 pip install torch==2.4.0 torchvision==0.19.0 --index-url https://download.pytorch.org/whl/cu121
 
-if [ ! -d "$TRELLIS/.git" ]; then
-  say "cloning TRELLIS"
-  git clone https://github.com/microsoft/TRELLIS.git "$TRELLIS"
+say "TRELLIS at $TRELLIS_REV (that commit only, no history)"
+mkdir -p "$TRELLIS" && cd "$TRELLIS"
+[ -d .git ] || git init -q
+git remote get-url origin >/dev/null 2>&1 || git remote add origin https://github.com/microsoft/TRELLIS.git
+if [ "$(git rev-parse -q --verify HEAD 2>/dev/null)" != "$TRELLIS_REV" ]; then
+  git fetch -q --depth 1 origin "$TRELLIS_REV" && git checkout -q --force FETCH_HEAD
 fi
-cd "$TRELLIS"
-git fetch -q origin && git checkout -q "$TRELLIS_REV"
 echo "TRELLIS $(git rev-parse --short=12 HEAD)"
 
 say "TRELLIS dependencies (its setup.sh --basic --xformers --spconv for torch 2.4 / cu121, prebuilt)"
