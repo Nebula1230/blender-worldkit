@@ -322,3 +322,58 @@ def test_a_failed_host_is_skipped_next_time(monkeypatch, tmp_path):
     assert C.is_bad({"id": 1, "machine_id": 4242}, bad)                 # same machine, new offer
     assert C.is_bad({"id": 61536516, "machine_id": None}, bad)
     assert not C.is_bad({"id": 2, "machine_id": 7}, bad)
+
+
+RCLONE_LOCAL = os.path.join(ROOT, "tools", "rclone", "rclone")
+
+
+def _boot(tmp_path, on_run_json=""):
+    """Run cloud_boot.sh against a local folder store, with a fake curl (records the self-destroy) and an rclone
+    wrapper that runs `on_run_json` (shell, $PPID = the boot script) when the run spec is fetched."""
+    if not os.path.exists(RCLONE_LOCAL):
+        pytest.skip("rclone not installed (scripts/cloud_setup.sh --rclone-only)")
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "curl").write_text(f'#!/bin/sh\necho "$@" >> {tmp_path}/curl.calls\n')
+    (bin_ / "rclone").write_text(f'#!/bin/bash\ncase "$*" in *run.json*) {on_run_json} ;; esac\n'
+                                 f'exec {RCLONE_LOCAL} "$@"\n')
+    for f in ("curl", "rclone"):
+        os.chmod(bin_ / f, 0o755)
+    store = tmp_path / "store"
+    (store / "b" / "runs" / "r1").mkdir(parents=True)
+    env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", WK_WORKDIR=str(tmp_path / "w"), WK_BUCKET="b",
+               WK_RUN="r1", WK_HEARTBEAT="1", RCLONE_CONFIG="/dev/null", RCLONE_CONFIG_WK_TYPE="alias",
+               RCLONE_CONFIG_WK_REMOTE=str(store), CONTAINER_ID="123", CONTAINER_API_KEY="k")
+    p = subprocess.run(["bash", os.path.join(ROOT, "scripts", "cloud_boot.sh")], env=env, capture_output=True,
+                       text=True, timeout=60)
+    calls = tmp_path / "curl.calls"
+    run = store / "b" / "runs" / "r1"
+    beat = (run / "status.json").stat().st_mtime if (run / "status.json").exists() else None
+    import time
+    time.sleep(2.5)                                                       # an orphaned heartbeat would beat again
+    after = (run / "status.json").stat().st_mtime if (run / "status.json").exists() else None
+    return p, (calls.read_text() if calls.exists() else ""), run, beat == after
+
+
+def test_boot_destroys_the_machine_when_it_ends(tmp_path):
+    p, calls, run, quiet = _boot(tmp_path)                                # no run.json: the run fails at once
+    assert p.returncode == 2, p.stdout
+    assert (run / "FAILED").exists() and "destroying instance 123" in (run / "boot.log").read_text()
+    assert calls.count("DELETE") == 1 and "/instances/123/" in calls
+    assert quiet
+
+
+def test_boot_crash_still_destroys(tmp_path):
+    p, calls, run, quiet = _boot(tmp_path, on_run_json="kill -HUP $PPID")  # the script dies outside any finish call
+    assert "ended unexpectedly" in p.stdout, p.stdout
+    assert (run / "FAILED").exists()
+    assert calls.count("DELETE") == 1
+    assert quiet                                                          # the heartbeat died with it
+
+
+def test_boot_sigterm_pushes_but_keeps_the_machine(tmp_path):
+    p, calls, run, quiet = _boot(tmp_path, on_run_json="kill -TERM $PPID")  # host stops the container: it resumes
+    assert p.returncode == 143, p.stdout
+    assert "DELETE" not in calls and not (run / "FAILED").exists() and not (run / "DONE").exists()
+    assert json.load(open(run / "status.json"))["phase"] == "stopped"
+    assert quiet

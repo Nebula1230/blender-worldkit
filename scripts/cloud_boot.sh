@@ -51,6 +51,7 @@ self_destroy() {   # the log is uploaded once more first: nothing after the DELE
 }
 finish() {   # exit code
   local code="$1"
+  FINISHING=1
   [[ -n "${SYNC_PID:-}" ]] && kill "$SYNC_PID" 2>/dev/null
   [[ -n "${BEAT_PID:-}" ]] && kill "$BEAT_PID" 2>/dev/null
   now > "$W/ended"
@@ -61,6 +62,30 @@ finish() {   # exit code
   self_destroy
   exit "$code"
 }
+
+# Every way out ends the machine: a crash of this script (an error outside the finish calls, a signal) runs finish
+# too, so the machine is not left renting with an orphaned heartbeat that keeps it looking alive. SIGTERM is the
+# exception: that is the host or Vast stopping the container (an outbid interruptible, a stop from the laptop), and a
+# stopped container restarts with this script and resumes: push what is done, no self-destroy.
+FINISHING=0
+on_exit() {
+  local code=$?
+  [[ $FINISHING == 1 ]] && return
+  log "boot script ended unexpectedly (exit $code)"
+  finish "$(( code == 0 ? 9 : code ))"
+}
+on_term() {
+  FINISHING=1
+  log "SIGTERM: the container is being stopped; outputs pushed, no self-destroy (a restart resumes the run)"
+  [[ -n "${SYNC_PID:-}" ]] && kill "$SYNC_PID" 2>/dev/null
+  [[ -n "${BEAT_PID:-}" ]] && kill "$BEAT_PID" 2>/dev/null
+  status stopped "SIGTERM"
+  push_out
+  exit 143
+}
+trap on_exit EXIT
+trap on_term TERM
+trap 'exit 130' INT HUP
 
 log "boot $WK_RUN on $(hostname): $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | head -1)"
 rm -f "$W/ended"
