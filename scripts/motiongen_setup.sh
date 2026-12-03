@@ -25,7 +25,10 @@ kimodo)
   wk_conda_create kimodo 3.10
   conda activate kimodo
   pip install torch --index-url https://download.pytorch.org/whl/cu121
-  pip install "git+https://github.com/nv-tlabs/kimodo.git" huggingface_hub
+  # kimodo builds a native part with CMake: a real cmake binary (pip's cmake wrapper is not importable from pip's
+  # isolated build env); kimodo pinned (main on 2026-10-15)
+  conda install -y --override-channels -c conda-forge cmake
+  pip install "git+https://github.com/nv-tlabs/kimodo.git@e1c219c99b4b94ba48be1fb6a1cbc64ecee4c954" huggingface_hub
   LLAMA=meta-llama/Meta-Llama-3-8B-Instruct                     # gated text encoder: licence accepted + token needed
   TOK="${HF_TOKEN:-$(cat "${HF_HOME:-$HOME/.cache/huggingface}/token" 2>/dev/null || true)}"
   if [ -z "$TOK" ]; then

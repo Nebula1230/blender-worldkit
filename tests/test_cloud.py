@@ -532,3 +532,20 @@ def test_smoke_script_covers_every_target():
     stages = re.findall(r"^FROM \S+ AS (\w+)", open(os.path.join(ROOT, "docker", "Dockerfile")).read(), re.M)
     for t in [s for s in stages if s != "base"]:
         assert re.search(rf"^\s*{t}\)", text, re.M), f"docker/smoke.sh has no check for target {t}"
+
+
+def test_ai_tools_never_change_the_render_image():
+    """render hashes (copies) only its own setup files: an AI tool change (ai_setup.sh, gen3d_setup.sh...) must not
+    give render a new tag, which would rebuild and re-push it and every image built on it."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("tagmod", os.path.join(ROOT, "docker", "tag.py"))
+    tagmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tagmod)
+    render = set(tagmod.tag("render")[1])
+    for f in ("scripts/ai_setup.sh", "scripts/gen3d_setup.sh", "scripts/autorig_setup.sh", "scripts/motiongen_setup.sh"):
+        assert f not in render, f"render copies {f}"
+    assert "scripts/ai_setup.sh" in tagmod.tag("ai")[1]
+    code = "\n".join(l for l in open(os.path.join(ROOT, "scripts", "gpu_cloud_setup.sh")).read().splitlines()
+                     if not l.lstrip().startswith("#"))                        # its code, not its usage text
+    for tool in ("ComfyUI", "MMAudio", "make_env", "torch_index"):              # the core script installs no AI tool
+        assert tool not in code, tool

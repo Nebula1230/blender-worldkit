@@ -58,18 +58,25 @@ ENV BLENDER=/opt/worldkit/tools/blender/blender \
 WORKDIR /workspace
 
 FROM render AS gen3d
+# each AI step drops the download caches it leaves (conda packages, pip wheels: ~1 GB a step) in its own layer
 WORKDIR /opt/worldkit/setup
 COPY scripts/gen3d_setup.sh scripts/
-RUN bash scripts/prefetch_all.sh --strict --only trellis
+RUN bash scripts/prefetch_all.sh --strict --only trellis \
+ && "$WORLDKIT_CONDA/bin/conda" clean -afyq && rm -rf /root/.cache/pip
 COPY scripts/autorig_setup.sh scripts/
-RUN bash scripts/prefetch_all.sh --strict --only autorig
+RUN bash scripts/prefetch_all.sh --strict --only autorig \
+ && "$WORLDKIT_CONDA/bin/conda" clean -afyq && rm -rf /root/.cache/pip
 WORKDIR /workspace
 
 FROM gen3d AS ai
 WORKDIR /opt/worldkit/setup
-# ComfyUI and MMAudio come from gpu_cloud_setup.sh (copied in render)
-RUN bash scripts/prefetch_all.sh --strict --only comfyui
-RUN bash scripts/prefetch_all.sh --strict --only mmaudio
+# ComfyUI and MMAudio: scripts/ai_setup.sh, copied here only (a change to it rebuilds ai, never render)
+COPY scripts/ai_setup.sh scripts/
+RUN bash scripts/prefetch_all.sh --strict --only comfyui \
+ && "$WORLDKIT_CONDA/bin/conda" clean -afyq && rm -rf /root/.cache/pip
+RUN bash scripts/prefetch_all.sh --strict --only mmaudio \
+ && "$WORLDKIT_CONDA/bin/conda" clean -afyq && rm -rf /root/.cache/pip
 COPY scripts/motiongen_setup.sh scripts/
-RUN bash scripts/prefetch_all.sh --strict --only motion
+RUN bash scripts/prefetch_all.sh --strict --only motion \
+ && "$WORLDKIT_CONDA/bin/conda" clean -afyq && rm -rf /root/.cache/pip
 WORKDIR /workspace

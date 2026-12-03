@@ -10,10 +10,10 @@
 #
 # Steps (approximate disk):
 #   core      Blender 4.5, extensions, MakeHuman packs, CMU clips, RIFE, ffmpeg      gpu_cloud_setup.sh      ~1 GB
-#   comfyui   ComfyUI + Manager                                                     --with-comfyui           ~6 GB
-#   wan       Wan 2.1 VACE: 14B fp8 when the setup offers it (fits 24 GB cards), else 1.3B  --with-wan*      ~10-24 GB
-#   mmaudio   MMAudio (AI foley)                                                    --with-mmaudio           ~6 GB
-#   trellis   TRELLIS image/text-to-3D env (CUDA extensions compiled for T4..H100)  gen3d_setup.sh           ~12 GB
+#   comfyui   ComfyUI + Manager                                                     ai_setup.sh --with-comfyui ~6 GB
+#   wan       Wan 2.1 VACE: 14B fp8 when the setup offers it (fits 24 GB cards), else 1.3B  ai_setup.sh --with-wan* ~10-24 GB
+#   mmaudio   MMAudio (AI foley)                                                    ai_setup.sh --with-mmaudio ~6 GB
+#   trellis   TRELLIS image/text-to-3D env (prebuilt wheels, nothing compiled)      gen3d_setup.sh           ~8 GB
 #   chars     MediaPipe, Quaternius CC0 packs, face units                           characters_setup.sh      ~2 GB
 #   autorig   UniRig auto-rigging                                                   autorig_setup.sh         ~5 GB
 #   motion    text-to-motion (Kimodo; MDM/MoMask behind the personal-use switch)    motiongen_setup.sh       ~8 GB
@@ -51,13 +51,13 @@ if command -v apt-get >/dev/null; then
   [[ -n "$APT" ]] && echo "== apt unavailable right now: system packages skipped (re-run later to install them)"
 fi
 wan_flag="--with-wan"
-grep -q -- "--with-wan-14b-fp8" "$REPO/scripts/gpu_cloud_setup.sh" && wan_flag="--with-wan-14b-fp8"
+grep -q -- "--with-wan-14b-fp8" "$REPO/scripts/ai_setup.sh" && wan_flag="--with-wan-14b-fp8"
 
 declare -A CMD=(
   [core]="bash $REPO/scripts/gpu_cloud_setup.sh $APT"
-  [comfyui]="bash $REPO/scripts/gpu_cloud_setup.sh --with-comfyui $APT"
-  [wan]="bash $REPO/scripts/gpu_cloud_setup.sh --with-comfyui $wan_flag $APT"
-  [mmaudio]="bash $REPO/scripts/gpu_cloud_setup.sh --with-mmaudio $APT"
+  [comfyui]="bash $REPO/scripts/ai_setup.sh --with-comfyui"
+  [wan]="bash $REPO/scripts/ai_setup.sh --with-comfyui $wan_flag"
+  [mmaudio]="bash $REPO/scripts/ai_setup.sh --with-mmaudio"
   [trellis]="bash $REPO/scripts/gen3d_setup.sh"
   [chars]="bash $REPO/scripts/characters_setup.sh"
   [autorig]="bash $REPO/scripts/autorig_setup.sh"
