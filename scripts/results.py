@@ -7,6 +7,7 @@ On the GPU machine (job.py --pack does this at the end of a run):
 On the laptop, after downloading the archive:
     python3 scripts/results.py import pyramid_look_results.tar --job path/to/job.json [--dry-run]
     python3 scripts/results.py list   pyramid_look_results.tar
+    python3 scripts/results.py learn  pyramid_preview_results.tar --job path/to/job.json   # measurements -> job.json
 
 What goes in:
   - out/<name>/<mode>/** (frames, REPORT.md, JOB_REPORT.md, tracks.json, STILLCHECK.md, scene.json, CREDITS.md,
@@ -153,6 +154,78 @@ def import_(archive, job_path, dry=False, keep=False, out_root=None):
           + ", ".join(f"{v} {k}" for k, v in stats.items()) + f"  (frames under {run_dir})")
 
 
+def _read(tf, name):
+    try:
+        f = tf.extractfile(name)
+        return f.read().decode("utf-8", "replace") if f else None
+    except KeyError:
+        return None
+
+
+def measured(archive):
+    """{shot: {"build_min", "build_ram_gb", "vram_gb", "noise_rung"}} measured by a run (only what it measured;
+    shots whose frames did not all render are left out). Pure: reads the archive only."""
+    tf, man = _members(archive)
+    shots = sorted({f["path"].split("/", 1)[0] for f in man["files"] if f["kind"] == "run" and "/" in f["path"]})
+    out = {}
+    for sid in shots:
+        meta = json.loads(_read(tf, f"run/{sid}/scene.json") or "{}")
+        wk = json.loads(_read(tf, f"run/{sid}/workers.json") or "{}")
+        if wk and (wk.get("failed") or wk.get("missing")):
+            continue
+        r = {}
+        st = (meta.get("build_steps") or {}).get("scene") or meta.get("build_s")
+        if st:
+            r["build_min"] = max(1, int(-(-float(st) // 60)))                       # whole minutes, rounded up
+        if meta.get("build_rss_mb"):
+            r["build_ram_gb"] = round(-(-meta["build_rss_mb"] * 1.25 / 1024 // 0.5) * 0.5, 1)
+        peak = wk.get("peak_mb") or wk.get("steady_mb")
+        if peak:
+            r["vram_gb"] = round(-(-peak * 1.05 / 1024 // 0.5) * 0.5, 1)           # per render, +5 %, 0.5 GB steps
+        rungs = []
+        for line in (_read(tf, f"run/{sid}/queue/frames.jsonl") or "").splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("noise_rung") is not None:
+                rungs.append(int(rec["noise_rung"]))
+        if rungs:
+            r["noise_rung"] = max(rungs)
+        if r:
+            out[sid] = r
+    return out, man
+
+
+def learn(archive, job_path, dry=False):
+    """Write what a run measured into the job manifest's shots (build_min, build_ram_gb, vram_gb, noise_rung) and a
+    top-level "learned" note (run mode, date, commits), so the next run starts from measured numbers: workers per
+    card, build order and RAM, each shot's noise rung. Commit job.json and the GPU machine pulls it (codecheck).
+    Returns {shot: {key: (old, new)}}."""
+    got, man = measured(archive)
+    m = json.load(open(job_path))
+    changes = {}
+    for s in m.get("shots", []):
+        for k, v in (got.get(s["id"]) or {}).items():
+            if s.get(k) != v:
+                changes.setdefault(s["id"], {})[k] = (s.get(k), v)
+                s[k] = v
+    if changes:
+        m["learned"] = {"mode": man.get("mode"), "date": time.strftime("%Y-%m-%d"), "commits": {"engine": man.get("engine_commit"),
+                                                                              "project": man.get("project_commit")},
+                        "keys": ["build_min", "build_ram_gb", "vram_gb", "noise_rung"]}
+    for sid, ch in sorted(changes.items()):
+        print(f"   {sid}: " + ", ".join(f"{k} {a} -> {b}" for k, (a, b) in ch.items()))
+    if not changes:
+        print("   nothing new: the manifest already has these measurements")
+    elif not dry:
+        with open(job_path + ".tmp", "w") as fh:
+            fh.write(json.dumps(m, indent=1, ensure_ascii=False) + "\n")
+        os.replace(job_path + ".tmp", job_path)
+        print(f"learned {sum(len(c) for c in changes.values())} value(s) into {job_path}: commit it")
+    return changes
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -168,11 +241,17 @@ def main():
     i.add_argument("--keep", action="store_true", help="never replace a local file that differs")
     lst = sub.add_parser("list")
     lst.add_argument("archive")
+    ln = sub.add_parser("learn", help="write the run's measurements into job.json (build_min, vram_gb, ...)")
+    ln.add_argument("archive")
+    ln.add_argument("--job", required=True)
+    ln.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     if a.cmd == "pack":
         pack(a.job, a.mode, a.out, a.with_blend)
     elif a.cmd == "import":
         import_(a.archive, a.job, a.dry_run, a.keep)
+    elif a.cmd == "learn":
+        learn(a.archive, a.job, a.dry_run)
     else:
         list_(a.archive)
 

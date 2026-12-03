@@ -101,3 +101,14 @@ def test_a_measured_build_beats_the_labels(tmp_path):
     shots = [{"id": "A", "weight": "light"}, {"id": "B", "weight": "heavy"}]
     assert job.longest_first(cmds, shots) == [0, 1]
     assert job.build_cost_s({}, cmds[1][2][3]) == 420.0
+
+
+def test_learned_values_reach_the_shot():
+    env = job.shot_environment({"id": "B", "noise_rung": 2}, {"X": "1"})
+    assert env["WORLDKIT_NOISE_START"] == "2" and env["X"] == "1"
+    assert "WORLDKIT_NOISE_START" not in job.shot_environment({"id": "A"}, {"X": "1"})
+
+
+def test_learned_build_ram_is_used_before_any_build(tmp_path):
+    sid, _, cmd = _shot(tmp_path, "N")
+    assert job.build_peak_gb(cmd[cmd.index("--out") + 1], {"build_ram_gb": 4.5}) == 4.5

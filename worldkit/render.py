@@ -723,6 +723,10 @@ def worker(argv):
     limit = float(os.environ.get("WORLDKIT_SPECKLE_MAX", "0.5"))
     base_spp = sc.cycles.samples if r.engine == "CYCLES" else 0
     noise = {"rung": 0}
+    start = int(os.environ.get("WORLDKIT_NOISE_START", "0") or 0) if ladder else 0
+    if start > 0:                                        # the rung this shot needed last run (job.json noise_rung)
+        noise["rung"] = min(start, NOISE_RUNGS)
+        print(f"NOISE start at rung {noise['rung']}: {noise_rung(sc, noise['rung'], base_spp)}", flush=True)
 
     def render(f):
         marks.clear()

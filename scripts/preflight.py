@@ -74,9 +74,9 @@ WPS_FAST = 3.5                       # the fastest Kokoro narration at speed 1.0
 BLENDER_SERIES = (4, 5)              # scripts/setup.sh pins Blender 4.5.17 LTS
 JOB_KEYS = ("name", "type", "out", "quality", "preview_every", "look_every", "final_every", "jobs", "look_jobs",
             "parallel_shots", "vram_hints", "env", "shots", "after", "bundle", "results", "gpu_tasks", "about", "note",
-            "source", "repository")                  # repository: the git URL codecheck's fix commands use
+            "source", "repository", "learned")                  # repository: the git URL codecheck's fix commands use
 SHOT_KEYS = ("id", "scene", "args", "frames", "quality", "vram_gb", "weight", "jobs", "look_jobs", "preview_every",
-             "look_every", "final_every", "note", "about", "build_min")
+             "look_every", "final_every", "note", "about", "build_min", "build_ram_gb", "noise_rung")
 TASK_KEYS = ("id", "cmd", "vram_gb", "priority", "env", "after", "note", "about")
 BUNDLE_KEYS = ("root", "prefix", "out", "files", "dirs", "map", "licensed", "private", "exclude")
 RESULTS_KEYS = ("extra", "auto_pack")

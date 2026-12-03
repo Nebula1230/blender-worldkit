@@ -365,6 +365,12 @@ def _mem_available_gb():
     return 0.0
 
 
+def shot_environment(shot, base_env):
+    """A shot's own environment on top of the job's: the noise rung it needed last run (job.json noise_rung, written
+    by results.py learn), so its workers start clean instead of climbing the ladder again."""
+    return dict(base_env, WORLDKIT_NOISE_START=str(int(shot["noise_rung"]))) if shot.get("noise_rung") else base_env
+
+
 WEIGHT_BUILD_MIN = {"heavy": 15.0, "medium": 7.0, "light": 4.0}
 
 
@@ -397,7 +403,7 @@ def longest_first(cmds, shots):
     return order
 
 
-def build_peak_gb(sh_out):
+def build_peak_gb(sh_out, shot=None):
     """RAM one build of this shot needs at its peak: 1.25 x the peak RSS its last build measured (scene.json
     build_rss_mb) + 0.5 GB, else WORLDKIT_BUILD_RAM_GB (6: the preview's builds peaked at 2.3-5.2 GB, 2026-12-03).
     Not the render's RAM estimate (ram_estimate_mb), which said 10 GB for builds that used 5 and halved the builds."""
@@ -406,7 +412,11 @@ def build_peak_gb(sh_out):
         rss = json.load(open(os.path.join(sh_out, "scene.json"))).get("build_rss_mb")
     except (OSError, ValueError):
         rss = None
-    return max(2.0, 1.25 * rss / 1024.0 + 0.5) if rss else dflt
+    if rss:
+        return max(2.0, 1.25 * rss / 1024.0 + 0.5)
+    if shot and shot.get("build_ram_gb"):                    # measured by an earlier run (results.py learn)
+        return max(2.0, float(shot["build_ram_gb"]))
+    return dflt
 
 
 def build_all(cmds, env, max_builds=None, shots=()):
@@ -419,7 +429,8 @@ def build_all(cmds, env, max_builds=None, shots=()):
         tot = next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemTotal:")) / 1024 ** 2
     except (OSError, StopIteration):
         tot = 16.0
-    peaks = {sid: build_peak_gb(cmd[cmd.index("--out") + 1]) for sid, _, cmd in cmds}
+    by_id = {s["id"]: s for s in shots}
+    peaks = {sid: build_peak_gb(cmd[cmd.index("--out") + 1], by_id.get(sid)) for sid, _, cmd in cmds}
     per = max(peaks.values()) if peaks else float(os.environ.get("WORLDKIT_BUILD_RAM_GB", "6"))
     cap = max(1, min(int(max_builds or 64), max(1, cores - 1), int(max(0.0, tot - 4.0) // per)))
     env = dict(env, WORLDKIT_ALLOW_CPU=env.get("WORLDKIT_ALLOW_CPU", "1"))
@@ -533,6 +544,10 @@ def main():
         if s.get("args"):
             cmd += ["--"] + [str(a) for a in s["args"]]
         cmds.append((s["id"], q, cmd))
+    shot_by_out = {c[c.index("--out") + 1]: s for s, (_, _, c) in zip(shots, cmds)}
+
+    def shot_env(sid, base_env):
+        return shot_environment(next((x for x in shots if x["id"] == sid), {}), base_env)
         print(f"   shot {s['id']:>6}: {q:<12} frames {s.get('frames', 'scene range'):<10} {os.path.relpath(cmd[1], REPO) if cmd[1].startswith(REPO) else cmd[1]}")
     par_opt = opt("--parallel-shots") or str(m.get("parallel_shots", "auto"))
     explicit_lanes = int(par_opt) if par_opt.isdigit() else None
@@ -606,7 +621,8 @@ def main():
 
     hw_profile = bool(os.environ.get("WORLDKIT_HW_PROFILE"))
 
-    _build_ram_gb = build_peak_gb
+    def _build_ram_gb(sh_out):
+        return build_peak_gb(sh_out, shot_by_out.get(sh_out))
 
     def _mem_total_gb():
         try:
@@ -783,7 +799,7 @@ def main():
                         cmd[cmd.index("--jobs") + 1] = str(len(slots))
                     if built and "--rebuild" in cmd and sid in done_builds:
                         cmd.remove("--rebuild")
-                    senv = dict(env) if block else dict(env, WORLDKIT_SHARED_GPU="1")
+                    senv = shot_env(sid, dict(env) if block else dict(env, WORLDKIT_SHARED_GPU="1"))
                     if slots:
                         senv["WORLDKIT_GPU_SLOTS"] = ",".join(map(str, slots))
                     if auto:
@@ -861,7 +877,7 @@ def main():
             print(f"\n######## shot {sid} ({q})", flush=True)
             t = time.time()
             start_build(i + 1)
-            proc = subprocess.Popen(cmd, env=env)
+            proc = subprocess.Popen(cmd, env=shot_env(sid, env))
             nxt = None
             if i + 1 < len(cmds):
                 ni = gpuplan.shot_info(cmds[i + 1][0], shots[i + 1], out_of(cmds[i + 1][2]), mode == "look")
