@@ -720,7 +720,6 @@ def main(argv=None):
     la.add_argument("--keep", action="store_true", help="do not self-destroy at the end (debugging)")
     la.add_argument("--dry-run", action="store_true", help="plan and offers only: no upload, no rental")
     la.add_argument("-y", "--yes", action="store_true")
-    la.add_argument("job_args", nargs=argparse.REMAINDER, help="after --: more job.py arguments (--only E,F ...)")
     for name in ("status", "logs", "fetch"):
         p = sub.add_parser(name)
         p.add_argument("run", nargs="?")
@@ -736,9 +735,11 @@ def main(argv=None):
     p.add_argument("run")
     p.add_argument("-y", "--yes", action="store_true")
     sub.add_parser("list")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    extra = argv[argv.index("--") + 1:] if "--" in argv else []      # after --: job.py's own arguments (--only E,F)
+    argv = argv[:argv.index("--")] if "--" in argv else argv
     a = ap.parse_args(argv)
-    if getattr(a, "job_args", None) and a.job_args[:1] == ["--"]:
-        a.job_args = a.job_args[1:]
+    a.job_args = extra
     return {"check": cmd_check, "sync": cmd_sync, "launch": cmd_launch, "status": cmd_status, "logs": cmd_logs,
             "fetch": cmd_fetch, "stop": cmd_stop, "list": cmd_list}[a.cmd](a)
 

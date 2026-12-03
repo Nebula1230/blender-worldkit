@@ -127,3 +127,11 @@ def test_build_inputs_match_dockerfile_copies():
     dirs = set(re.search(r"find ([^-]*) -type f", sh).group(1).split())
     assert {c for c in copies if not c.endswith("/")} == inputs
     assert {c.rstrip("/") for c in copies if c.endswith("/")} == dirs
+
+
+def test_launch_options_after_the_manifest_and_job_args_after_dashes(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(C, "cmd_launch", lambda a: seen.update(vars(a)) or 0)
+    C.main(["launch", "job.json", "--look", "--provider", "docker", "--gpu", "L40S", "--", "--only", "E,F"])
+    assert seen["job"] == "job.json" and seen["look"] and seen["provider"] == "docker" and seen["gpu"] == "L40S"
+    assert seen["job_args"] == ["--only", "E,F"]
