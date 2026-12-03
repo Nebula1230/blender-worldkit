@@ -300,6 +300,23 @@ def shot_status(r):
     return st if st.get("t", 0) >= r["t"] - 1 and not st.get("finished") else None
 
 
+def shot_has_unclaimed(r):
+    """A running shot still has frames nobody claimed (another worker there would have work)."""
+    st = shot_status(r)
+    return bool(st and (st.get("unclaimed") or 0) > 0)
+
+
+def render_work_waiting(queue, pending, cmds, running):
+    """Could one more render slot be used now? Yes when a queued shot is built (scene.json, its build not running)
+    or a running shot has frames nobody claimed. No while every queued shot is still building: the GPU waits for
+    the CPU then, and growing render slots only inflates the plan (2026-12-03: 35 slots for an idle GPU)."""
+    for i in queue:
+        sid, _, cmd = cmds[i]
+        if sid not in pending and os.path.exists(os.path.join(cmd[cmd.index("--out") + 1], "scene.json")):
+            return True
+    return any(shot_has_unclaimed(r) for r in running)
+
+
 def shot_load(r):
     """(cards of the shot's live workers, MiB per worker): from its status (measured once a worker is steady), else
     what it was admitted with."""
@@ -348,17 +365,31 @@ def _mem_available_gb():
     return 0.0
 
 
+def build_peak_gb(sh_out):
+    """RAM one build of this shot needs at its peak: 1.25 x the peak RSS its last build measured (scene.json
+    build_rss_mb) + 0.5 GB, else WORLDKIT_BUILD_RAM_GB (6: the preview's builds peaked at 2.3-5.2 GB, 2026-12-03).
+    Not the render's RAM estimate (ram_estimate_mb), which said 10 GB for builds that used 5 and halved the builds."""
+    dflt = float(os.environ.get("WORLDKIT_BUILD_RAM_GB", "6"))
+    try:
+        rss = json.load(open(os.path.join(sh_out, "scene.json"))).get("build_rss_mb")
+    except (OSError, ValueError):
+        rss = None
+    return max(2.0, 1.25 * rss / 1024.0 + 0.5) if rss else dflt
+
+
 def build_all(cmds, env, max_builds=None):
-    """--build-only: render_scene.sh --build-only for every shot, several at once (cores/2, RAM total - 4 GB divided
-    by WORLDKIT_BUILD_RAM_GB (10), WORLDKIT_MAX_BUILDS), each one waiting while free RAM is under its peak.
+    """--build-only: render_scene.sh --build-only for every shot, several at once: one core each (a build is mostly
+    single-threaded Python; cores - 1, one left for the system), as many as the RAM holds at their measured peaks
+    (build_peak_gb, 4 GB kept free), at most WORLDKIT_MAX_BUILDS; each start waits for its peak in free RAM.
     Returns the number of failed builds (the exit code)."""
     cores = os.cpu_count() or 2
     try:
         tot = next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemTotal:")) / 1024 ** 2
     except (OSError, StopIteration):
         tot = 16.0
-    per = float(os.environ.get("WORLDKIT_BUILD_RAM_GB", "10"))
-    cap = max(1, min(int(max_builds or 64), cores // 2, int(max(0.0, tot - 4.0) // per)))
+    peaks = {sid: build_peak_gb(cmd[cmd.index("--out") + 1]) for sid, _, cmd in cmds}
+    per = max(peaks.values()) if peaks else float(os.environ.get("WORLDKIT_BUILD_RAM_GB", "6"))
+    cap = max(1, min(int(max_builds or 64), max(1, cores - 1), int(max(0.0, tot - 4.0) // per)))
     env = dict(env, WORLDKIT_ALLOW_CPU=env.get("WORLDKIT_ALLOW_CPU", "1"))
     print(f"\n== build only: {len(cmds)} shot(s), up to {cap} at once ({cores} cores, {tot:.0f} GB RAM)", flush=True)
     todo, running, failed, t0 = list(cmds), {}, [], time.time()
@@ -371,7 +402,7 @@ def build_all(cmds, env, max_builds=None):
                 failed += [] if ok else [sid]
                 print(f"   {sid}: {'built' if ok else 'FAILED (see its logs/build.log)'} in {(time.time() - ts) / 60:.1f} min",
                       flush=True)
-        while todo and len(running) < cap and (not running or _mem_available_gb() >= per + 2.0):
+        while todo and len(running) < cap and (not running or _mem_available_gb() >= peaks.get(todo[0][0], per) + 2.0):
             sid, q, cmd = todo.pop(0)
             out = cmd[cmd.index("--out") + 1]
             os.makedirs(os.path.join(out, "logs"), exist_ok=True)
@@ -401,6 +432,19 @@ def main():
     every_cli, quality_cli, jobs_cli = opt("--every"), opt("--quality"), opt("--jobs")
     pos = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] not in valued)]
     how, path = find_manifest(pos[0] if pos else None)
+    # the code this job builds must be the code we think it is: the engine and the manifest's repository are git
+    # checkouts at their upstream (pulled when behind and clean), else NO-GO (scripts/codecheck.py; 2026-12-03: a
+    # copied project folder from the day before rendered a whole preview without the audit fixes)
+    if os.environ.get("WORLDKIT_CODECHECK", "1") != "0":
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import codecheck
+        print("== code", flush=True)
+        ok, _ = codecheck.check_all([REPO, os.path.dirname(os.path.abspath(path))],
+                                    pull=not plan_only and os.environ.get("WORLDKIT_AUTO_PULL", "1") != "0")
+        if not ok:
+            print("NO-GO: the code above is not current; fix it (commands above) or set WORLDKIT_ALLOW_STALE=1",
+                  flush=True)
+            sys.exit(3)
     m = json.load(open(path))
     base = os.path.dirname(path)
     out_root = os.environ.get("WORLDKIT_OUT_ROOT", os.getcwd())
@@ -504,14 +548,7 @@ def main():
 
     hw_profile = bool(os.environ.get("WORLDKIT_HW_PROFILE"))
 
-    def _build_ram_gb(sh_out):
-        """RAM one build of this shot needs at its peak: its earlier build's estimate, else WORLDKIT_BUILD_RAM_GB
-        (10 GB: heavy crowd/terrain shots measured 7-9 GB)."""
-        dflt = float(os.environ.get("WORLDKIT_BUILD_RAM_GB", "10"))
-        try:
-            return max(2.0, json.load(open(os.path.join(sh_out, "scene.json"))).get("ram_estimate_mb", dflt * 1024) / 1024.0)
-        except (OSError, ValueError):
-            return dflt
+    _build_ram_gb = build_peak_gb
 
     def _mem_total_gb():
         try:
@@ -523,13 +560,17 @@ def main():
         return float(hw.get("ram_free_mb", 16384)) / 1024
 
     def _builds_cap(hw):
-        """Builds at once, never more than the machine holds at their PEAK: cores / 3 (builds share the cores with
-        the renders: on 8 cores, 4 builds took 2.5x longer each), the RAM total minus an 8 GB reserve for the renders
-        divided by a build's peak (WORLDKIT_BUILD_RAM_GB, 10), at most WORLDKIT_MAX_BUILDS (default 4), at least 1.
-        (2026-12-02: 4 builds + renders filled 29.1 of 29.9 GB and the job was killed.)"""
-        cap = int(os.environ.get("WORLDKIT_MAX_BUILDS", "4"))
-        by_ram = int(max(0.0, _mem_total_gb() - 8.0) // float(os.environ.get("WORLDKIT_BUILD_RAM_GB", "10")))
-        return max(1, min(cap, int(hw.get("cpu_cores", 2)) // 3, by_ram))
+        """Builds at once, never more than the machine holds at their PEAK: a build is mostly one core of Python, so
+        cores / 2 (the other half feeds the GPU renders; the CPU meter also stops new builds above its high mark),
+        the RAM total minus an 8 GB reserve for the renders divided by the heaviest build's measured peak
+        (build_peak_gb), at most WORLDKIT_MAX_BUILDS (default: no extra cap), at least 1. Each start also needs its
+        peak in free RAM right now (start_build) and the RAM watchdog stops the newest build under 3 GB free.
+        (2026-12-02: 4 builds + renders filled 29.1 of 29.9 GB; 2026-12-03: 2 builds at once on 8 cores / 29 GB left
+        half the CPU and 13 GB idle while the GPU waited 2 h for scenes.)"""
+        cap = int(os.environ.get("WORLDKIT_MAX_BUILDS", "64"))
+        per = max([_build_ram_gb(out_of(c)) for _, _, c in cmds] or [6.0])
+        by_ram = int(max(0.0, _mem_total_gb() - 8.0) // per)
+        return max(1, min(cap, int(hw.get("cpu_cores", 2)) // 2, by_ram))
     lanes = gplan["lanes"]
     if lanes > 1 or (not explicit_lanes and hw["gpus"] and len(cmds) > 1):   # elastic: may grow from 1
         # several shots at once: a shot starts when its renders fit next to the running ones (estimate + live VRAM);
@@ -582,7 +623,10 @@ def main():
                 util_now = gpuplan.live_util(hw)
                 elastic.feed(now, util_now, cpu_meter.busy)
                 gov.feed(now, util_now, cpu_meter.busy)
-                d = elastic.step(now, can_grow=bool(queue))
+                # more render slots only when a render can use them: a built shot waiting, or a running shot with
+                # frames nobody has claimed; while every queued shot is still building, the GPU waits for the CPU
+                # and extra slots are noise (2026-12-03: 35 slots, "up to 11 shots", GPU idle 2 h)
+                d = elastic.step(now, can_grow=render_work_waiting(queue, pending, cmds, running))
                 if d > 0:
                     if queue and lanes < gpuplan.lanes_cap(len(cmds)):
                         lanes += 1

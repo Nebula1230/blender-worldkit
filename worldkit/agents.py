@@ -1393,29 +1393,28 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
     cache = cache or os.path.join(config.DATA, "agents")
     path = os.path.join(cache, f"{name}_{version}.blend")
     os.makedirs(cache, exist_ok=True)
-    # parallel scene builds (job.py builds several shots at once): one builds the library, the others wait for it
-    # here and then load the finished file (no duplicate builds, no half-written .blend)
-    import fcntl
-    _lk = open(path + ".lock", "w")
-    fcntl.flock(_lk, fcntl.LOCK_EX)
-    try:
-        return _load_or_build_locked(path, roles, build_kw, version, name)
-    finally:
-        fcntl.flock(_lk, fcntl.LOCK_UN)
-        _lk.close()
+    # parallel scene builds (job.py builds several shots at once) read the cached library together (shared lock);
+    # one builds it when missing, the others wait and load it (worldkit.cachelock)
+    from . import cachelock
+    return cachelock.load_or_build(path, lambda p: _load_lib(p),
+                                   lambda tmp: _build_lib(tmp, roles, build_kw, version, name))
 
 
-def _load_or_build_locked(path, roles, build_kw, version, name):
-    if os.path.exists(path):
-        t0 = time.time()
-        with bpy.data.libraries.load(path, link=False) as (src, dst):
-            dst.collections = [c for c in src.collections if c.startswith(PREFIX)]
-        for col in dst.collections:
-            kind = col.get("kind", col.name.split("_")[1])
-            (LOOKS if col.get("look") is not None else LIB).setdefault(kind, []).append(col)
-        log(f"loaded {sum(len(v) for v in LIB.values())} agents (+{sum(len(v) for v in LOOKS.values())} look "
-            f"variants) from {path} in {time.time() - t0:.1f} s")
-        return LIB
+def _load_lib(path):
+    """Append the cached library's agent collections (LIB by kind, look variants in LOOKS)."""
+    t0 = time.time()
+    with bpy.data.libraries.load(path, link=False) as (src, dst):
+        dst.collections = [c for c in src.collections if c.startswith(PREFIX)]
+    for col in dst.collections:
+        kind = col.get("kind", col.name.split("_")[1])
+        (LOOKS if col.get("look") is not None else LIB).setdefault(kind, []).append(col)
+    log(f"loaded {sum(len(v) for v in LIB.values())} agents (+{sum(len(v) for v in LOOKS.values())} look "
+        f"variants) from {path} in {time.time() - t0:.1f} s")
+    return LIB
+
+
+def _build_lib(path, roles, build_kw, version, name):
+    """Build the library and write it to `path` (cachelock's temporary file, renamed when complete)."""
     built = build(roles, CONFIG["bodies"], costume=CONFIG["costume"], frames=CONFIG["frames"],
                   cast=CONFIG["cast"], **build_kw)
     os.makedirs(os.path.dirname(path), exist_ok=True)

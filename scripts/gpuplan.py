@@ -1842,7 +1842,11 @@ def write_report(out, fs, fe, every, t_render0, t_render, quality, total, scale=
     jobs = f"{wk.get('max', '?')} at most (started with {wk.get('start', '?')}, ended with {wk.get('end', '?')})" \
         if wk else "?"
     L = ["# Render report", "",
-         f"- Scene: `{meta.get('scene')}` ({quality}), build {meta.get('build_s', '?')} s",
+         f"- Scene: `{meta.get('scene')}` ({quality}), build {meta.get('build_s', '?')} s"
+         + (" (" + ", ".join(f"{k} {v:.0f} s" for k, v in sorted((meta.get("build_steps") or {}).items(),
+                                                                 key=lambda kv: -kv[1]) if v >= 1) + ")"
+            if meta.get("build_steps") else "")
+         + (f", peak RAM {meta['build_rss_mb'] / 1024:.1f} GB" if meta.get("build_rss_mb") else ""),
          f"- Resolution: {res[0]}x{res[1]}" + (f" at {scale} %" if scale else "") +
          f", engine {meta.get('engine')}, samples {meta.get('samples')}",
          f"- Device: {gpu_line[4:] if gpu_line else 'see logs'}",

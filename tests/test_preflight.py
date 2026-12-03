@@ -65,6 +65,7 @@ def isolate(monkeypatch, tmp_path):
             monkeypatch.delenv(k, raising=False)
     tools = tmp_path / "tools"
     tools.mkdir()
+    monkeypatch.setenv("WORLDKIT_CODECHECK", "0")                   # tmp jobs are not git checkouts (test_codecheck.py)
     monkeypatch.setenv("WORLDKIT_TOOLS", str(tools))
     monkeypatch.setenv("WORLDKIT_PARKED", str(tmp_path / "parked"))
     ff = tmp_path / "bin" / "ffmpeg"

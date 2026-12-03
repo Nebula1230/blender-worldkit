@@ -17,6 +17,8 @@ import bmesh
 import bpy
 
 from ._base import VSETS, add_box, emission, mesh_obj
+from worldkit import prims
+
 from .boats import cyl
 from .materials import jar_clay, mudbrick, plaster, roof_mud, rough_wood
 from .proplib import props, scatter_place
@@ -139,21 +141,14 @@ def bakery(name, x, y, rnd, smoke=None):
     clay = mudbrick()
     for k in range(rnd.randint(1, 2)):
         ox, oy = x + k * 1.8, y
-        bpy.ops.mesh.primitive_uv_sphere_add(radius=0.8, location=(ox, oy, 0.0), segments=20, ring_count=10)
-        o = bpy.context.object
-        o.name = f"{name}_oven{k}"
+        o = prims.uv_sphere(f"{name}_oven{k}", 0.8, location=(ox, oy, 0.0), segments=20, rings=10, mat=clay)
         o.scale = (1.0, 1.0, 0.85)
-        o.data.materials.append(clay)
         if smoke is not None:
             smoke(f"{name}_smoke{k}", (ox, oy, 0.7), height=14.0)
     mould = bpy.data.materials.get("jar_clay")
     for k in range(rnd.randint(3, 6)):                        # bread moulds (bedja), stacked upside down
-        bpy.ops.mesh.primitive_cone_add(vertices=12, radius1=0.16, radius2=0.08, depth=0.28,
-                                        location=(x - 1.4 + rnd.uniform(-0.3, 0.3), y + 1.0 + rnd.uniform(-0.3, 0.3), 0.14 + 0.2 * (k % 3)))
-        c = bpy.context.object
-        c.name = f"{name}_mould{k}"
-        if mould:
-            c.data.materials.append(mould)
+        prims.cone(f"{name}_mould{k}", 0.16, 0.08, 0.28, segments=12, mat=mould,
+                   location=(x - 1.4 + rnd.uniform(-0.3, 0.3), y + 1.0 + rnd.uniform(-0.3, 0.3), 0.14 + 0.2 * (k % 3)))
     for k in range(rnd.randint(2, 4)):
         jar(f"{name}_jar{k}", (x + 2.6 + k * 0.55, y + rnd.uniform(-0.6, 0.6), 0.0), rnd.uniform(0.8, 1.2))
 

@@ -434,33 +434,47 @@ def render_quality(sc, quality):
     print("RENDER QUALITY", quality, f"{r.resolution_x}x{r.resolution_y}", flush=True)
 
 
+def _write_profile(prof, out):
+    """OUT/build_profile.txt: cumulative and own time per function (WORLDKIT_PROFILE=1)."""
+    import pstats
+    try:
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, "build_profile.txt"), "w") as fh:
+            st = pstats.Stats(prof, stream=fh).sort_stats("cumulative")
+            fh.write("# cumulative time (s) per function, top 80\n")
+            st.print_stats(80)
+            fh.write("\n# own time (s) per function, top 40\n")
+            st.sort_stats("tottime").print_stats(40)
+        print("PROFILE", os.path.join(out, "build_profile.txt"), flush=True)
+    except OSError as e:
+        print(f"[render] build profile not written ({e})", flush=True)
+
+
 def build(scene_path, out, quality, args):
     t0 = time.time()
     os.makedirs(out, exist_ok=True)
-    mod = _load(scene_path)
-    if os.environ.get("WORLDKIT_PROFILE") == "1":           # where a slow build spends its time: OUT/build_profile.txt
-        import cProfile
-        import pstats
-        prof = cProfile.Profile()
-        sc = prof.runcall(mod.build, quality, args)
+    steps = {}                                   # seconds per build step -> scene.json "build_steps" (always)
+
+    def step(name, fn, *a, **kw):
+        ts = time.time()
         try:
-            os.makedirs(out, exist_ok=True)
-            with open(os.path.join(out, "build_profile.txt"), "w") as fh:
-                st = pstats.Stats(prof, stream=fh).sort_stats("cumulative")
-                fh.write("# cumulative time (s) per function, top 80\n")
-                st.print_stats(80)
-                fh.write("\n# own time (s) per function, top 40\n")
-                st.sort_stats("tottime").print_stats(40)
-            print("PROFILE", os.path.join(out, "build_profile.txt"), flush=True)
-        except OSError as e:
-            print(f"[render] build profile not written ({e})", flush=True)
-    else:
-        sc = mod.build(quality, args)
+            return fn(*a, **kw)
+        finally:
+            steps[name] = round(time.time() - ts, 1)
+            print(f"STEP {name} {steps[name]:.1f}s", flush=True)
+
+    prof = None
+    if os.environ.get("WORLDKIT_PROFILE") == "1":   # where a slow build spends its time: OUT/build_profile.txt,
+        import cProfile                             # the scene code AND the steps after it (freeze, passes, checks)
+        prof = cProfile.Profile()
+        prof.enable()
+    mod = step("load", _load, scene_path)
+    sc = step("scene", mod.build, quality, args)
     if sc is None:
         sc = bpy.context.scene
     if quality.startswith("gpu") and os.environ.get("WORLDKIT_FREEZE", "1") != "0":
         from worldkit import gpu                  # no per-frame CPU work that would leave the GPU idle
-        gpu.freeze_for_gpu(sc)
+        step("freeze", gpu.freeze_for_gpu, sc)
     r = sc.render
     pattern = os.environ.get("WORLDKIT_FRAME_PATTERN", os.path.join(out, "frames", "f_####"))
     os.makedirs(os.path.dirname(pattern), exist_ok=True)
@@ -471,21 +485,21 @@ def build(scene_path, out, quality, args):
     r.use_placeholder = True         # claim a frame before rendering it (parallel jobs)
     try:
         from worldkit import assets
-        cp = assets.write_credits(out, sc)
+        cp = step("credits", assets.write_credits, out, sc)
         if cp:
             print("CREDITS", cp, flush=True)
     except Exception as e:
         print(f"[render] credits not written ({type(e).__name__}: {e})", flush=True)
     try:
         from worldkit import track
-        tp = track.write(out, sc)
+        tp = step("tracks", track.write, out, sc)
         if tp:
             print("TRACKS", tp, flush=True)
     except Exception as e:
         print(f"[render] tracks not written ({type(e).__name__}: {e})", flush=True)
     try:
         from worldkit import passes                 # control passes for the AI realism pass (post/realism.py)
-        pp = passes.write(out, sc)
+        pp = step("passes", passes.write, out, sc)
         if pp:
             print("PASSES", pp, flush=True)
     except Exception as e:
@@ -493,19 +507,23 @@ def build(scene_path, out, quality, args):
     if os.environ.get("WORLDKIT_SCENEQA", "1") != "0":
         try:                                            # dailies by numbers: floating people, placeholders, leaks
             from worldkit import sceneqa
-            print("SCENEQA", sceneqa.write(out, sceneqa.run(sc, log=lambda m: print(m, flush=True))), flush=True)
+            rep = step("sceneqa", sceneqa.run, sc, log=lambda m: print(m, flush=True))
+            print("SCENEQA", sceneqa.write(out, rep), flush=True)
         except Exception as e:
             print(f"[render] sceneqa skipped ({type(e).__name__}: {e})", flush=True)
     if os.environ.get("WORLDKIT_FINGERPRINT") == "1":
         from worldkit import fingerprint                # compare builds without rendering (refactors)
-        print("FINGERPRINT", fingerprint.write(out, sc), flush=True)
+        print("FINGERPRINT", step("fingerprint", fingerprint.write, out, sc), flush=True)
+    if prof is not None:
+        prof.disable()
+        _write_profile(prof, out)
     bpy.ops.file.make_paths_absolute()
     blend = os.path.join(out, "scene.blend")
-    bpy.ops.wm.save_as_mainfile(filepath=blend, compress=False)
+    step("save", bpy.ops.wm.save_as_mainfile, filepath=blend, compress=False)
     vram = {}
     if r.engine == "CYCLES" and os.environ.get("WORLDKIT_VRAM_ESTIMATE", "1") != "0":
         try:                                     # bookkeeping for scripts/gpuplan.py: renders per card, parallel shots
-            mb, bd, ram = estimate_vram(sc, assume_gpu=True if quality.startswith("gpu") else None)
+            mb, bd, ram = step("vram", estimate_vram, sc, assume_gpu=True if quality.startswith("gpu") else None)
             vram = {"vram_estimate_mb": mb, "vram_breakdown": bd, "ram_estimate_mb": ram}
             print("VRAM", json.dumps({"estimate_mb": mb, **{k: v for k, v in bd.items() if k.endswith("_mb")}}),
                   flush=True)
@@ -515,7 +533,7 @@ def build(scene_path, out, quality, args):
             "frame_start": sc.frame_start, "frame_end": sc.frame_end, "frame_step": sc.frame_step,
             "fps": sc.render.fps, "engine": r.engine, "res": [r.resolution_x, r.resolution_y],
             "samples": getattr(sc.cycles, "samples", None) if r.engine == "CYCLES" else None,
-            "pattern": pattern, "build_s": round(time.time() - t0, 1), **vram}
+            "pattern": pattern, "build_s": round(time.time() - t0, 1), "build_steps": steps, **vram}
     try:                                         # what the build depended on: lets look/preview/final share it
         meta.update(_build_key(mod, scene_path, args, quality))
     except Exception as e:

@@ -417,6 +417,26 @@ def check_engine(ctx, rep, tests=False):
                 f"cd {REPO} && python3 -m pytest -q tests  (fix the engine before rendering)")
 
 
+def check_code(ctx, rep):
+    """The engine and the job's repository are git checkouts at their upstream (scripts/codecheck.py, read-only
+    here: job.py pulls when it starts). A copied folder FAILS: its version cannot be known."""
+    if os.environ.get("WORLDKIT_CODECHECK", "1") == "0":
+        rep.add("engine", "code is current", SKIP, "WORLDKIT_CODECHECK=0")
+        return
+    try:
+        sys.path.insert(0, os.path.join(REPO, "scripts"))
+        import codecheck
+    except ImportError as e:                                  # pragma: no cover
+        rep.add("engine", "code is current", SKIP, f"codecheck not importable ({e})")
+        return
+    _, res = codecheck.check_all([REPO, ctx.base], pull=False, log=lambda m: None)
+    for r in res:
+        st = {"PASS": PASS, "WARN": WARN, "FAIL": FAIL}[r["status"]]
+        rep.add("engine", f"code is current: {os.path.basename(r['path'])}", st,
+                f"{r['head'] or '-'} on {r['branch'] or '-'}" + (f": {r['why']}" if r["why"] else ""),
+                " && ".join(r["fix"]) if r["fix"] else "")
+
+
 # ====================================================================== 2. job.json
 def scan_spans(scene_path, key_names=("SPANS",), _depth=0, _seen=None):
     """({seg: (t0, t1)}, fps) from the scene file's SPANS by AST (following `SPANS = MOD.SPANS` /
@@ -2328,7 +2348,8 @@ def preflight(job, spec=None, target="laptop", build=None, out=None, tests=False
     """Run every check; returns (Report, ctx, path of PREFLIGHT.md)."""
     ctx = Ctx(job, spec, target, hw, use, out)
     rep = Report()
-    steps = [("engine", lambda: check_engine(ctx, rep, tests)), ("job", lambda: check_job(ctx, rep))]
+    steps = [("engine", lambda: check_engine(ctx, rep, tests)), ("code", lambda: check_code(ctx, rep)),
+             ("job", lambda: check_job(ctx, rep))]
     if ctx.job:
         steps += [("plan", lambda: check_plan(ctx, rep)), ("reel", lambda: check_reel(ctx, rep)),
                   ("video", lambda: check_video(ctx, rep)), ("bundle", lambda: check_bundle(ctx, rep)),

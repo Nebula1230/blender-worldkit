@@ -407,6 +407,7 @@ def fake(tmp_path):
         env.update({"BLENDER": str(exe), "FAKE_STATE": str(st), "FAKE_REPO": REPO, "FAKE_FRAMES": str(frames),
                     "WORLDKIT_HW_PROFILE": str(tmp_path / "hw.json"), "WORLDKIT_FAKE_SMI": str(st / "smi.json"),
                     "WORLDKIT_POLL_S": "0.2", "WORLDKIT_STAGGER_S": "0.1", "WORLDKIT_CTRL_TICK_S": "0.05",
+                    "WORLDKIT_CODECHECK": "0",                     # tmp manifests are not git checkouts
                     "WORLDKIT_SMI_S": "0.05", "WORLDKIT_TELEMETRY_S": "0.2", "WORLDKIT_WORKER_HOLD_S": "0.4",
                     "WORLDKIT_WORKER_GAP_S": "0.2", "WORLDKIT_FAKE_CPU": str(cpu_default),
                     "FAKE_VRAM_MB": str(prof["gpus"][0]["vram_mb"] if prof["gpus"] else 10 ** 6),
@@ -1168,6 +1169,13 @@ def test_elastic_judges_bursty_utilisation_by_its_mean():
     assert e2.step(11) == 0
 
 
+def job_mem_total_gb():
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemTotal:"):
+            return int(line.split()[1]) / 1024 ** 2
+    return 16.0
+
+
 def test_fake_builds_run_in_parallel(fake):
     """Previews render few frames: building scenes is most of the job, so several build at once (cores/2, RAM)."""
     prof = dict(G.PROFILES["L4"], cpu_cores=8)
@@ -1181,7 +1189,9 @@ def test_fake_builds_run_in_parallel(fake):
     for _, d in ev:
         live += d
         peak = max(peak, live)
-    assert peak >= 2, f"builds overlapped at most {peak}"   # 8 cores / 3 = 2 at once (and the RAM allows 2)
+    # 8 cores / 2 = 4, RAM (this machine's total - 8 GB) / 6 GB default peak: at least 3 on a 30 GB machine
+    want = min(4, max(1, int((job_mem_total_gb() - 8.0) // 6.0)))
+    assert peak >= min(3, want), f"builds overlapped at most {peak} (cap {want})"
 
 
 def test_fake_builds_never_exceed_ram(fake):

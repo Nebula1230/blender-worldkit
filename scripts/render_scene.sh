@@ -78,7 +78,7 @@ BL="${BLENDER:-$REPO/tools/blender/blender}"
 [[ -x "$BL" ]] || { echo "No Blender: run scripts/setup.sh or set BLENDER=/path"; exit 1; }
 mkdir -p "$OUT/logs"
 now() { date +%s; }
-say() { printf '\n== %s\n' "$*"; }
+say() { printf '\n== %s %s\n' "$(date +%T)" "$*"; }   # timed: a stall shows in run.log
 T0=$(now)
 HAS_NVIDIA=0; command -v nvidia-smi >/dev/null && nvidia-smi >/dev/null 2>&1 && HAS_NVIDIA=1
 GP="$REPO/scripts/gpuplan.py"

@@ -84,11 +84,26 @@ def _pct(vals, p):
     return vals[lo] + (vals[hi] - vals[lo]) * (k - lo)
 
 
-def depth_range(scene=None, cam=None, method="rays", samples=12, grid=(9, 16), pct=(2.0, 98.0), margin=(0.8, 1.25),
-                log=print):
+def ray_order(n_frames, grid, seed=0):
+    """Every (frame index, i, j) of the ray grid, shuffled with a fixed seed: cut anywhere (a time budget), the rays
+    cast so far still cover the whole shot and the whole frame. Deterministic."""
+    import random
+    cells = [(k, i, j) for k in range(n_frames) for j in range(grid[1]) for i in range(grid[0])]
+    random.Random(seed).shuffle(cells)
+    return cells
+
+
+def depth_range(scene=None, cam=None, method="rays", samples=8, grid=(6, 10), pct=(2.0, 98.0), margin=(0.8, 1.25),
+                budget_s=None, min_rays=40, log=print):
     """(near, far) in metres for the whole shot. method "rays": a grid of camera rays at `samples` frames
     (z-depth of the hits, percentiles `pct`); "bounds": the depth of the visible objects' bounding boxes; rays
-    fall back to bounds when nothing is hit. Clamped to the camera clip range, far >= 1.5 x near."""
+    fall back to bounds when nothing is hit. Clamped to the camera clip range, far >= 1.5 x near.
+    Scene.ray_cast visits every object of the scene for every ray, so a ray costs more in a big scene: the rays go
+    in a shuffled order (ray_order) and stop after `budget_s` seconds (WORLDKIT_DEPTH_BUDGET_S, 8) once `min_rays`
+    are cast. (2026-12-03: 12 x 144 rays over tens of thousands of instances took 75 s per shot.)"""
+    import time as _time
+    if budget_s is None:
+        budget_s = float(os.environ.get("WORLDKIT_DEPTH_BUDGET_S", "8"))
     from worldkit import track
     sc = scene or bpy.context.scene
     cam = cam or sc.camera
@@ -101,20 +116,25 @@ def depth_range(scene=None, cam=None, method="rays", samples=12, grid=(9, 16), p
         dg = bpy.context.evaluated_depsgraph_get()
         w, h, sensor, span = _f_px(sc, cam)
         mx = max(w, h)
+        views = []
         for f in frames:
             m, lens = track.camera_at(cam, f)
-            f_px = lens / sensor * span
-            rot, eye, inv = m.to_3x3(), m.translation, m.inverted()
-            for j in range(grid[1]):
-                for i in range(grid[0]):
-                    u, v = (i + 0.5) / grid[0], (j + 0.5) / grid[1]
-                    dc = Vector((((u - 0.5) * w - cam.data.shift_x * mx) / f_px,
-                                 ((0.5 - v) * h - cam.data.shift_y * mx) / f_px, -1.0))
-                    hit, loc, *_ = sc.ray_cast(dg, eye, (rot @ dc).normalized(), distance=clip1)
-                    if hit:
-                        z = -(inv @ loc).z
-                        if z > clip0:
-                            depths.append(z)
+            views.append((lens / sensor * span, m.to_3x3(), m.translation.copy(), m.inverted()))
+        t0, cast = _time.time(), 0
+        for k, i, j in ray_order(len(views), grid):
+            if cast >= min_rays and _time.time() - t0 > budget_s:
+                log(f"[passes] depth range: time budget {budget_s:g} s reached after {cast} rays")
+                break
+            f_px, rot, eye, inv = views[k]
+            u, v = (i + 0.5) / grid[0], (j + 0.5) / grid[1]
+            dc = Vector((((u - 0.5) * w - cam.data.shift_x * mx) / f_px,
+                         ((0.5 - v) * h - cam.data.shift_y * mx) / f_px, -1.0))
+            hit, loc, *_ = sc.ray_cast(dg, eye, (rot @ dc).normalized(), distance=clip1)
+            cast += 1
+            if hit:
+                z = -(inv @ loc).z
+                if z > clip0:
+                    depths.append(z)
     if not depths:
         if method == "rays":
             log("[passes] depth range: no ray hit, using the scene bounds")

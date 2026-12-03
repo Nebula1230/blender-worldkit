@@ -51,6 +51,7 @@ import json
 import math
 import os
 import sys
+import time
 
 try:                                                    # compare_cameras / the CLI run without Blender
     import bpy
@@ -467,6 +468,14 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     def add(kind, ob, frame, value, hint):
         issues.append(dict(kind=kind, object=ob, frame=frame, value=value, hint=hint))
 
+    timings = {}                                         # seconds per check block -> rep["timings"] (slow builds)
+    clock = [time.time()]
+
+    def lap(name):
+        now = time.time()
+        timings[name] = round(timings.get(name, 0.0) + now - clock[0], 2)
+        clock[0] = now
+
     # materials and images: no frame needed
     for img in bpy.data.images:
         if img.source == "FILE" and img.users and img.filepath:
@@ -492,6 +501,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
             if e > 0.5 and m.name not in seen_emit:
                 seen_emit.add(m.name)
                 add("emissive_visible", o.name, None, f"{m.name} strength {e:.1f}", "a glow the camera sees")
+    lap("materials")
     # the sky and the light over the whole shot (F-curves only: no frame_set)
     try:
         si = json.loads(sc.get("worldkit_sky", "{}"))
@@ -513,6 +523,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                     "use worldkit.sky.timelapse (a monotonic, eased sun) for a time-lapse")
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: light check skipped ({type(e).__name__}: {e})")
+    lap("light")
     # geometry over the shot's frames
     f0, f1 = sc.frame_start, sc.frame_end
     frames = frames or sorted({f0, (f0 + f1) // 2, f1})
@@ -551,6 +562,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
             if centred:
                 add("horizon_centre", cam.name, None, ymed, "the horizon splits the frame in half: put it on a third "
                     "(camera.on_horizon, camera.fit(horizon=)); cfg horizon='centre' when the symmetry is meant")
+    lap("camera")
     smear_bvh = None
     solids = [o for o in ground if cls(o) == "monument"]
     for f in frames:
@@ -609,6 +621,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                             f"camera inside a volume, optical depth {od:.2f} along the view: haze/white-out")
                 elif max(hi - lo) < 50.0 and cls(o) not in ("ground", "sky", "water"):
                     add("camera_inside", o.name, f, "solid", "camera inside the object's bounds: near-plane cut")
+    lap("ground_contact")
     # people readable on screen, and the subject not hidden by people (quartile frames)
     qframes = sorted({f0, f0 + (f1 - f0) // 4, (f0 + f1) // 2, f0 + 3 * (f1 - f0) // 4, f1})
     min_people = int(sc.get("worldkit_min_people", 0) or 0)
@@ -629,6 +642,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
             share, who = _occlusion(sc, dg, cam.matrix_world.translation.copy(), focus, cls)
             if share >= 0.4:
                 add("subject_occluded", focus.name, f, round(share, 2), f"{who} stands between the lens and the subject")
+    lap("people_visible")
     try:                                                  # light cards lighting the set instead of their subject
         mid = (f0 + f1) // 2
         sc.frame_set(mid)
@@ -650,6 +664,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                         f"lights {r[1]} {r[0]:.1f}x more than its subject: a hot pool in frame (narrow its spread)")
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: light spill check skipped ({type(e).__name__}: {e})")
+    lap("light_spill")
     try:                                                  # a volume that covers the frame like a sheet
         if vols and cam is not None:
             mid = (f0 + f1) // 2
@@ -659,6 +674,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                     "depth > 0.3): it reads as a milky sheet, a disc or glass; thin or soften it")
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: volume veil check skipped ({type(e).__name__}: {e})")
+    lap("volume_veil")
     if min_people and visible:
         need = float(sc.get("worldkit_min_people_share", 1.0) or 1.0)
         ok = [f for f, n in visible.items() if n >= min_people]
@@ -715,6 +731,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                     f"outside on {', '.join(r.get('outside', [])[:4])}")
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: lens/framing checks skipped ({type(e).__name__}: {e})")
+    lap("lens_framing")
     try:                                                  # props scattered as instance points: on the ground?
         from . import instancing as _inst
         pobjs = _inst.point_instancers(sc)
@@ -734,6 +751,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                     "(instancing.clear_near_camera)")
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: instance points check skipped ({type(e).__name__}: {e})")
+    lap("instance_points")
     try:                                                  # people sliced by the frame edge, or a body at the lens
         from . import crowd as _crowd
         for r in _crowd.frame_edge_people(sc, (f0, f1), cls):
@@ -747,6 +765,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                     " (parented or wk_keep_place: reframe)"))
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: frame-edge people check skipped ({type(e).__name__}: {e})")
+    lap("frame_edge_people")
     sc.frame_set(keep)
     # companion checks owned by other modules (each optional): world dressing (worldkit.worldqa), heroes
     # (worldkit.hero: a faint mark, a hero not its identity's size; its signature goes in the report for drift)
@@ -758,6 +777,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
         pass
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: worldqa skipped ({type(e).__name__}: {e})")
+    lap("worldqa")
     try:                                                 # people: twins, gestures, people inside solids, crowding,
         from . import peopleqa                           # hands off ropes, kilts not following the pose
         for it in peopleqa.run(sc, frames=frames, log=log).get("issues", []):
@@ -766,6 +786,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
         pass
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: peopleqa skipped ({type(e).__name__}: {e})")
+    lap("peopleqa")
     try:
         from . import hero as _hero
         if hasattr(_hero, "qa"):
@@ -774,6 +795,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
             heroes = _hero.signature(sc)
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: hero checks skipped ({type(e).__name__}: {e})")
+    lap("hero")
     for fn in list(PROVIDERS):                           # checks registered by kits (sceneqa.register): e.g. monuments
         try:
             for it in fn(sc) or ():
@@ -781,6 +803,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
         except Exception as e:                           # noqa: BLE001
             log(f"sceneqa: {getattr(fn, '__module__', '?')}.{getattr(fn, '__name__', '?')} skipped "
                 f"({type(e).__name__}: {e})")
+        lap(f"{getattr(fn, '__module__', '?').rsplit('.', 1)[-1]}.{getattr(fn, '__name__', '?')}")
     # one row per (kind, object): worst value, first frame
     merged = {}
     for it in issues:
@@ -798,7 +821,10 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
             log(f"  sceneqa {it['kind']:16} {it['object']} @ {it['frame']}: {it['hint']}")
     if visible:
         log("sceneqa: readable people in frame " + ", ".join(f"{f}: {n}" for f, n in sorted(visible.items())))
-    rep = {"frames": frames, "counts": counts, "issues": rows, "people_visible": visible, "camera": camera_rows}
+    slow = sorted(timings.items(), key=lambda kv: -kv[1])[:5]
+    log("sceneqa: time " + ", ".join(f"{k} {v:.1f}s" for k, v in slow) + f" (total {sum(timings.values()):.1f}s)")
+    rep = {"frames": frames, "counts": counts, "issues": rows, "people_visible": visible, "camera": camera_rows,
+           "timings": timings}
     if heroes is not None:
         rep["heroes"] = heroes
     return rep

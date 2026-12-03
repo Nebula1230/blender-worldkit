@@ -36,18 +36,10 @@ _TRACKS = {}
 
 
 def cyl(name, p0, p1, r, mat, parent=None, verts=10):
-    """A cylinder from p0 to p1 (operator-built: linked to the active collection)."""
-    p0, p1 = Vector(p0), Vector(p1)
-    d = p1 - p0
-    bpy.ops.mesh.primitive_cylinder_add(radius=r, depth=d.length, location=(p0 + p1) / 2, vertices=verts)
-    o = bpy.context.object
-    o.name = name
-    o.rotation_mode = "QUATERNION"
-    o.rotation_quaternion = d.to_track_quat("Z", "Y")
-    o.data.materials.append(mat)
-    if parent is not None:
-        o.parent = parent
-    return o
+    """A cylinder from p0 to p1, linked to the active collection (worldkit.prims: no operator, no view-layer
+    update, whatever the scene size)."""
+    from worldkit import prims
+    return prims.cylinder(name, p0, p1, r, mat, parent=parent, verts=verts)
 
 
 _cyl = cyl
