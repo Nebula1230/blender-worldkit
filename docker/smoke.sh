@@ -21,8 +21,10 @@ check() {   # label command...
     FAIL=1
   fi
 }
-# torch sees CUDA when this container has a GPU
-CUDA="import torch; assert $GPU == 0 or torch.cuda.is_available(), 'torch does not see the GPU'"
+# every torch env holds a CUDA build (a CPU build leaves the GPU unused: checked even with no GPU here), and sees the
+# GPU when this container has one
+CUDA="import torch; assert torch.version.cuda, 'CPU-only PyTorch build ' + torch.__version__; \
+assert $GPU == 0 or torch.cuda.is_available(), 'torch does not see the GPU'"
 
 echo "== smoke $T: $([[ $GPU == 1 ]] && nvidia-smi --query-gpu=name --format=csv,noheader | head -1 || echo 'no GPU here, imports only')"
 source /opt/worldkit/setup/scripts/lib/pyenv.sh
@@ -59,12 +61,15 @@ print('UniRig env, torch', torch.__version__, 'cuda', torch.cuda.is_available())
 
 ai() {
   local py
+  # comfy.model_management picks its device on import: a CUDA build with no GPU there fails by design, so with no
+  # GPU only ComfyUI's own modules load (comfy.cli_args, the node registry's imports through nodes.py are GPU-bound)
+  local probe="import comfy.cli_args; print('ComfyUI (no GPU: modules only), torch', torch.__version__, 'cuda build', torch.version.cuda)"
+  [[ $GPU == 1 ]] && probe="import comfy.model_management as m; print('ComfyUI, torch', torch.__version__, 'device', m.get_torch_device())"
   py="$(env_python ComfyUI)" && check ComfyUI bash -c "cd '$WORLDKIT_TOOLS/ComfyUI' && '$py' -c \"$CUDA
-import comfy.model_management as m
-print('ComfyUI, torch', torch.__version__, 'device', m.get_torch_device())\"" || check ComfyUI false
+$probe\"" || check ComfyUI false
   py="$(env_python MMAudio)" && check MMAudio "$py" -c "$CUDA
 import mmaudio
-print('MMAudio, torch', torch.__version__)" || check MMAudio false
+print('MMAudio, torch', torch.__version__, 'cuda build', torch.version.cuda)" || check MMAudio false
   wk_conda_init
   check kimodo conda run -n kimodo python -c "$CUDA
 import kimodo

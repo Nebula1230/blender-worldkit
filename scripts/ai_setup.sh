@@ -19,9 +19,8 @@
 #   --with-trellis   TRELLIS.2 image-to-3D (needs >= 24 GB VRAM, conda, CUDA toolkit 12.4)
 #   --all            comfyui + wan + mmaudio (+ trellis when the GPU has >= 24 GB)
 #
-# PyTorch: the CUDA build matching the driver; on an install-only machine without a GPU (WORLDKIT_PREFETCH=1: the
-# image build, prefetch_all.sh) the cu124 build, which every host scripts/cloud.py rents runs (cuda_max_good >= 12.4)
-# - never the CPU build, which would leave the GPU unused. scripts/gpu_cloud_setup.sh passes its --with-* options here.
+# PyTorch: one pinned CUDA 12.6 build, locked per env (torch_index below), also on an install-only machine without
+# a GPU (WORLDKIT_PREFETCH=1: the image build) - never the CPU build, which would leave the GPU unused. scripts/gpu_cloud_setup.sh passes its --with-* options here.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
@@ -51,14 +50,28 @@ VRAM_GB=0
 command -v nvidia-smi >/dev/null && VRAM_GB=$(( $(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1) / 1024 ))
 [[ "$TRELLIS" == auto ]] && { [[ $VRAM_GB -ge 24 ]] && TRELLIS=1 || { TRELLIS=0; echo "TRELLIS.2 skipped: ${VRAM_GB} GB VRAM < 24 GB"; }; }
 
-# PyTorch wheel matching the driver: cu124 works with drivers >= 550, cu121 with >= 530. No driver: cu124 on an
-# install-only machine (WORLDKIT_PREFETCH=1), the CPU build only on a machine that will never see a GPU.
+# PyTorch for the AI envs: one pinned build of the CUDA 12.6 line (torch 2.14.1: current ComfyUI needs > 2.6, the
+# last cu124 build). CUDA 12 wheels run on any driver >= 525 (minor-version compatibility), and cloud.py rents hosts
+# with CUDA >= 12.6 anyway. An install-only machine without a driver (WORLDKIT_PREFETCH=1: the image build) gets it
+# too - never the CPU build, which leaves the GPU unused; the CPU build only where no GPU will ever be.
+TORCH_VER="2.14.1"
 torch_index() {
   local drv; drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | cut -d. -f1)
   if [[ -z "$drv" ]]; then
-    [[ "${WORLDKIT_PREFETCH:-0}" == 1 ]] && echo "https://download.pytorch.org/whl/cu124" || echo "https://download.pytorch.org/whl/cpu"
-  elif (( drv >= 550 )); then echo "https://download.pytorch.org/whl/cu124"
-  else echo "https://download.pytorch.org/whl/cu121"; fi
+    [[ "${WORLDKIT_PREFETCH:-0}" == 1 ]] && echo "https://download.pytorch.org/whl/cu126" || echo "https://download.pytorch.org/whl/cpu"
+  elif (( drv >= 525 )); then echo "https://download.pytorch.org/whl/cu126"
+  else echo "https://download.pytorch.org/whl/cu118"; fi
+}
+torch_pkgs() {   # the torch trio for torch_index: pinned on cu126, the index's latest elsewhere
+  [[ "$(torch_index)" == */cu126 ]] && echo "torch==$TORCH_VER torchvision torchaudio" || echo "torch torchvision torchaudio"
+}
+# Freeze env NAME's torch trio for the pip installs that follow (requirements files, -e packages): unpinned, their
+# dependencies pull the newest torch from PyPI (MMAudio's torchcodec brought torch 2.14.1+cu130: CUDA 13, driver >= 580)
+torch_lock() {
+  local py; py="$(env_python "$1")"
+  "$py" -m pip freeze 2>/dev/null | grep -iE '^(torch|torchvision|torchaudio)==' > "$TOOLS/$1/torch.lock"
+  export PIP_CONSTRAINT="$TOOLS/$1/torch.lock"
+  echo "  $1: $(tr '\n' ' ' < "$TOOLS/$1/torch.lock")(locked)"
 }
 
 # ------------------------------------------------------------------ ComfyUI + Wan VACE
@@ -72,7 +85,8 @@ if [[ $COMFY == 1 ]]; then
     git clone --depth 1 https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite "$C/custom_nodes/ComfyUI-VideoHelperSuite"
   [[ -d "$C/custom_nodes/comfyui_controlnet_aux" ]] || \
     git clone --depth 1 https://github.com/Fannovel16/comfyui_controlnet_aux "$C/custom_nodes/comfyui_controlnet_aux"
-  make_env ComfyUI 3.10-3.12 torch torchvision torchaudio --index-url "$(torch_index)"
+  make_env ComfyUI 3.10-3.12 $(torch_pkgs) --index-url "$(torch_index)"
+  torch_lock ComfyUI
   if [[ $WK_ENV_FRESH == 1 ]]; then
     env_pip ComfyUI -r "$C/requirements.txt"
     env_pip ComfyUI -r "$C/custom_nodes/ComfyUI-VideoHelperSuite/requirements.txt" || true
@@ -81,6 +95,7 @@ if [[ $COMFY == 1 ]]; then
   [[ -f "$C/custom_nodes/comfyui_controlnet_aux/.wk_deps" ]] || {   # DWPose for the depth_pose realism workflow
     env_pip ComfyUI -r "$C/custom_nodes/comfyui_controlnet_aux/requirements.txt" \
       && touch "$C/custom_nodes/comfyui_controlnet_aux/.wk_deps" || echo "comfyui_controlnet_aux deps failed (depth_pose only)"; }
+  unset PIP_CONSTRAINT
   if [[ $WAN == 1 ]]; then
     say "Wan 2.1 VACE models (Comfy-Org repackaged, Apache-2.0)"
     HF="https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files"
@@ -115,11 +130,13 @@ if [[ $MMAUDIO == 1 ]]; then
   say "MMAudio (video-to-audio foley, MIT)"
   M="$TOOLS/MMAudio"
   [[ -d "$M" ]] || git clone --depth 1 https://github.com/hkchengrex/MMAudio "$M"
-  make_env MMAudio 3.10-3.12 torch torchvision torchaudio --index-url "$(torch_index)"
+  make_env MMAudio 3.10-3.12 $(torch_pkgs) --index-url "$(torch_index)"
+  torch_lock MMAudio
   if [[ $WK_ENV_FRESH == 1 ]]; then
     env_pip MMAudio -e "$M"
     env_done MMAudio
   fi
+  unset PIP_CONSTRAINT
   echo "MMAudio: $M  (weights download on first run; post/foley.sh wraps it)"
 fi
 
