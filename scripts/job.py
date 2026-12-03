@@ -962,7 +962,7 @@ def main():
         try:                                                 # one archive to download and re-import (results.py)
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             import results as _res
-            arc = _res.pack(path, mode, out_root=out_root)
+            arc = _res.pack(path, mode, out_root=out_root, since=t0)     # + the library units this run made
             print(f"\nRESULTS {arc}\n  download it, then on the laptop: python3 <engine>/scripts/results.py import "
                   f"{os.path.basename(arc)} --job <project>/job.json", flush=True)
         except BaseException as e:                           # packing never fails the run

@@ -44,3 +44,31 @@ def test_measured_and_learned(tmp_path):
     assert m["shots"][0]["vram_gb"] == 12.5 and m["shots"][0]["noise_rung"] == 2 and "vram_gb" not in m["shots"][1]
     assert m["learned"]["commits"] == {"engine": "e1", "project": "p1"} and "A" in ch
     assert results.learn(arc, str(job)) == {}                      # idempotent
+
+
+def test_library_units_made_during_the_run_travel_in_the_archive(tmp_path, monkeypatch):
+    import time as _t
+    lib = tmp_path / "lib"
+    old = lib / "garment" / "kilt_old"
+    new = lib / "garment" / "kilt_new"
+    for d in (old, new):
+        d.mkdir(parents=True)
+        (d / "item.json").write_text(json.dumps({"kind": "garment", "name": d.name, "version": 1}))
+        (d / "unit.blend").write_bytes(b"blend")
+    past = _t.time() - 3600
+    os.utime(old / "item.json", (past, past))
+    monkeypatch.setenv("WORLDKIT_LIBRARY", str(lib))
+    job_dir = tmp_path / "proj"
+    run = job_dir / "out" / "preview" / "S1"
+    run.mkdir(parents=True)
+    (run / "REPORT.md").write_text("ok")
+    (job_dir / "job.json").write_text(json.dumps({"name": "fk", "out": "out", "shots": [{"id": "S1"}]}))
+    arc = results.pack(str(job_dir / "job.json"), "preview", out_root=str(job_dir), since=_t.time() - 60)
+    _, man = results._members(arc)
+    libs = sorted(f["path"] for f in man["files"] if f["kind"] == "library")
+    assert libs == ["garment/kilt_new/item.json", "garment/kilt_new/unit.blend"]
+    dest = tmp_path / "lib2"
+    monkeypatch.setenv("WORLDKIT_LIBRARY", str(dest))
+    results.import_(arc, str(job_dir / "job.json"), out_root=str(tmp_path / "elsewhere"))
+    assert (dest / "garment" / "kilt_new" / "unit.blend").read_bytes() == b"blend"
+    assert (dest / "index.json").exists()

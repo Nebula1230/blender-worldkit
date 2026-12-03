@@ -61,8 +61,32 @@ def _out_dir(base, out, out_root=None):
     return os.path.join(out_root or os.environ.get("WORLDKIT_OUT_ROOT") or base, out)
 
 
-def pack(job_path, mode, dest=None, with_blend=False, out_root=None):
-    """Pack one run (look / preview / final) of the job: returns the archive path."""
+def library_root():
+    engine = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.environ.get("WORLDKIT_LIBRARY", os.path.join(engine, "data", "library"))
+
+
+def new_library_units(since, root=None):
+    """(abs path, relative path) of every file of the library units (worldkit.library: <kind>/<name>/item.json +
+    files) written at or after `since` (epoch s): what this run generated (agents, garments, motions, models...)."""
+    root = root or library_root()
+    out = []
+    if since is None or not os.path.isdir(root):
+        return out
+    for dp, _, fs in os.walk(root):
+        if "item.json" not in fs or os.path.getmtime(os.path.join(dp, "item.json")) < since - 1:
+            continue
+        for f in fs:
+            if not f.endswith(SKIP):
+                p = os.path.join(dp, f)
+                out.append((p, os.path.relpath(p, root)))
+    return out
+
+
+def pack(job_path, mode, dest=None, with_blend=False, out_root=None, since=None):
+    """Pack one run (look / preview / final) of the job: returns the archive path. since (epoch s, job.py passes its
+    start): the library units the run generated go in too, so later runs and videos reuse them (a job works on a
+    copy of the machine: what it generates is lost unless it comes back in this archive)."""
     m, base, name, out = _job(job_path)
     run_dir = os.path.join(_out_dir(base, out, out_root), mode)
     if not os.path.isdir(run_dir):
@@ -82,6 +106,8 @@ def pack(job_path, mode, dest=None, with_blend=False, out_root=None):
                     continue
                 p = os.path.join(dp, f)
                 entries.append((p, "extra:" + extra, os.path.relpath(p, root)))
+    for p, r in new_library_units(since):
+        entries.append((p, "library", r))
     engine = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     manifest = {"name": name, "mode": mode, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "engine_commit": _git(engine), "project_commit": _git(base), "out": out,
@@ -94,10 +120,19 @@ def pack(job_path, mode, dest=None, with_blend=False, out_root=None):
         ti.mtime = int(time.time())
         tf.addfile(ti, io.BytesIO(data))
         for p, k, r in entries:
-            tf.add(p, arcname=os.path.join("run" if k == "run" else "extra/" + k.split(":", 1)[1].strip("./").replace("/", "__"), r))
+            tf.add(p, arcname=_arc(k, r))
     size = os.path.getsize(dest)
     print(f"packed {len(entries)} files ({size / 1e6:.0f} MB) -> {dest}")
     return dest
+
+
+def _arc(kind, rel):
+    """Archive path of a packed file: run/..., library/..., extra/<folder>/..."""
+    if kind == "run":
+        return os.path.join("run", rel)
+    if kind == "library":
+        return os.path.join("library", rel)
+    return os.path.join("extra/" + kind.split(":", 1)[1].strip("./").replace("/", "__"), rel)
 
 
 def _members(archive):
@@ -126,13 +161,14 @@ def import_(archive, job_path, dry=False, keep=False, out_root=None):
     run_dir = os.path.join(_out_dir(base, out, out_root), man["mode"])
     stats = {"new": 0, "same": 0, "replaced": 0, "kept": 0}
     for f in man["files"]:
+        arc = _arc(f["kind"], f["path"])
         if f["kind"] == "run":
             dest = os.path.join(run_dir, f["path"])
-            arc = os.path.join("run", f["path"])
+        elif f["kind"] == "library":                     # units the run generated -> this machine's library
+            dest = os.path.join(library_root(), f["path"])
         else:
             extra = f["kind"].split(":", 1)[1]
             dest = os.path.join(os.path.normpath(os.path.join(base, extra)), f["path"])
-            arc = os.path.join("extra/" + extra.strip("./").replace("/", "__"), f["path"])
         if os.path.exists(dest):
             if _sha1(dest) == f["sha1"]:
                 stats["same"] += 1
@@ -150,6 +186,15 @@ def import_(archive, job_path, dry=False, keep=False, out_root=None):
         with open(dest + ".part", "wb") as fh:
             fh.write(src.read())
         os.replace(dest + ".part", dest)
+    libs = [f for f in man["files"] if f["kind"] == "library"]
+    if libs and not dry:                                 # the library's index is rebuilt from its item files
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        os.environ.setdefault("WORLDKIT_LIBRARY", library_root())
+        from worldkit import library as _lib
+        _lib.ROOT = library_root()
+        _lib.rebuild_index()
+        units = sorted({os.path.dirname(f["path"]) for f in libs})
+        print(f"library: {len(units)} unit(s) from this run: {', '.join(units[:12])}" + (" ..." if len(units) > 12 else ""))
     print(("would import" if dry else "imported") + f" {man['name']}/{man['mode']}: "
           + ", ".join(f"{v} {k}" for k, v in stats.items()) + f"  (frames under {run_dir})")
 
