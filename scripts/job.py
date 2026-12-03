@@ -444,8 +444,13 @@ def main():
             hint = json.load(open(path)).get("repository")
         except (OSError, ValueError):
             hint = None
-        ok, _ = codecheck.check_all([REPO, mdir], hints={mdir: hint},
-                                    pull=not plan_only and os.environ.get("WORLDKIT_AUTO_PULL", "1") != "0")
+        ok, res = codecheck.check_all([REPO, mdir], hints={mdir: hint},
+                                      pull=not plan_only and os.environ.get("WORLDKIT_AUTO_PULL", "1") != "0")
+        if ok and any(r["pulled"] for r in res) and os.environ.get("WORLDKIT_REEXEC") != "1":
+            # this process still runs the code it started with (job.py, gpuplan): start again on the pulled code
+            print("   code pulled: restarting the job on it", flush=True)
+            sys.stdout.flush()
+            os.execve(sys.executable, [sys.executable] + sys.argv, dict(os.environ, WORLDKIT_REEXEC="1"))
         if not ok:
             print("NO-GO: the code above is not current; fix it (commands above) or set WORLDKIT_ALLOW_STALE=1",
                   flush=True)

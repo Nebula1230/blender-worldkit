@@ -124,3 +124,11 @@ def test_fetch_failure_only_warns(repos):
     os.rename(origin, str(origin) + ".gone")
     r = codecheck.check(str(b))
     assert r["status"] == "WARN" and "fetch failed" in r["why"]
+
+
+def test_job_restarts_itself_after_pulling_code():
+    """job.py runs the code it started with: after codecheck pulls, it must exec itself again (once)."""
+    src = open(os.path.join(REPO, "scripts", "job.py"), encoding="utf-8").read()
+    i = src.index("codecheck.check_all(")
+    tail = src[i:i + 900]
+    assert "os.execve(" in tail and "WORLDKIT_REEXEC" in tail and 'r["pulled"]' in tail
