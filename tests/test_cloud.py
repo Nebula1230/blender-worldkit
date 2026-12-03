@@ -300,3 +300,25 @@ def test_watch_does_nothing_while_offline(monkeypatch, tmp_path):
     monkeypatch.setattr(C, "machine_state", lambda rec: (_ for _ in ()).throw(C.CloudError("vast unreachable")))
     C.main(["watch", "r1", "--once"])
     assert destroyed == [] and not C.load_runs()["r1"]["ended"]          # still watched, nothing decided
+
+
+def test_vast_destroy_confirms_and_verifies(monkeypatch):
+    v = C.Vast.__new__(C.Vast)
+    calls, listed = [], [[{"id": 7}], []]
+    monkeypatch.setattr(v, "run", lambda *a, raw=True: calls.append(a) or "destroying instance 7.")
+    monkeypatch.setattr(v, "instances", lambda: listed.pop(0) if len(listed) > 1 else listed[0])
+    v.destroy(7, checks=3, wait=0)
+    assert calls[0] == ("destroy", "instance", "7", "-y")               # no "[y/N]" prompt left unanswered
+    monkeypatch.setattr(v, "instances", lambda: [{"id": 7}])             # "Aborted." and still running
+    with pytest.raises(C.CloudError):
+        v.destroy(7, checks=2, wait=0)
+
+
+def test_a_failed_host_is_skipped_next_time(monkeypatch, tmp_path):
+    monkeypatch.setattr(C, "STATE", str(tmp_path))
+    rec = {"offer": {"id": 61536516, "machine_id": 4242}}
+    assert C.mark_bad_host(rec, "no heartbeat", "r1") == ["m4242", "o61536516"]
+    bad = C.bad_hosts()
+    assert C.is_bad({"id": 1, "machine_id": 4242}, bad)                 # same machine, new offer
+    assert C.is_bad({"id": 61536516, "machine_id": None}, bad)
+    assert not C.is_bad({"id": 2, "machine_id": 7}, bad)

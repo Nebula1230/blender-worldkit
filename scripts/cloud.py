@@ -12,7 +12,8 @@ data and results each have their own home, so a machine is destroyed after every
     python3 scripts/cloud.py status [RUN]                   # phase, frames, last log line, machine state, cost so far
     python3 scripts/cloud.py logs RUN [--job]               # the boot log (or job.py's log)
     python3 scripts/cloud.py fetch RUN                      # results -> results.py import; then clean storage
-    python3 scripts/cloud.py stop RUN                       # destroy the machine now (outputs so far stay in storage)
+    python3 scripts/cloud.py stop RUN [--bad-host]          # destroy the machine now (outputs stay in storage);
+                                                            # --bad-host: later launches skip that host
     python3 scripts/cloud.py list                           # runs launched from here (with their bill), live instances
     python3 scripts/cloud.py watch [RUN...]                 # the guard launch starts in the background (see below)
 
@@ -243,8 +244,18 @@ class Vast:
     def instances(self):
         return self.run("show", "instances")
 
-    def destroy(self, iid):
-        return self.run("destroy", "instance", str(iid), raw=False)
+    def destroy(self, iid, checks=6, wait=5.0):
+        """Destroy, then make sure: vastai asks "[y/N]" without -y and, with no terminal, prints "Aborted." and exits 0
+        (2026-12-03: the first real run's machine survived stop/fetch/watch that way). Gone = absent from the
+        instance list; CloudError if it is still there after `checks` looks."""
+        out = self.run("destroy", "instance", str(iid), "-y", raw=False)
+        for n in range(checks):
+            if vast_state_in(self.instances(), iid) is None:
+                return out
+            if n < checks - 1:
+                time.sleep(wait)
+        raise CloudError(f"instance {iid} still listed after destroy ({out.strip()[-200:]!r}): destroy it at "
+                         "https://cloud.vast.ai/instances/")
 
 
 # ------------------------------------------------------------------ pure parts (tests/test_cloud.py)
@@ -460,6 +471,36 @@ def save_run(run, rec):
         json.dump(runs, fh, indent=1, sort_keys=True)
 
 
+def _bad_file():
+    return os.path.join(STATE, "bad_hosts.json")
+
+
+def bad_hosts():
+    """{machine id or offer id (str): {"reason", "when", "run"}}: hosts a run failed on; launch skips them."""
+    try:
+        return json.load(open(_bad_file()))
+    except (OSError, ValueError):
+        return {}
+
+
+def mark_bad_host(rec, reason, run=""):
+    o = rec.get("offer") or {}
+    keys = [str(k) for k in (o.get("machine_id") and f"m{o['machine_id']}", o.get("id") and f"o{o['id']}") if k]
+    if not keys:
+        return []
+    b = bad_hosts()
+    for k in keys:
+        b[k] = {"reason": reason, "when": _now_iso(), "run": run}
+    os.makedirs(STATE, exist_ok=True)
+    with open(_bad_file(), "w") as fh:
+        json.dump(b, fh, indent=1, sort_keys=True)
+    return keys
+
+
+def is_bad(offer, bad):
+    return f"m{offer.get('machine_id')}" in bad or f"o{offer.get('id')}" in bad
+
+
 def last_run():
     runs = load_runs()
     return max(runs, key=lambda r: runs[r].get("created", "")) if runs else None
@@ -660,6 +701,12 @@ def cmd_launch(a):
     offers = vast.offers(query, a.interruptible) or []
     if not offers:
         die(f"no offer matches: {query}")
+    bad = bad_hosts()
+    skipped = [o for o in offers if is_bad(o, bad)]
+    offers = [o for o in offers if not is_bad(o, bad)] or die(f"every matching offer is a host that failed before "
+                                                              f"({_bad_file()})")
+    if skipped:
+        print(f"== {len(skipped)} offer(s) skipped: hosts that failed a run before ({_bad_file()})")
     ranked = rank(offers, hours, down_gb, a.up_gb, a.disk, a.interruptible)
     print(f"== offers for: {query}   (estimate for {hours:g} h, {down_gb:.1f} GB in, {a.up_gb:g} GB out)")
     print("   id          gpu              $/h     est $   rel    down Mb/s  $/GB in  where")
@@ -686,7 +733,8 @@ def cmd_launch(a):
         die(f"Vast did not create the instance: {res}", 1)
     save_run(run, {"provider": "vast", "instance": iid, "job": job_local, "image": image, "created": spec.get("created"),
                    "rented": _now_iso(), "max_hours": a.max_hours, "ended": None, "bill": None,
-                   "offer": {k: best.get(k) for k in ("id", "gpu_name", "dph_total", "geolocation")}, "bid": bid,
+                   "offer": {k: best.get(k) for k in ("id", "machine_id", "host_id", "gpu_name", "dph_total",
+                                                      "geolocation")}, "bid": bid,
                    "pricing": {"price": bid or float(best.get("dph_total") or 0), "down_gb": round(down_gb, 2),
                                "up_gb": a.up_gb, "disk": a.disk, "inet_down_cost": best.get("inet_down_cost"),
                                "inet_up_cost": best.get("inet_up_cost"), "storage_cost": best.get("storage_cost")}})
@@ -859,6 +907,10 @@ def cmd_watch(a):
                     except CloudError as e:
                         print(f"[{stamp}] {r}: destroy failed ({e}); retrying", flush=True)
                         continue
+                    if "heartbeat" in why and rec.get("provider") != "docker":     # the host failed, not the run
+                        keys = mark_bad_host(rec, why, r)
+                        if keys:
+                            print(f"[{stamp}] {r}: host {', '.join(keys)} skipped by later launches", flush=True)
                     b = conclude(r, st, why)["bill"]
                     print(f"[{stamp}] {r}: destroyed; {_bill_text(b)}", flush=True)
                     todo.remove(r)
@@ -936,6 +988,8 @@ def cmd_stop(a):
     if not a.yes and input(f"destroy instance {rec['instance']} of {a.run}? [y/N] ").strip().lower() not in ("y", "yes"):
         return 1
     _destroy(rec)
+    if a.bad_host:
+        print(f"host {', '.join(mark_bad_host(rec, 'stopped by hand: bad host', a.run)) or '(unknown)'} skipped by later launches")
     b = conclude(a.run, Store(store_conf()), "stopped by hand")["bill"]
     print(f"{rec['instance']} destroyed" + (f"; bill ~${b['total']:.2f}" if b else ""))
     print(f"outputs so far stay in storage: cloud.py fetch {a.run} --partial, or launch --resume {a.run}")
@@ -1017,6 +1071,7 @@ def main(argv=None):
             p.add_argument("--keep-remote", action="store_true")
     p = sub.add_parser("stop")
     p.add_argument("run")
+    p.add_argument("--bad-host", action="store_true", help="the host misbehaved: later launches skip it")
     p.add_argument("-y", "--yes", action="store_true")
     sub.add_parser("list")
     w = sub.add_parser("watch")
