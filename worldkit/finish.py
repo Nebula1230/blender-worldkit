@@ -54,6 +54,32 @@ GPU_CLEAN = {
     "gpu_max":     (10.0,           64),
 }
 
+# Texture cap per quality (Cycles Simplify, render time only): a 540-px-wide preview never shows more than 2k of a
+# texture; 4k textures made each preview render worker take 18-19 GB of a 22 GB L4, so one worker ran alone and the
+# GPU sat at 5-29 % waiting for the CPU (2026-12-03). Finals keep every texel. Never loosens a stricter cap.
+TEXTURE_LIMIT = {"gpu_preview": "2048", "preview": "2048", "look": "1024"}
+
+
+def texture_limit(scene, quality):
+    """Apply TEXTURE_LIMIT[quality]; a quality without one lifts a cap this function set (a preview build rendered
+    as a final), never the scene's own. Returns the limit in force ("OFF" when none)."""
+    if scene.render.engine != "CYCLES":
+        return "OFF"
+    c = scene.cycles
+    want = TEXTURE_LIMIT.get(quality)
+    cur = getattr(c, "texture_limit_render", "OFF")
+    if want:
+        if not scene.render.use_simplify or cur == "OFF" or int(cur) > int(want):
+            scene.render.use_simplify = True
+            c.texture_limit_render = want
+            scene["wk_texture_limit"] = want
+        return c.texture_limit_render
+    if scene.get("wk_texture_limit") and cur == scene["wk_texture_limit"]:
+        c.texture_limit_render = "OFF"
+        del scene["wk_texture_limit"]
+    return getattr(c, "texture_limit_render", "OFF")
+
+
 GPU_BACKENDS = ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL")
 
 
@@ -139,6 +165,7 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
         if hasattr(c, "denoising_input_passes"):
             c.denoising_input_passes = "RGB_ALBEDO_NORMAL"
         c.use_light_tree = True
+        texture_limit(scene, quality)
         if quality in GPU_TUNING:
             noise, vol, mx, dif, glo, tra = GPU_TUNING[quality]
         else:

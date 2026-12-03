@@ -424,6 +424,7 @@ def render_quality(sc, quality):
     r = sc.render
     r.resolution_x, r.resolution_y = (w, h) if r.resolution_x <= r.resolution_y else (h, w)
     r.resolution_percentage = 100
+    finish.texture_limit(sc, quality)                       # a preview cap set at build time is lifted for a final
     if r.engine == "CYCLES":
         c = sc.cycles
         c.samples = cy_samples
