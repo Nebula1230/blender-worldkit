@@ -1080,3 +1080,13 @@ def test_say_time_expressions_follow_the_engine(project):
                P.PASS if has_say else P.FAIL)
     reel_check(project, lambda r: (r["shots"][1].pop("voice"), r["sound"].update(silences=[["b.say", "b.end"]])),
                "sound cues", P.FAIL)                                     # shot b has no voice line
+
+
+def test_realism_model_choice_counts_time(project, monkeypatch, tmp_path):
+    """auto model: chosen by the time budget on the target card, with the chunk count and the estimates."""
+    monkeypatch.setenv("WORLDKIT_REALISM_BENCH", str(tmp_path / "no_bench.json"))
+    r = reel_data(realism={"model": "auto", "shots": {"A": {"prompt": "x"}, "B": {"prompt": "y"}}})
+    jp, sp = project(reel=r)
+    rep = run_pf(jp, sp, hw="L4")
+    w = why(rep, "realism model choice")
+    assert "chunk(s)" in w and "budget" in w and "wan21-vace-1.3b" in w

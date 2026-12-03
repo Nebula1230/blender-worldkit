@@ -135,6 +135,10 @@ if [[ $COMFY == 1 ]]; then
         fetch "$HF/diffusion_models/wan2.1_vace_14B_fp16.safetensors" "$C/models/diffusion_models/wan2.1_vace_14B_fp16.safetensors"
       fi
     fi
+    if [[ $WAN14 == 1 || $WAN14FP8 == 1 ]]; then   # step-distilled LoRA for the 14B (lightx2v, Apache-2.0): 6 steps
+      LX="lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank32_bf16.safetensors"
+      fetch "https://huggingface.co/Kijai/WanVideo_comfy/resolve/main/Lightx2v/$LX" "$C/models/loras/$LX"
+    fi
   fi
   cat <<EOF
 ComfyUI: $C

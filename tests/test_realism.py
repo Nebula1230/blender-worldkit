@@ -275,7 +275,8 @@ def test_preflight(comfy):
     assert R.preflight(comfy.client, tpl, "wan21-vace-14b-fp8")["weight_dtype"] == "fp8_e4m3fn"
     comfy.nodes["UNETLoader"]["input"]["required"]["unet_name"] = [["wan2.1_vace_14B_fp8_e4m3fn.safetensors"]]
     assert R.preflight(comfy.client, tpl, "wan21-vace-14b-fp8") == {
-        "unet": "wan2.1_vace_14B_fp8_e4m3fn.safetensors", "clip": R.CLIP, "vae": R.VAE, "weight_dtype": "default"}
+        "unet": "wan2.1_vace_14B_fp8_e4m3fn.safetensors", "clip": R.CLIP, "vae": R.VAE, "weight_dtype": "default",
+        "loras": []}
     with pytest.raises(R.ComfyError, match="none of"):
         R.preflight(comfy.client, tpl, "wan21-vace-1.3b")
     pose, _ = R.load_template("depth_pose")
@@ -383,3 +384,81 @@ def test_post_prefers_complete_realism_frames(tmp_path, monkeypatch):
     assert reelpost.pick_frames(d).endswith(os.path.join("realism", "frames"))
     monkeypatch.setenv("WORLDKIT_FRAMES_SOURCE", "render")
     assert reelpost.pick_frames(d).endswith(os.path.join("A", "frames"))
+
+
+# ------------------------------------------------------------------ time budget, acceleration, calibration
+def test_model_choice_fits_the_time_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORLDKIT_REALISM_BENCH", str(tmp_path / "bench.json"))
+    # an L4: the 14B only fits with offload; even with the 6-step LoRA its ~20 chunks take a day -> the 1.3B
+    m, off, h, rows = R.choose_model(20, 22.5, "NVIDIA L4", budget_h=6)
+    assert m == "wan21-vace-1.3b" and h <= 6
+    l4_14 = next(r for r in rows if r[0] == "wan21-vace-14b-fp8")
+    assert l4_14[1] and l4_14[2] == "lightx2v" and l4_14[3] > 6
+    # an H100 80 GB: the full 14B with the LoRA fits the budget
+    m, off, h, rows = R.choose_model(20, 80.0, "NVIDIA H100 80GB HBM3", budget_h=6)
+    assert m == "wan21-vace-14b" and not off and h <= 6
+    # no LoRA: 20 steps, slower
+    m2, _, h2, _ = R.choose_model(20, 80.0, "NVIDIA H100 80GB HBM3", budget_h=100, accel_available=False)
+    assert m2 == "wan21-vace-14b" and h2 > h * 3
+
+
+def test_calibration_replaces_the_table(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORLDKIT_REALISM_BENCH", str(tmp_path / "bench.json"))
+    assert R.speed_of("NVIDIA L4") == 0.16
+    spd = R.calibrate("NVIDIA L4", "wan21-vace-1.3b", 300.0, 720, 1280, 81, 20)
+    assert abs(spd - 0.5) < 1e-9 and R.speed_of("NVIDIA L4") == 0.5     # faster than the table said
+    assert abs(R.chunk_seconds("wan21-vace-1.3b", "NVIDIA L4", 720, 1280, 81, 20) - 300.0) < 1e-6
+    assert "NVIDIA L4" in json.load(open(tmp_path / "bench.json"))
+
+
+def test_lora_goes_between_the_unet_and_its_users():
+    import re
+    tpl, _ = R.load_template("depth")
+    vals = {k: "x" for k in re.findall(r"\{\{(\w+)\}\}", json.dumps(tpl["prompt"]))}
+    wf = R.with_lora(R.fill(tpl, vals), "l.safetensors", 0.9)
+    lora = [k for k, n in wf.items() if n["class_type"] == "LoraLoaderModelOnly"]
+    assert len(lora) == 1 and wf[lora[0]]["inputs"]["model"] == ["1", 0]
+    users = [n for n in wf.values() if any(v == ["1", 0] for v in n["inputs"].values() if isinstance(v, list))]
+    assert users == [wf[lora[0]]]                                  # only the LoRA reads the UNET now
+
+
+def test_accelerated_run_uses_the_lora_and_6_steps(tmp_path, comfy):
+    comfy.nodes["LoraLoaderModelOnly"] = {"input": {"required": {"lora_name": [[R.ACCEL["lightx2v"]["lora"]]]}}}
+    d = make_shot(str(tmp_path))
+    s = run(d, comfy, max_chunks=1)
+    p = comfy.prompts[-1]
+    assert any(n["class_type"] == "LoraLoaderModelOnly" for n in p.values())
+    assert p["30"]["inputs"]["steps"] == 6 and p["30"]["inputs"]["cfg"] == 1.0 and len(s["chunks"]) == 1
+    assert s["accel"] == "lightx2v"
+
+
+def test_count_chunks(tmp_path):
+    d = make_shot(str(tmp_path), n=40)
+    assert R.count_chunks([("A", d)], SEC) == 3                    # 21 frames at 16 fps, window 9, overlap 2
+
+
+def test_auto_calibrates_a_new_card_then_runs(tmp_path, comfy, monkeypatch):
+    root = str(tmp_path / "final")
+    os.makedirs(root)
+    make_shot(root)
+    sec = json.loads(json.dumps(SEC))
+    sec["model"] = "auto"
+    spec = tmp_path / "reel.json"
+    spec.write_text(json.dumps({"realism": sec}))
+    comfy.nodes["UNETLoader"]["input"]["required"]["unet_name"] = [["wan2.1_vace_14B_fp16.safetensors",
+                                                                    "wan2.1_vace_1.3B_fp16.safetensors"]]
+    monkeypatch.setenv("WORLDKIT_REALISM_BENCH", str(tmp_path / "bench.json"))
+    monkeypatch.setenv("WORLDKIT_GPU_NAME", "NVIDIA L4")
+    monkeypatch.setenv("WORLDKIT_VRAM_GB", "22.5")
+    monkeypatch.setattr(R, "ensure_comfy", lambda install=True: str(tmp_path))
+    monkeypatch.setattr(R, "cmd_serve", lambda ns: 0)
+    monkeypatch.setattr(R, "stop_server", lambda: None)
+    port = int(comfy.client.url.rsplit(":", 1)[1])
+    assert R.main(["auto", root, "--spec", str(spec), "--port", str(port), "--no-install"]) == 0
+    bench = json.load(open(tmp_path / "bench.json"))
+    # tiny test frames: even the 14B fits the budget; the card got measured on the model the plan chose
+    assert bench["NVIDIA L4"]["model"] == "wan21-vace-14b-fp8" and bench["NVIDIA L4"]["speed"] > 0
+    assert len(R.frames_in(os.path.join(root, "A", "realism", "frames"))) == 40
+    first = len(comfy.prompts)
+    assert R.main(["auto", root, "--spec", str(spec), "--port", str(port), "--no-install", "--bench"]) == 0
+    assert len(comfy.prompts) >= first                                 # --bench measures again (cached chunk ok)

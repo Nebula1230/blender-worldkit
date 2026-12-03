@@ -1395,9 +1395,22 @@ def check_realism(ctx, rep):
     offload = False
     if model == "auto" and ctx.machine()["gpus"]:                   # what the realism pass will pick on that card
         card = max(ctx.machine()["gpus"], key=lambda g: g["vram_mb"])
-        model, offload = realism.pick_model(card["vram_mb"] / 1024)
-        rep.add(S, "realism model choice", WARN if offload else PASS,
-                f"auto -> {model}" + (" with partial offload (slower)" if offload else ""), "")
+        d = realism.DEFAULTS
+        n = 0                                                       # chunks: each listed shot's frames at 16 fps
+        for sh in (ctx.job or {}).get("shots", []):
+            if str(sh.get("id")) in (sec.get("shots") or {}):
+                fr = parse_frames(sh.get("frames"))
+                if fr:
+                    n16 = (fr[1] - fr[0] + 1) / float((ctx.spec or {}).get("fps") or 30) * d["fps"]
+                    n += max(1, -(-int(n16 - d["overlap"]) // (d["window"] - d["overlap"])))
+        model, offload, hours, rows = realism.choose_model(n, card["vram_mb"] / 1024, card["name"],
+                                                           (d["width"], d["height"]), d["window"], d["steps"],
+                                                           sec.get("budget_h"))
+        budget = float(sec.get("budget_h") or os.environ.get("WORLDKIT_REALISM_BUDGET_H", realism.BUDGET_H))
+        rep.add(S, "realism model choice", WARN if (hours or 0) > budget or offload else PASS,
+                f"auto -> {model}" + (" with partial offload" if offload else "") + f": {n} chunk(s), ~{hours or 0:.1f} h "
+                f"on {card['name']} (budget {budget:g} h; " + ", ".join(f"{r[0]} ~{r[3]:.1f} h" for r in rows) + ")",
+                "" if (hours or 0) <= budget else "a faster card for the realism pass (A100 / H100), or budget_h")
     info = realism.MODELS.get(model, {})
     rep.add(S, "realism", PASS, f"valid (post/realism.py validate); model {model}, {len(sec.get('shots') or {})} shots")
     hw = ctx.machine()
@@ -2198,6 +2211,11 @@ def check_envs(ctx, rep):
                     "bash scripts/prefetch_all.sh --only comfyui,wan")
         else:
             rep.add(S, "realism models", PASS, f"{comfy}: {model} weights, {realism.CLIP}, {realism.VAE}")
+        lx = realism.ACCEL["lightx2v"]
+        if (model in lx["models"] or model == "auto") and os.path.isfile(os.path.join(comfy, "main.py")) and \
+                not have(("loras",), lx["lora"]):
+            rep.add(S, "realism speed-up", WARN, f"no {lx['lora']}: the 14B models run 20 steps instead of 6 (~3x "
+                    "slower)", "bash scripts/gpu_cloud_setup.sh --with-comfyui --with-wan-14b-fp8")
 
 
 # tools that unpark (or install) their own environment when they run: when the job runs them (job.json "after"),

@@ -4,6 +4,7 @@ normals, people masks, a reference frame), so faces, skin, cloth, stone and ligh
 layout, the camera, the hero object and its mark stay ours. Output is labelled "AI-enhanced" in OUT/CREDITS.md.
 
     python3 post/realism.py auto OUT_DIR --spec reel.json             # all of it, nothing by hand (job.json "after")
+    python3 post/realism.py auto OUT_DIR --spec reel.json --bench --shots D   # one chunk: measured speed + estimates
     python3 post/realism.py serve                                     # start ComfyUI headless (tools/ComfyUI)
     python3 post/realism.py run OUT_DIR --spec reel.json [--shots A,B] [--server http://127.0.0.1:8188] [--dry-run]
     python3 post/realism.py check --spec reel.json                    # validate the spec section only
@@ -122,23 +123,128 @@ def pick_model(vram_gb, margin=0.1):
     return QUALITY_ORDER[-1], False
 
 
+# ------------------------------------------------------------------ time: estimate, budget, calibration
+# Seconds for one reference chunk (720x1280, 81 frames, 20 steps) on an H100, without acceleration. Rough public
+# Wan 2.1 figures: the first chunk a GPU runs replaces them (calibrate(): realism_bench.json beside ComfyUI).
+COST_H100_S = {"wan21-vace-14b": 1200.0, "wan21-vace-14b-fp8": 1200.0, "wan21-vace-1.3b": 150.0}
+# relative speed of a card (H100 = 1), matched on its nvidia-smi name; unknown cards count as 0.2
+GPU_SPEED = (("H200", 1.1), ("H100", 1.0), ("A100", 0.55), ("L40S", 0.5), ("L40", 0.45), ("4090", 0.6),
+             ("A6000", 0.35), ("A10G", 0.22), ("A10", 0.22), ("L4", 0.16), ("T4", 0.06))
+OFFLOAD_PENALTY = 2.5            # weights streamed from RAM when the model does not fit the card
+REF_UNIT = 720 * 1280 * 81 * 20  # pixels x frames x steps of the reference chunk
+BUDGET_H = 6.0                   # the whole pass, hours (section "budget_h", WORLDKIT_REALISM_BUDGET_H)
+# Step-distilled LoRA for Wan 2.1 14B (lightx2v, Apache-2.0, extracted by Kijai): 6 steps at cfg 1 instead of 20 at
+# cfg 5, ~3x faster per chunk with VACE; "accel": "auto" uses it with the 14B models when ComfyUI has the file.
+ACCEL = {"lightx2v": {"lora": "lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank32_bf16.safetensors",
+                      "url": "https://huggingface.co/Kijai/WanVideo_comfy/resolve/main/Lightx2v/"
+                             "lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank32_bf16.safetensors",
+                      "models": ("wan21-vace-14b", "wan21-vace-14b-fp8"), "strength": 1.0, "steps": 6, "cfg": 1.0,
+                      "sampler": "euler", "scheduler": "simple", "licence": "Apache-2.0"}}
+
+
+def gpu_name():
+    """The largest card's name: $WORLDKIT_GPU_NAME, else nvidia-smi, else None."""
+    if os.environ.get("WORLDKIT_GPU_NAME"):
+        return os.environ["WORLDKIT_GPU_NAME"]
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True,
+                             text=True, timeout=10).stdout.strip().splitlines()
+        return out[0].strip() if out else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def bench_path():
+    return os.environ.get("WORLDKIT_REALISM_BENCH") or os.path.join(_find_tool("ComfyUI") or os.path.join(
+        os.environ.get("WORLDKIT_TOOLS") or os.path.join(REPO, "tools"), "ComfyUI"), "realism_bench.json")
+
+
+def _bench():
+    try:
+        return json.load(open(bench_path()))
+    except (OSError, ValueError):
+        return {}
+
+
+def speed_of(gpu):
+    """Relative speed of `gpu` (H100 = 1): measured on this card (calibrate) > GPU_SPEED by name > 0.2."""
+    b = _bench().get(gpu or "")
+    if b and b.get("speed"):
+        return float(b["speed"])
+    name = (gpu or "").upper()
+    return next((v for k, v in GPU_SPEED if k.upper() in name), 0.2)
+
+
+def chunk_seconds(model, gpu, width, height, length, steps, offload=False):
+    """Estimated seconds for one chunk."""
+    unit = width * height * length * steps / REF_UNIT
+    return COST_H100_S[model] * unit / speed_of(gpu) * (OFFLOAD_PENALTY if offload else 1.0)
+
+
+def calibrate(gpu, model, seconds, width, height, length, steps, offload=False):
+    """Store this card's measured speed from one chunk it ran (realism_bench.json); returns the speed."""
+    unit = width * height * length * steps / REF_UNIT
+    speed = COST_H100_S[model] * unit * (OFFLOAD_PENALTY if offload else 1.0) / max(1.0, seconds)
+    b = _bench()
+    b[gpu or "unknown"] = {"speed": round(speed, 4), "model": model, "seconds": round(seconds, 1), "offload": offload,
+                           "chunk": [width, height, length, steps], "date": time.strftime("%Y-%m-%d")}
+    os.makedirs(os.path.dirname(bench_path()), exist_ok=True)
+    with open(bench_path(), "w") as fh:
+        json.dump(b, fh, indent=1)
+    return speed
+
+
+def accel_for(model, accel="auto", available=True):
+    """The acceleration (ACCEL entry name) a model runs with, or None."""
+    if accel in (None, "none", False):
+        return None
+    for name, a in ACCEL.items():
+        if (accel == "auto" or accel == name) and model in a["models"] and available:
+            return name
+    return None
+
+
+def choose_model(n_chunks, vram_gb, gpu, size=(720, 1280), length=81, steps=20, budget_h=None, accel="auto",
+                 accel_available=True):
+    """(model, offload, estimated hours, rows): in quality order, the first model the card can hold (offload
+    allowed) whose whole pass fits `budget_h`; else the fastest. rows: [(model, offload, accel, hours)]."""
+    budget_h = float(budget_h if budget_h is not None else os.environ.get("WORLDKIT_REALISM_BUDGET_H", BUDGET_H))
+    rows = []
+    for m in QUALITY_ORDER:
+        need = MODELS[m]["vram_gb"]
+        budget_vram = (vram_gb or 0) - max(1.5, 0.1 * (vram_gb or 0))
+        if vram_gb and need > vram_gb:
+            continue
+        off = bool(vram_gb) and need > budget_vram
+        ac = accel_for(m, accel, accel_available)
+        st = ACCEL[ac]["steps"] if ac else steps
+        h = n_chunks * chunk_seconds(m, gpu, size[0], size[1], length, st, off) / 3600.0
+        rows.append((m, off, ac, h))
+    if not rows:
+        return QUALITY_ORDER[-1], False, None, []
+    fit = [r for r in rows if r[3] <= budget_h]
+    best = fit[0] if fit else min(rows, key=lambda r: r[3])
+    return best[0], best[1], best[3], rows
+
+
 DEFAULTS = {"model": "auto", "workflow": "depth", "control": "depth", "prompt": "", "style": "",
             "negative": NEGATIVE, "strength": 0.35, "people": 0.6, "vace_strength": 1.0, "steps": 20, "cfg": 5.0,
             "seed": 1, "shift": 8.0, "sampler": "uni_pc", "scheduler": "simple", "width": 720, "height": 1280,
             "fps": 16, "window": 81, "overlap": 8, "ref": "middle", "pose_resolution": 512, "upscale": True,
-            "enabled": True, "preset": None, "qa": QA}
+            "enabled": True, "preset": None, "qa": QA, "accel": "auto"}
 PRESET_KEYS = ("model", "workflow", "control", "prompt", "style", "negative", "strength", "people", "vace_strength",
-               "steps", "cfg", "seed", "shift", "sampler", "scheduler", "width", "height")
+               "steps", "cfg", "seed", "shift", "sampler", "scheduler", "width", "height", "accel")
 # what changes the generated pixels (the cache key); qa, upscale, enabled and preset do not
 AI_KEYS = PRESET_KEYS + ("fps", "window", "overlap", "pose_resolution")
 _TYPES = {"model": str, "workflow": str, "control": str, "prompt": str, "style": str, "negative": str,
           "strength": float, "people": float, "vace_strength": float, "steps": int, "cfg": float, "seed": int,
           "shift": float, "sampler": str, "scheduler": str, "width": int, "height": int, "fps": float, "window": int,
+          "accel": str,
           "overlap": int, "ref": (str, int), "pose_resolution": int, "upscale": bool, "enabled": bool,
           "preset": (str, type(None)), "qa": dict}
 _QA_TYPES = {"track": (str, type(None)), "max_drift_px": float, "min_contrast": float, "min_match": float,
              "max_flicker": float, "sample_every": int}
-SECTION_KEYS = ("model", "workflow", "defaults", "shots", "qa", "server")
+SECTION_KEYS = ("model", "workflow", "defaults", "shots", "qa", "server", "budget_h")
 
 
 def log(*a):
@@ -568,6 +674,21 @@ def fill(template, values):
     return sub(template["prompt"])
 
 
+def with_lora(prompt, lora, strength=1.0, unet_node="1"):
+    """A LoraLoaderModelOnly between the UNET loader and everything that used it (the step-distilled LoRA)."""
+    wf = copy.deepcopy(prompt)
+    nid = "8"
+    while nid in wf:
+        nid = str(int(nid) + 100)
+    for node in wf.values():
+        for k, v in node["inputs"].items():
+            if isinstance(v, list) and len(v) == 2 and v[0] == unet_node and v[1] == 0:
+                node["inputs"][k] = [nid, 0]
+    wf[nid] = {"class_type": "LoraLoaderModelOnly",
+               "inputs": {"model": [unet_node, 0], "lora_name": lora, "strength_model": strength}}
+    return wf
+
+
 def preflight(client, template, model):
     """Check the server has every node class and the model files; returns the unet / clip / vae names to use."""
     info = client.object_info()
@@ -593,7 +714,9 @@ def preflight(client, template, model):
         if opts is not None and name not in opts:
             raise ComfyError(f"{name} missing from ComfyUI ({cls}): scripts/gpu_cloud_setup.sh --with-wan")
     dtype = m["weight_dtype"] if "fp16" in unet else "default"     # a pre-quantised file loads as it is
-    return {"unet": unet, "clip": CLIP, "vae": VAE, "weight_dtype": dtype}
+    loras = options("LoraLoaderModelOnly", "lora_name") or []
+    return {"unet": unet, "clip": CLIP, "vae": VAE, "weight_dtype": dtype,
+            "loras": [a["lora"] for a in ACCEL.values() if a["lora"] in loras]}
 
 
 # ------------------------------------------------------------------ QA
@@ -762,7 +885,7 @@ def _credit(shot_dir, sid, s, n_ai, n_fb):
 
 
 def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=False, allow_missing=False,
-             keep_work=False):
+             keep_work=False, max_chunks=None):
     """Run (or plan, dry=True) the realism pass for one shot folder. Returns the summary dict."""
     s = settings_for(sec, sid)
     rdir = os.path.join(shot_dir, "realism")
@@ -791,11 +914,20 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
     if not controls["people"]:
         summary["warnings"].append("no passes/people/: one strength everywhere (people strength not applied)")
     chunks = plan_chunks(n16, s["window"], s["overlap"])
+    if max_chunks:
+        chunks = chunks[:max_chunks]
     template, ttext = load_template(s["workflow"])
     names = {"unet": MODELS[s["model"]]["unet"][0], "clip": CLIP, "vae": VAE,
              "weight_dtype": MODELS[s["model"]]["weight_dtype"]}
     if client is not None and not dry:
         names = preflight(client, template, s["model"])
+    ac = accel_for(s["model"], s.get("accel", "auto"),
+                   available=(client is None or dry) or ACCEL.get("lightx2v", {}).get("lora") in names.get("loras", []))
+    if ac:                                                         # the step-distilled sampler settings
+        a_ = ACCEL[ac]
+        s.update(steps=a_["steps"], cfg=a_["cfg"], sampler=a_["sampler"], scheduler=a_["scheduler"])
+        summary["accel"] = ac
+    summary["settings"]["steps"] = s["steps"]
     denoise = max(s["strength"], s["people"]) if controls["people"] else s["strength"]
     env_level = s["strength"] / denoise if denoise > 0 else 0.0
     ref = _ref_image(s, beauty, spec_dir)
@@ -833,6 +965,8 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
         for k in ("control", "beauty", "vace_mask", "noise_mask", "ref", "people"):
             values[f"{k}_dir"] = os.path.join(wdir, k)
         wf = fill(template, values)
+        if ac:
+            wf = with_lora(wf, ACCEL[ac]["lora"], ACCEL[ac]["strength"])
         if dry:
             with open(os.path.join(rdir, f"chunk_{c['i']:02d}.workflow.json"), "w") as fh:
                 json.dump(wf, fh, indent=1)
@@ -922,6 +1056,9 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
     if dry:
         return _report(summary, rdir)
     # flicker at the joins, against the same measure on the 3D input
+    if max_chunks:                                       # a measurement (auto --bench / calibration): no output
+        summary["partial"] = len(chunks)
+        return summary
     joins = sorted({j for c in chunks[1:] for j in (c["start"] - 1, c["start"] + c["keep"] - 1)})
     seq = [os.path.join(f16, f"f_{i:05d}.png") for i in range(n16)]
     fl_ai, _ = flicker(seq, joins)
@@ -1017,6 +1154,42 @@ def _report(summary, rdir):
 
 
 # ------------------------------------------------------------------ commands
+def count_chunks(shots, sec):
+    """Chunks the pass will run over these (shot id, folder) pairs (the planning of run_shot, no image read)."""
+    n = 0
+    for sid, d in shots:
+        s = settings_for(dict(sec, model="wan21-vace-1.3b"), sid)
+        if not s["enabled"]:
+            continue
+        fr = frames_in(os.path.join(d, "frames"))
+        if not fr:
+            continue
+        meta = json.load(open(os.path.join(d, "scene.json"))) if os.path.exists(os.path.join(d, "scene.json")) else {}
+        _, src = timeline(fr, float(meta.get("fps", 30)), s["fps"])
+        n += len(plan_chunks(len(src), s["window"], s["overlap"]))
+    return n
+
+
+def plan_model(sec, shots, accel_available=True, log_rows=True):
+    """sec with "model" fixed when it is "auto": the best model whose whole pass fits the time budget on this GPU
+    (choose_model, calibrated speeds). Returns (sec, choice dict)."""
+    if (sec.get("model") or DEFAULTS["model"]) != "auto":
+        return sec, {"model": sec.get("model"), "chosen": False}
+    d = settings_for(dict(sec, model="wan21-vace-1.3b"), next(iter(dict(shots)), ""))
+    n = count_chunks(shots, sec)
+    gpu, vram = gpu_name(), gpu_vram_gb()
+    m, off, hours, rows = choose_model(n, vram, gpu, (d["width"], d["height"]), d["window"], d["steps"],
+                                       sec.get("budget_h"), d.get("accel", "auto"), accel_available)
+    if log_rows:
+        log(f"model choice for {n} chunk(s) on {gpu or 'no GPU'} ({vram or 0:.0f} GB), budget "
+            f"{float(sec.get('budget_h') or os.environ.get('WORLDKIT_REALISM_BUDGET_H', BUDGET_H)):g} h:")
+        for r in rows:
+            log(f"   {r[0]:<20} {'offload ' if r[1] else ''}{('+ ' + r[2]) if r[2] else ''}: ~{r[3]:.1f} h"
+                + ("   <- chosen" if r[0] == m else ""))
+    return dict(sec, model=m), {"model": m, "offload": off, "hours": hours, "chunks": n, "gpu": gpu, "chosen": True,
+                                "rows": rows}
+
+
 def cmd_run(a):
     sec = section(a.spec)
     errs = validate(sec)
@@ -1032,6 +1205,7 @@ def cmd_run(a):
     client = None if a.dry_run else Comfy(a.server or sec.get("server") or "http://127.0.0.1:8188", timeout=a.timeout)
     if client is not None and not client.alive():
         raise SystemExit(f"ComfyUI not reachable at {client.url}: `python3 post/realism.py serve` first")
+    sec, choice = plan_model(sec, shots)
     out = []
     for sid, d in shots:
         log(f"shot {sid}: {d}")
@@ -1148,19 +1322,47 @@ def cmd_auto(a):
     try:
         cmd_serve(serve_ns)
         sec = section(a.spec)
-        model = sec.get("model", "auto")
-        model = pick_model(gpu_vram_gb())[0] if model == "auto" else model
+        only = set(a.shots.split(",")) if a.shots else None
+        shots = [(sid, d) for sid, d in shot_dirs(a.path, only) if only or sid in (sec.get("shots") or {})]
+        if not shots:
+            raise SystemExit(f"realism: no shot to run under {a.path}")
         template = load_template(sec.get("workflow", "depth"))[0]
-        try:
-            preflight(Comfy(url), template, model)
-        except ComfyError as e:
-            if a.no_install:
-                raise SystemExit(f"realism: {e}")
-            log(f"realism: {e}: installing the models (scripts/prefetch_all.sh --only wan) and restarting ComfyUI")
-            stop_server()
-            subprocess.run(["bash", os.path.join(REPO, "scripts", "prefetch_all.sh"), "--only", "wan"], check=False)
-            cmd_serve(serve_ns)
-            preflight(Comfy(url), template, model)
+
+        def ready(model):
+            try:
+                return preflight(Comfy(url), template, model)
+            except ComfyError as e:
+                if a.no_install:
+                    raise SystemExit(f"realism: {e}")
+                log(f"realism: {e}: installing the models (scripts/prefetch_all.sh --only wan) and restarting ComfyUI")
+                stop_server()
+                subprocess.run(["bash", os.path.join(REPO, "scripts", "prefetch_all.sh"), "--only", "wan"],
+                               check=False)
+                cmd_serve(serve_ns)
+                return preflight(Comfy(url), template, model)
+        planned, choice = plan_model(sec, shots)
+        names = ready(planned["model"])
+        if a.bench or (choice.get("chosen") and gpu_name() and gpu_name() not in _bench()):
+            # this card has never been measured: run the first chunk of the first shot, calibrate its speed, plan
+            # again (the chunk stays in the cache: the real run reuses it when the model does not change)
+            sid, d = shots[0]
+            log(f"calibrating {gpu_name()}: one chunk of shot {sid} with {planned['model']}")
+            t0 = time.time()
+            r = run_shot(sid, d, planned, Comfy(url, timeout=a.timeout), spec_dir=os.path.dirname(os.path.abspath(a.spec)),
+                         force=a.force, allow_missing=a.allow_missing_controls, max_chunks=1)
+            secs = (r.get("chunks") or [{}])[0].get("seconds") or (time.time() - t0)
+            st = r.get("settings", {})
+            spd = calibrate(gpu_name(), planned["model"], secs, st.get("width", 720), st.get("height", 1280),
+                            (r.get("chunks") or [{}])[0].get("length", 81), st.get("steps", 20),
+                            bool(choice.get("offload")))
+            log(f"calibrated: {secs:.0f} s per chunk, speed {spd:.3f} x H100")
+            planned2, choice2 = plan_model(dict(sec, model=sec.get("model") or "auto"), shots,
+                                           accel_available=bool(names.get("loras")))
+            if a.bench:                                         # measure only: the estimates above, then stop
+                return 0
+            if planned2["model"] != planned["model"]:
+                log(f"realism: {planned2['model']} instead of {planned['model']} (measured speed vs the budget)")
+                ready(planned2["model"])
         run_ns = argparse.Namespace(path=a.path, spec=a.spec, shots=a.shots, server=url, dry_run=False, force=a.force,
                                     allow_missing_controls=a.allow_missing_controls, keep_work=False,
                                     timeout=a.timeout)
@@ -1232,6 +1434,8 @@ def main(argv=None):
     au.add_argument("--force", action="store_true")
     au.add_argument("--allow-missing-controls", action="store_true")
     au.add_argument("--no-install", action="store_true", help="never install ComfyUI or models (fail instead)")
+    au.add_argument("--bench", action="store_true",
+                    help="run one chunk of the first shot, store this GPU's measured speed, print the estimates, stop")
     au.add_argument("--timeout", type=float, default=3 * 3600, help="seconds per chunk")
     c = sub.add_parser("check", help="validate the spec's realism section")
     c.add_argument("--spec", required=True)
