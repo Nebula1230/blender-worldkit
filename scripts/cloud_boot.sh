@@ -32,10 +32,14 @@ status() {   # [phase [detail]]: no argument = heartbeat (same phase and detail,
     "$(cat "$W/started")" "$(cat "$W/ended" 2>/dev/null)" "$(hostname)" > "$W/status.json"
   "${RCLONE[@]}" copyto "$W/status.json" "$R/status.json" || true
 }
-push_out() {
-  [[ -d "$W/out" ]] && "${RCLONE[@]}" copy "$W/out" "$R/out" "${EXCL[@]}" || true
-  [[ -f "$W/job.log" ]] && "${RCLONE[@]}" copyto "$W/job.log" "$R/job.log" || true
-  "${RCLONE[@]}" copyto "$LOG" "$R/boot.log" || true
+push_out() {   # [live]: while the job runs, files still being written (logs, a frame mid-save) change under the
+  # upload and fail its checksum: skip the check and the retries then (the next push, and the final one, carry them);
+  # the final push, with the job stopped, keeps every check
+  local live=()
+  [[ "${1:-}" == live ]] && live=(--ignore-checksum --local-no-check-updated --retries 1)
+  [[ -d "$W/out" ]] && "${RCLONE[@]}" copy "$W/out" "$R/out" "${EXCL[@]}" "${live[@]}" || true
+  [[ -f "$W/job.log" ]] && "${RCLONE[@]}" copyto "$W/job.log" "$R/job.log" "${live[@]}" || true
+  "${RCLONE[@]}" copyto "$LOG" "$R/boot.log" "${live[@]}" || true
 }
 send_mail() {   # exit code: the run-end email, from this machine (WK_MAIL set by launch; no settings = none sent)
   local code="$1" result="DONE" why gpu dur="" cost="" logf
@@ -112,7 +116,7 @@ on_term() {
   [[ -n "${SYNC_PID:-}" ]] && kill "$SYNC_PID" 2>/dev/null
   [[ -n "${BEAT_PID:-}" ]] && kill "$BEAT_PID" 2>/dev/null
   status stopped "SIGTERM"
-  push_out
+  push_out live
   exit 143
 }
 trap on_exit EXIT
@@ -165,7 +169,7 @@ fi
 log "resume: $(frames) frame(s) already done"
 
 # ---- the job, with outputs streamed out while it runs
-( while sleep "${WK_SYNC_EVERY:-120}"; do push_out; status running "$(tail -n 1 "$W/job.log" 2>/dev/null)"; done ) &
+( while sleep "${WK_SYNC_EVERY:-120}"; do push_out live; status running "$(tail -n 1 "$W/job.log" 2>/dev/null)"; done ) &
 SYNC_PID=$!
 status running "job.py $JOB_REL ${JOB_ARGS[*]}"
 cd "$PROJECT" || finish 5
