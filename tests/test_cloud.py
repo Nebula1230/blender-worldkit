@@ -32,7 +32,8 @@ def test_local_store_is_an_alias_remote(tmp_path, monkeypatch):
     monkeypatch.setenv("WORLDKIT_CLOUD_STORE_DIR", str(tmp_path))
     c = C.store_conf()
     assert c["LOCAL_DIR"] == str(tmp_path)
-    assert C.rclone_env(c) == {"RCLONE_CONFIG_WK_TYPE": "alias", "RCLONE_CONFIG_WK_REMOTE": str(tmp_path)}
+    assert C.rclone_env(c) == {"RCLONE_CONFIG": "/dev/null", "RCLONE_CONFIG_WK_TYPE": "alias",
+                               "RCLONE_CONFIG_WK_REMOTE": str(tmp_path)}
 
 
 def test_vast_query():

@@ -108,8 +108,8 @@ def rclone_env(c):
     """An rclone remote named `wk` from environment variables only (no config file on any machine). no_check_bucket:
     a token scoped to one bucket may not create or list buckets. A local folder is an alias remote."""
     if c.get("LOCAL_DIR"):
-        return {"RCLONE_CONFIG_WK_TYPE": "alias", "RCLONE_CONFIG_WK_REMOTE": c["LOCAL_DIR"]}
-    return {"RCLONE_CONFIG_WK_TYPE": "s3", "RCLONE_CONFIG_WK_PROVIDER": "Cloudflare",
+        return {"RCLONE_CONFIG": "/dev/null", "RCLONE_CONFIG_WK_TYPE": "alias", "RCLONE_CONFIG_WK_REMOTE": c["LOCAL_DIR"]}
+    return {"RCLONE_CONFIG": "/dev/null", "RCLONE_CONFIG_WK_TYPE": "s3", "RCLONE_CONFIG_WK_PROVIDER": "Cloudflare",
             "RCLONE_CONFIG_WK_ACCESS_KEY_ID": c["R2_ACCESS_KEY_ID"],
             "RCLONE_CONFIG_WK_SECRET_ACCESS_KEY": c["R2_SECRET_ACCESS_KEY"],
             "RCLONE_CONFIG_WK_ENDPOINT": c["R2_ENDPOINT"], "RCLONE_CONFIG_WK_NO_CHECK_BUCKET": "true"}
@@ -629,15 +629,18 @@ def cmd_fetch(a):
     job = a.job or load_runs().get(run, {}).get("job") or die("which local manifest? --job JOB.json")
     dest = os.path.join(STATE, run)
     os.makedirs(dest, exist_ok=True)
+    st.run("copy", st.path("runs", run), dest, "--include", "*.log", "--include", "status.json", "--max-depth", "1")
+    if not st.exists("runs", run, "out"):
+        print(f"{run} produced no outputs (logs in {dest}); cloud.py logs {run} --job")
+        return 1
     st.run("copy", st.path("runs", run, "out"), dest, "--include", "*_results.tar", "--transfers", "8", "-P",
            "--stats-one-line")
-    st.run("copy", st.path("runs", run), dest, "--include", "*.log", "--include", "status.json", "--max-depth", "1")
     tars = [os.path.join(d, f) for d, _, fs in os.walk(dest) for f in fs if f.endswith("_results.tar")]
     if not tars:
         print(f"no results archive yet; the raw outputs are in {st.path('runs', run, 'out')}")
         return 1
     for t in sorted(tars):
-        print(f"== import {os.path.relpath(t)}")
+        print(f"== import {t}", flush=True)
         r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "results.py"), "import", t, "--job", job])
         if r.returncode != 0:
             die(f"results.py import failed for {t}: the archive stays in {dest}", 1)
