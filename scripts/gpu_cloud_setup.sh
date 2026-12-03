@@ -79,6 +79,9 @@ fi
 say "worldkit setup"
 "$REPO/scripts/setup.sh" --download-blender --no-blenderkit
 
+say "rclone (cloud runs: scripts/cloud.py, scripts/cloud_boot.sh)"
+bash "$REPO/scripts/cloud_setup.sh" --rclone-only
+
 say "Cycles GPU check"
 if [[ "${WORLDKIT_PREFETCH:-0}" == 1 ]] && ! command -v nvidia-smi >/dev/null; then
   echo "skipped: install-only machine without a GPU (WORLDKIT_PREFETCH=1)"

@@ -24,7 +24,7 @@ cd "$REPO"
 # the build inputs: the Dockerfile and every file it copies (same list as its COPY lines)
 INPUTS=(docker/Dockerfile scripts/setup.sh scripts/gpu_cloud_setup.sh scripts/gen3d_setup.sh scripts/characters_setup.sh
         scripts/autorig_setup.sh scripts/motiongen_setup.sh scripts/videomocap_setup.sh scripts/prefetch_all.sh
-        scripts/studio_files.sh scripts/characters_assets.json)
+        scripts/studio_files.sh scripts/cloud_setup.sh scripts/characters_assets.json)
 mapfile -t EXTRA < <(find scripts/lib assets/vendor/quaternius -type f -not -path '*/__pycache__/*' | LC_ALL=C sort)
 HASH="$(cat "${INPUTS[@]}" "${EXTRA[@]}" | sha256sum | cut -c1-12)"
 NAME="worldkit-env"; [[ -n "$REG" ]] && NAME="$REG/worldkit-env"

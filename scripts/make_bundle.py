@@ -95,7 +95,8 @@ def collect(manifest_path):
         if a not in seen:
             seen.add(a)
             out.append((p, a))
-    return os.path.join(root, b["out"]), out, bool(b.get("private"))
+    # "out" (the tarball) is optional: scripts/cloud.py uses the same list without building a tarball
+    return (os.path.join(root, b["out"]) if b.get("out") else None), out, bool(b.get("private"))
 
 
 def fingerprint(path, chunk=1 << 20):
@@ -134,6 +135,8 @@ def main():
         print()
         return
     target, items, private = collect(sys.argv[1])
+    if target is None and "--list" not in sys.argv:
+        raise SystemExit(f"make_bundle: the \"bundle\" section of {sys.argv[1]} has no \"out\" (the tarball to write)")
     full_index = {a: fingerprint(p) for p, a in items}
     have_file = _opt("--have") or (target + ".index.json" if "--delta" in sys.argv else None)
     if have_file:

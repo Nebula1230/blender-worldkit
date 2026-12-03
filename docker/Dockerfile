@@ -36,7 +36,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
 WORKDIR /opt/worldkit/setup
 COPY scripts/setup.sh scripts/gpu_cloud_setup.sh scripts/gen3d_setup.sh scripts/characters_setup.sh \
      scripts/autorig_setup.sh scripts/motiongen_setup.sh scripts/videomocap_setup.sh scripts/prefetch_all.sh \
-     scripts/studio_files.sh scripts/characters_assets.json scripts/
+     scripts/studio_files.sh scripts/cloud_setup.sh scripts/characters_assets.json scripts/
 COPY scripts/lib/ scripts/lib/
 COPY assets/vendor/quaternius/ assets/vendor/quaternius/
 RUN mkdir -p "$WORLDKIT_TOOLS" "$WORLDKIT_DATA"
@@ -49,7 +49,8 @@ RUN bash scripts/prefetch_all.sh --strict --only chars
 RUN ln -sf "$WORLDKIT_TOOLS/blender/blender" /usr/local/bin/blender \
  && ln -sf "$WORLDKIT_TOOLS/ffmpeg/ffmpeg" /usr/local/bin/ffmpeg \
  && ln -sf "$WORLDKIT_TOOLS/ffmpeg/ffprobe" /usr/local/bin/ffprobe \
- && blender --version | head -1 && ffmpeg -version | head -1
+ && ln -sf "$WORLDKIT_TOOLS/rclone/rclone" /usr/local/bin/rclone \
+ && blender --version | head -1 && ffmpeg -version | head -1 && rclone version | head -1
 ENV BLENDER=/opt/worldkit/tools/blender/blender \
     WORLDKIT_BLENDER=/opt/worldkit/tools/blender/blender
 WORKDIR /workspace

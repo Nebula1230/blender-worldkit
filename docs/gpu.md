@@ -72,6 +72,33 @@ docker/build.sh ai --print-tag                          # the tag a job pins, wi
 - **GPUs:** CUDA extensions are compiled for `7.5;8.0;8.6;8.9;9.0` (T4 … H100, incl. L4, RTX 4090, L40S). Blackwell (RTX 5090) renders fine but the `gen3d` env (CUDA 12.1) has no kernels for it.
 - `NVIDIA_DRIVER_CAPABILITIES=all` is set in the image, so Eevee and RIFE see the GPU too.
 
+## Cloud runs (`scripts/cloud.py`: rent, run, fetch, destroy)
+
+One command rents a GPU, runs `job.py` on the launched commits, streams the results to storage and destroys the
+machine; one command brings the results home.
+
+```bash
+bash scripts/cloud_setup.sh                                   # once: rclone + the Vast.ai CLI (pinned)
+python3 scripts/cloud.py check --registry ghcr.io/<user>      # keys, tools, bucket, images
+python3 scripts/cloud.py launch ../reels/vid/gpu/job.json --look --gpu RTX_4090 --hours 2 --registry ghcr.io/<user>
+python3 scripts/cloud.py status                               # phase, frames, cost so far
+python3 scripts/cloud.py fetch                                # results.py import, destroy, clean the bucket
+```
+
+**Keys** (never in a repo, an image or a bundle):
+- `~/.config/worldkit/r2`, `chmod 600`, `KEY=value` lines: `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT` (`https://<account>.r2.cloudflarestorage.com`), `R2_BUCKET`. Make the R2 token **Object Read & Write on that bucket only**: it is given to the rented machine as environment variables.
+- `~/.config/worldkit/vast_key`: the Vast.ai API key. It stays on the laptop; a finished instance destroys itself with the per-instance key Vast sets (`CONTAINER_API_KEY`).
+
+**Bucket layout:** `engine-data/` (`$WORLDKIT_DATA` minus `hf/`, the laptop's voice models), `projects/<job name>/inputs/` (the manifest's `bundle` items git does not carry: assets, caches, private Mixamo files), `runs/<run>/` (`code/*.bundle`, `run.json`, `boot.sh`, `out/`, `status.json`, `boot.log`, `job.log`, `DONE`/`FAILED`; removed by `fetch`). Uploads copy changed files only.
+
+**What `launch` does:** refuses tracked uncommitted changes (`--allow-dirty` runs the last commit); writes git bundles of the engine and project at their commits (pushed or not; the machine needs no GitHub access); syncs data and inputs (`--no-sync` skips it); checks the image is public; lists the matching Vast offers ranked by **estimated cost of the run** (price × `--hours` + the host's bandwidth prices × GB moved + its storage price); asks before renting (`--yes`). Filters: `--gpu RTX_4090,L40S`, `--min-vram`, `--disk` (80 GB), `--datacenter`, `--query '<vast filters>'`. `--max-hours` (12) caps the machine.
+
+**On the machine** (`scripts/cloud_boot.sh`): clones the bundles, pulls data and inputs, pulls `runs/<run>/out` (resume), runs `job.py <job> --<mode> --pack`, pushes `out/` every 2 min and at the end, writes `DONE`/`FAILED`, destroys itself (`--keep` keeps it for debugging).
+
+**Interruptible** (`--interruptible`, `--bid-margin`): much cheaper; if the host pauses it, the boot runs again when it restarts and job.py skips the frames already pushed. `launch --resume RUN` starts the same run (same commits) on a new machine.
+
+**Try it locally first:** `--provider docker` runs the same image and boot on this machine (`--gpus all` when there is an NVIDIA GPU); `WORLDKIT_CLOUD_STORE_DIR=/dir` uses a folder instead of R2. E.g. `WORLDKIT_CLOUD_STORE_DIR=/tmp/wk python3 scripts/cloud.py launch JOB --provider docker --image worldkit-env:render-<hash> -- --plan`.
+
 ## Rendering with Cycles on the GPU
 
 ```python

@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+"""Run a job manifest on a disposable cloud GPU (Vast.ai). Nothing on the rented machine needs keeping: code, tools,
+data and results each have their own home, so a machine is destroyed after every run and the next one starts clean.
+
+    python3 scripts/cloud.py check                          # keys, tools, storage, image: what is missing
+    python3 scripts/cloud.py sync JOB.json                  # upload engine data + the job's inputs (changed files only)
+    python3 scripts/cloud.py launch JOB.json --preview      # rent a GPU, run job.py there, stream results to storage
+    python3 scripts/cloud.py launch JOB.json --look --only E,F --gpu RTX_4090 --hours 2
+    python3 scripts/cloud.py launch JOB.json --final --interruptible           # cheaper; resumes when restarted
+    python3 scripts/cloud.py launch --resume RUN            # same run (same commits) on a new machine: skips done frames
+    python3 scripts/cloud.py status [RUN]                   # phase, frames, last log line, machine state, cost so far
+    python3 scripts/cloud.py logs RUN [--job]               # the boot log (or job.py's log)
+    python3 scripts/cloud.py fetch RUN                      # results -> results.py import; then clean storage
+    python3 scripts/cloud.py stop RUN                       # destroy the machine now (outputs so far stay in storage)
+    python3 scripts/cloud.py list                           # runs launched from here, and your live instances
+
+    --provider docker: the same image and boot on THIS machine (docker run; --gpus all when nvidia-smi works), e.g.
+    to try a manifest end to end before renting. WORLDKIT_CLOUD_STORE_DIR=/some/dir uses a folder as the storage
+    instead of R2 (tests, a NAS); it is mounted into the container at the same path.
+
+Layers (docs/gpu.md "Container image" and "Cloud runs"):
+  code   git bundles of the engine and of the project at their current commits (pushed or not; tracked changes
+         that are not committed refuse the launch: the run must be reproducible) -> runs/<run>/code/
+  tools  the image worldkit-env:<target>-<hash> (docker/build.sh), public on the registry
+  data   $WORLDKIT_DATA -> engine-data/ (minus --data-exclude, default hf/: laptop-only voice models);
+         the manifest's "bundle" inputs that git does not carry -> projects/<job name>/inputs/
+  output runs/<run>/out/ (streamed while it runs), status.json, boot.log, job.log, DONE | FAILED
+  keys   ~/.config/worldkit/r2 (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT, R2_BUCKET; KEY=value lines)
+         ~/.config/worldkit/vast_key (one line). The storage keys go to the machine as environment variables (scope
+         the R2 token to the bucket); the Vast account key never leaves this machine: an instance destroys itself
+         with the per-instance key Vast gives it (CONTAINER_API_KEY).
+Machine choice: offers matching --gpu and the filters, ranked by estimated cost for the run (price x --hours +
+the host's bandwidth prices x the GB moved + its storage price), cheapest first; the plan is printed and confirmed
+before anything is rented (--yes skips the question). Tools: bash scripts/cloud_setup.sh (rclone + vastai CLI).
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+
+CONF = os.environ.get("WORLDKIT_CONFIG", os.path.expanduser("~/.config/worldkit"))
+STATE = os.environ.get("WORLDKIT_CLOUD_STATE", os.path.join(REPO, "out", "cloud"))
+R2_KEYS = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_BUCKET")
+DATA_PREFIX = "engine-data"
+DEFAULT_DATA_EXCLUDE = ["hf/**"]
+SYNC_EXCLUDE = ["**/__pycache__/**", "*.blend1", "*.pyc", "*.part"]
+MODES = {"preview": ["--preview"], "look": ["--look"], "final": []}
+DEFAULT_QUERY = "num_gpus=1 verified=true rentable=true reliability>0.99 inet_down>=500 cuda_max_good>=12.4"
+
+
+def die(msg, code=2):
+    print(f"cloud: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ------------------------------------------------------------------ keys and tools
+def read_kv(path):
+    """KEY=value lines (# comments, blank lines and `export ` allowed) -> dict."""
+    out = {}
+    with open(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            line = line[7:] if line.startswith("export ") else line
+            k, sep, v = line.partition("=")
+            if sep:
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def r2_conf(path=None):
+    path = path or os.path.join(CONF, "r2")
+    if not os.path.isfile(path):
+        die(f"no storage keys: {path} (R2_ACCESS_KEY_ID=, R2_SECRET_ACCESS_KEY=, R2_ENDPOINT=, R2_BUCKET=)")
+    if os.stat(path).st_mode & 0o077:
+        print(f"cloud: WARN {path} is readable by others: chmod 600 {path}", file=sys.stderr)
+    c = read_kv(path)
+    missing = [k for k in R2_KEYS if not c.get(k)]
+    if missing:
+        die(f"{path} lacks {', '.join(missing)}")
+    if not re.match(r"^https://", c["R2_ENDPOINT"]):
+        die(f"R2_ENDPOINT must be the https://<account>.r2.cloudflarestorage.com URL, not {c['R2_ENDPOINT']!r}")
+    return c
+
+
+def store_conf():
+    """Storage settings: a local folder when WORLDKIT_CLOUD_STORE_DIR is set, else the R2 keys file."""
+    d = os.environ.get("WORLDKIT_CLOUD_STORE_DIR")
+    if d:
+        os.makedirs(d, exist_ok=True)
+        return {"LOCAL_DIR": os.path.abspath(d), "R2_BUCKET": os.environ.get("WORLDKIT_CLOUD_BUCKET", "worldkit")}
+    return r2_conf()
+
+
+def rclone_env(c):
+    """An rclone remote named `wk` from environment variables only (no config file on any machine). no_check_bucket:
+    a token scoped to one bucket may not create or list buckets. A local folder is an alias remote."""
+    if c.get("LOCAL_DIR"):
+        return {"RCLONE_CONFIG_WK_TYPE": "alias", "RCLONE_CONFIG_WK_REMOTE": c["LOCAL_DIR"]}
+    return {"RCLONE_CONFIG_WK_TYPE": "s3", "RCLONE_CONFIG_WK_PROVIDER": "Cloudflare",
+            "RCLONE_CONFIG_WK_ACCESS_KEY_ID": c["R2_ACCESS_KEY_ID"],
+            "RCLONE_CONFIG_WK_SECRET_ACCESS_KEY": c["R2_SECRET_ACCESS_KEY"],
+            "RCLONE_CONFIG_WK_ENDPOINT": c["R2_ENDPOINT"], "RCLONE_CONFIG_WK_NO_CHECK_BUCKET": "true"}
+
+
+def vast_key(path=None):
+    path = path or os.path.join(CONF, "vast_key")
+    if not os.path.isfile(path):
+        die(f"no Vast.ai API key: {path} (Vast console: Account -> API Keys)")
+    k = open(path).read().strip()
+    if not k:
+        die(f"{path} is empty")
+    return k
+
+
+def tools_dir():
+    return os.environ.get("WORLDKIT_TOOLS") or os.path.join(REPO, "tools")
+
+
+def rclone_bin():
+    for c in (os.environ.get("WORLDKIT_RCLONE"), os.path.join(tools_dir(), "rclone", "rclone"), shutil.which("rclone")):
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    die("rclone not found: bash scripts/cloud_setup.sh")
+
+
+def vastai_bin():
+    from worldkit import toolenv
+    py = toolenv.python("vastai")
+    for c in ((os.path.join(os.path.dirname(py), "vastai") if py else None), shutil.which("vastai")):
+        if c and os.path.isfile(c):
+            return c
+    die("vastai CLI not found: bash scripts/cloud_setup.sh")
+
+
+class Store:
+    """The bucket through rclone (remote `wk` from environment variables)."""
+
+    def __init__(self, conf):
+        self.conf, self.bucket = conf, conf["R2_BUCKET"]
+        self.env = dict(os.environ, **rclone_env(conf))
+        self.bin = rclone_bin()
+
+    def path(self, *parts):
+        return "wk:" + "/".join([self.bucket] + [p.strip("/") for p in parts if p])
+
+    def run(self, *args, capture=False, check=True):
+        cmd = [self.bin, *args]
+        r = subprocess.run(cmd, env=self.env, text=True, capture_output=capture)
+        if check and r.returncode != 0:
+            die(f"rclone {' '.join(args[:2])} failed" + (f": {r.stderr.strip()[-400:]}" if capture else ""), 1)
+        return r
+
+    def copy(self, src, dst, excludes=(), extra=()):
+        args = ["copy", src, dst, "--transfers", "16", "--checkers", "32", "--fast-list", "-P", "--stats-one-line"]
+        for e in excludes:
+            args += ["--exclude", e]
+        return self.run(*args, *extra)
+
+    def cat(self, *parts):
+        r = self.run("cat", self.path(*parts), capture=True, check=False)
+        return r.stdout if r.returncode == 0 else None
+
+    def exists(self, *parts):
+        r = self.run("lsf", self.path(*parts), capture=True, check=False)
+        return r.returncode == 0 and bool(r.stdout.strip())
+
+    def put_text(self, text, *parts):
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".tmp") as fh:
+            fh.write(text)
+        try:
+            self.run("copyto", fh.name, self.path(*parts))
+        finally:
+            os.unlink(fh.name)
+
+
+class Vast:
+    def __init__(self, key):
+        self.key, self.bin = key, vastai_bin()
+
+    def run(self, *args, raw=True):
+        cmd = [self.bin, *args, "--api-key", self.key] + (["--raw"] if raw else [])
+        r = subprocess.run(cmd, text=True, capture_output=True)
+        if r.returncode != 0:
+            die(f"vastai {' '.join(args[:2])} failed: {(r.stderr or r.stdout).strip()[-400:]}", 1)
+        if not raw:
+            return r.stdout
+        try:
+            return json.loads(r.stdout)
+        except json.JSONDecodeError:
+            die(f"vastai {' '.join(args[:2])}: unexpected output {r.stdout.strip()[:300]!r}", 1)
+
+    def offers(self, query, interruptible=False):
+        return self.run("search", "offers", query, "-o", "dph", *(["--type", "bid"] if interruptible else []))
+
+    def create(self, offer_id, image, disk_gb, env_arg, onstart, label, bid=None):
+        args = ["create", "instance", str(offer_id), "--image", image, "--disk", str(int(disk_gb)), "--ssh",
+                "--direct", "--env", env_arg, "--onstart-cmd", onstart, "--label", label, "--cancel-unavail"]
+        if bid:
+            args += ["--bid_price", f"{bid:.4f}"]
+        return self.run(*args)
+
+    def show(self, iid):
+        r = self.run("show", "instance", str(iid))
+        return r[0] if isinstance(r, list) and r else r
+
+    def instances(self):
+        return self.run("show", "instances")
+
+    def destroy(self, iid):
+        return self.run("destroy", "instance", str(iid), raw=False)
+
+
+# ------------------------------------------------------------------ pure parts (tests/test_cloud.py)
+def vast_query(gpu=None, min_vram=None, disk_gb=80, datacenter=False, extra="", base=DEFAULT_QUERY):
+    q = [base, f"disk_space>={int(disk_gb)}"]
+    if gpu:
+        names = [g.strip().replace(" ", "_") for g in gpu.split(",") if g.strip()]
+        q.append(f"gpu_name={names[0]}" if len(names) == 1 else "gpu_name in [" + ",".join(names) + "]")
+    if min_vram:
+        q.append(f"gpu_ram>={float(min_vram) * 1024:.0f}")
+    if datacenter:
+        q.append("datacenter=true")
+    if extra:
+        q.append(extra)
+    return " ".join(q)
+
+
+def estimate(offer, hours, down_gb, up_gb, disk_gb, interruptible=False):
+    """Estimated $ for the run on this offer: compute + the host's bandwidth prices + its storage (per month)."""
+    dph = offer.get("min_bid") if interruptible and offer.get("min_bid") else offer.get("dph_total", 0.0)
+    bw = down_gb * float(offer.get("inet_down_cost") or 0) + up_gb * float(offer.get("inet_up_cost") or 0)
+    storage = disk_gb * float(offer.get("storage_cost") or 0) * hours / (30 * 24)
+    return float(dph or 0) * hours + bw + storage
+
+
+def rank(offers, hours, down_gb, up_gb, disk_gb, interruptible=False):
+    return sorted(offers, key=lambda o: (estimate(o, hours, down_gb, up_gb, disk_gb, interruptible),
+                                         -float(o.get("reliability2") or o.get("reliability") or 0)))
+
+
+def run_id(name, mode, now=None):
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "job"
+    return f"{slug}-{mode}-{now:%Y%m%d-%H%M%S}"
+
+
+def env_arg(env):
+    """Vast's --env string ('-e K=V ...'). Values must not need shell quoting (keys and ids never do)."""
+    parts = []
+    for k, v in env.items():
+        if not re.match(r"^[A-Z_][A-Z0-9_]*$", k) or not re.match(r"^[A-Za-z0-9._:/@+=,-]*$", str(v)):
+            raise ValueError(f"env {k}: value not safe to pass to the instance")
+        parts.append(f"-e {k}={v}")
+    return " ".join(parts)
+
+
+def onstart_cmd():
+    """The instance's onstart: fetch this run's boot script from storage and start it in the background (the
+    storage remote, WK_RUN and WK_BUCKET come in the environment)."""
+    return ('bash -c \'rclone copyto "wk:$WK_BUCKET/runs/$WK_RUN/boot.sh" /root/wk_boot.sh '
+            '&& nohup bash /root/wk_boot.sh > /root/wk_boot.out 2>&1 &\'')
+
+
+def git(repo, *args, check=True):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        die(f"git {' '.join(args)} in {repo}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def repo_state(path):
+    top = git(path if os.path.isdir(path) else os.path.dirname(path), "rev-parse", "--show-toplevel")
+    branch = git(top, "rev-parse", "--abbrev-ref", "HEAD")
+    if branch == "HEAD":
+        die(f"{top}: detached HEAD; check out a branch to launch from")
+    dirty = [l for l in git(top, "status", "--porcelain", "--untracked-files=no").splitlines() if l.strip()]
+    return {"top": top, "dir": os.path.basename(top), "branch": branch, "commit": git(top, "rev-parse", "HEAD"),
+            "dirty": dirty}
+
+
+def input_plan(job_path, tracked=None):
+    """(inputs_root relative to the project checkout, [(source, dest relative to inputs_root)]): the manifest's
+    "bundle" items (scripts/make_bundle.py collect) that the project's git checkout does not already carry at the
+    same place. `tracked` (set of repo-relative paths) defaults to `git ls-files`."""
+    import make_bundle
+    m = json.load(open(job_path))
+    if not m.get("bundle"):
+        return ".", []
+    top = git(os.path.dirname(os.path.abspath(job_path)), "rev-parse", "--show-toplevel")
+    root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(job_path)), m["bundle"].get("root", ".")))
+    root_rel = os.path.relpath(root, top)
+    if root_rel.startswith(".."):
+        die(f"bundle root {root} is outside the project checkout {top}")
+    if tracked is None:
+        tracked = set(git(top, "ls-files").splitlines())
+    _out, items, _private = make_bundle.collect(job_path)
+    keep = []
+    for src, arc in items:
+        dest_repo = os.path.normpath(os.path.join(root_rel, arc))
+        src_repo = os.path.relpath(os.path.abspath(src), top)
+        if src_repo == dest_repo and src_repo in tracked:
+            continue                                              # git brings it, at the launched commit
+        keep.append((src, arc))
+    return root_rel, keep
+
+
+def stage(items, into):
+    """Symlink tree with the destination layout (rclone --copy-links uploads it as files)."""
+    for src, arc in items:
+        dst = os.path.join(into, arc)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.lexists(dst):
+            os.unlink(dst)
+        os.symlink(os.path.abspath(src), dst)
+
+
+def du_gb(paths):
+    n = 0
+    for p in paths:
+        if os.path.isfile(p):
+            n += os.path.getsize(p)
+        else:
+            for d, _, fs in os.walk(p):
+                n += sum(os.path.getsize(os.path.join(d, f)) for f in fs if os.path.isfile(os.path.join(d, f)))
+    return n / 1e9
+
+
+def image_tag(target, registry):
+    r = subprocess.run(["bash", os.path.join(REPO, "docker", "build.sh"), target, "--registry", registry,
+                        "--print-tag"], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"docker/build.sh --print-tag: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def image_public(tag):
+    """True when the registry serves the image's manifest without a login (what a rented machine does)."""
+    name, _, ref = tag.rpartition(":")
+    host, _, repo = name.partition("/")
+    try:
+        tok = json.load(urllib.request.urlopen(f"https://{host}/token?scope=repository:{repo}:pull", timeout=20))
+        req = urllib.request.Request(f"https://{host}/v2/{repo}/manifests/{ref}", method="HEAD", headers={
+            "Authorization": f"Bearer {tok.get('token', '')}",
+            "Accept": "application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,"
+                      "application/vnd.docker.distribution.manifest.v2+json"})
+        return urllib.request.urlopen(req, timeout=20).status == 200
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------------ local run records
+def _runs_file():
+    return os.path.join(STATE, "runs.json")
+
+
+def load_runs():
+    try:
+        return json.load(open(_runs_file()))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_run(run, rec):
+    runs = load_runs()
+    runs[run] = {**runs.get(run, {}), **rec}
+    os.makedirs(STATE, exist_ok=True)
+    with open(_runs_file(), "w") as fh:
+        json.dump(runs, fh, indent=1, sort_keys=True)
+
+
+def last_run():
+    runs = load_runs()
+    return max(runs, key=lambda r: runs[r].get("created", "")) if runs else None
+
+
+# ------------------------------------------------------------------ commands
+def cmd_check(a):
+    ok = True
+
+    def line(good, what, hint=""):
+        nonlocal ok
+        ok &= good
+        print(f"  {'ok  ' if good else 'MISS'} {what}" + (f"  -> {hint}" if hint and not good else ""))
+    local = os.environ.get("WORLDKIT_CLOUD_STORE_DIR")
+    line(bool(local) or os.path.isfile(os.path.join(CONF, "r2")),
+         f"storage: folder {local}" if local else "storage keys ~/.config/worldkit/r2", "see docs/gpu.md 'Cloud runs'")
+    line(os.path.isfile(os.path.join(CONF, "vast_key")), "Vast.ai key ~/.config/worldkit/vast_key",
+         "Vast console: Account -> API Keys")
+    rc = next((c for c in (os.path.join(tools_dir(), "rclone", "rclone"), shutil.which("rclone")) if c and os.path.isfile(c)), None)
+    line(bool(rc), "rclone", "bash scripts/cloud_setup.sh")
+    from worldkit import toolenv
+    line(bool(toolenv.python("vastai") or shutil.which("vastai")), "vastai CLI", "bash scripts/cloud_setup.sh")
+    if rc and (local or os.path.isfile(os.path.join(CONF, "r2"))):
+        st = Store(store_conf())
+        r = st.run("lsf", st.path(), "--max-depth", "1", capture=True, check=False)
+        line(r.returncode == 0, f"bucket {st.bucket} reachable", (r.stderr.strip().splitlines() or ["?"])[-1])
+    reg = a.registry or os.environ.get("WORLDKIT_REGISTRY")
+    if reg:
+        for t in ("render", "gen3d", "ai"):
+            tag = image_tag(t, reg)
+            pub = image_public(tag)
+            print(f"  {'ok  ' if pub else '--  '} image {tag}" + ("" if pub else
+                  f"  (not on the registry: docker/build.sh {t} --registry {reg} --push)"))
+    else:
+        line(False, "registry", "--registry ghcr.io/<user> or WORLDKIT_REGISTRY")
+    print("ready" if ok else "not ready: fix the MISS lines")
+    return 0 if ok else 1
+
+
+def do_sync(st, job_path, data_exclude, dry=False):
+    from worldkit import config
+    extra = ["--dry-run"] if dry else []
+    print(f"== engine data {config.DATA} -> {st.path(DATA_PREFIX)} (excluded: {', '.join(data_exclude) or 'none'})")
+    st.copy(config.DATA, st.path(DATA_PREFIX), excludes=SYNC_EXCLUDE + list(data_exclude), extra=extra)
+    if job_path:
+        m = json.load(open(job_path))
+        root_rel, items = input_plan(job_path)
+        dest = st.path("projects", m["name"], "inputs")
+        print(f"== {len(items)} input file(s) of {m['name']} (not in git) -> {dest}")
+        if items:
+            with tempfile.TemporaryDirectory() as tmp:
+                stage(items, tmp)
+                st.copy(tmp, dest, excludes=SYNC_EXCLUDE, extra=["--copy-links", *extra])
+        return root_rel, items
+    return ".", []
+
+
+def cmd_sync(a):
+    st = Store(store_conf())
+    do_sync(st, a.job, a.data_exclude if a.data_exclude is not None else DEFAULT_DATA_EXCLUDE, dry=a.dry_run)
+    return 0
+
+
+def cmd_launch(a):
+    conf = store_conf()
+    st = Store(conf)
+    docker = a.provider == "docker"
+    vast = None if docker else Vast(vast_key())
+    reg = a.registry or os.environ.get("WORLDKIT_REGISTRY") or ("" if a.image else
+                                                                die("--registry ghcr.io/<user> or WORLDKIT_REGISTRY"))
+    if a.resume:
+        run = a.resume
+        spec = json.loads(st.cat("runs", run, "run.json") or "null") or die(f"no run {run} in storage")
+        if st.exists("runs", run, "DONE"):
+            die(f"{run} already finished: python3 scripts/cloud.py fetch {run}")
+        image, job_local = spec["image"], load_runs().get(run, {}).get("job")
+        down_gb = spec.get("down_gb", 5.0)
+    else:
+        if not a.job:
+            die("launch needs JOB.json (or --resume RUN)")
+        job_path = os.path.abspath(a.job)
+        m = json.load(open(job_path))
+        eng, proj = repo_state(REPO), repo_state(job_path)
+        for r in (eng, proj):
+            if r["dirty"] and not a.allow_dirty:
+                die(f"{r['top']} has {len(r['dirty'])} uncommitted change(s) (they would not be in the run):\n    "
+                    + "\n    ".join(r["dirty"][:10]) + "\n  commit them, or --allow-dirty to run the last commit")
+        if eng["dir"] == proj["dir"]:
+            proj = {**proj, "dir": proj["dir"] + "-project"}
+        mode = "look" if a.look else "final" if a.final else "preview"
+        run = run_id(m["name"], mode)
+        job_args = MODES[mode] + ["--pack"] + a.job_args
+        image = a.image or image_tag(a.target, reg)
+        if not docker and not image_public(image):
+            die(f"image {image} is not public on the registry: docker/build.sh {a.target} --registry {reg} --push, "
+                "then make the package public")
+        print(f"== run {run}: {os.path.relpath(job_path)} {' '.join(job_args)}")
+        print(f"   engine  {eng['commit'][:12]} on {eng['branch']}   project {proj['commit'][:12]} on {proj['branch']}")
+        print(f"   image   {image}")
+        root_rel, items = (input_plan(job_path) if a.no_sync else
+                           do_sync(st, job_path, a.data_exclude if a.data_exclude is not None else DEFAULT_DATA_EXCLUDE,
+                                   dry=a.dry_run))
+        from worldkit import config
+        down_gb = 3.6 + du_gb([config.DATA]) + du_gb([s for s, _ in items])
+        spec = {"run": run, "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                "image": image, "mode": mode, "job": os.path.relpath(job_path, proj["top"]), "job_args": job_args,
+                "engine": {k: eng[k] for k in ("dir", "branch", "commit")},
+                "project": {k: proj[k] for k in ("dir", "branch", "commit")},
+                "data_prefix": DATA_PREFIX, "inputs_prefix": f"projects/{m['name']}/inputs", "inputs_root": root_rel,
+                "max_hours": a.max_hours, "down_gb": round(down_gb, 2)}
+        job_local = job_path
+        if not a.dry_run:
+            with tempfile.TemporaryDirectory() as tmp:
+                for side, r in (("engine", eng), ("project", proj)):
+                    git(r["top"], "bundle", "create", os.path.join(tmp, f"{side}.bundle"), r["branch"])
+                st.run("copy", tmp, st.path("runs", run, "code"))
+                with open(os.path.join(tmp, "boot.sh"), "w") as fh:     # the committed boot script, not the worktree
+                    fh.write(git(REPO, "show", f"{eng['commit']}:scripts/cloud_boot.sh") + "\n")
+                st.run("copyto", os.path.join(tmp, "boot.sh"), st.path("runs", run, "boot.sh"))
+            st.put_text(json.dumps(spec, indent=1), "runs", run, "run.json")
+
+    env = {**rclone_env(conf), "WK_RUN": run, "WK_BUCKET": conf["R2_BUCKET"]}
+    if a.keep:
+        env["WK_KEEP"] = "1"
+    if docker:
+        return launch_docker(a, run, spec, image, env, conf, job_local)
+    hours = a.hours or 1.0
+    query = vast_query(a.gpu, a.min_vram, a.disk, a.datacenter, a.query or "")
+    offers = vast.offers(query, a.interruptible) or []
+    if not offers:
+        die(f"no offer matches: {query}")
+    ranked = rank(offers, hours, down_gb, a.up_gb, a.disk, a.interruptible)
+    print(f"== offers for: {query}   (estimate for {hours:g} h, {down_gb:.1f} GB in, {a.up_gb:g} GB out)")
+    print("   id          gpu              $/h     est $   rel    down Mb/s  $/GB in  where")
+    for o in ranked[:8]:
+        print(f"   {o.get('id'):<11} {str(o.get('gpu_name'))[:16]:<16} {float(o.get('dph_total') or 0):<7.3f} "
+              f"{estimate(o, hours, down_gb, a.up_gb, a.disk, a.interruptible):<7.2f} "
+              f"{float(o.get('reliability2') or o.get('reliability') or 0):<6.3f} {float(o.get('inet_down') or 0):<10.0f} "
+              f"{float(o.get('inet_down_cost') or 0):<8.4f} {o.get('geolocation', '')}")
+    best = ranked[0]
+    bid = None
+    if a.interruptible:
+        bid = round(float(best.get("min_bid") or best.get("dph_total") or 0) * (1 + a.bid_margin), 4)
+    print(f"== rent {best.get('id')} ({best.get('gpu_name')}, {'bid $%.3f/h, interruptible' % bid if bid else '$%.3f/h' % float(best.get('dph_total') or 0)}), "
+          f"{a.disk:g} GB disk, at most {a.max_hours:g} h")
+    if a.dry_run:
+        print("dry run: nothing uploaded, nothing rented")
+        return 0
+    if not a.yes and input("   rent it? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("not rented (the run's code and spec stay in storage: launch --resume " + run + ")")
+        return 1
+    res = vast.create(best["id"], image, a.disk, env_arg(env), onstart_cmd(), run, bid)
+    iid = res.get("new_contract") if isinstance(res, dict) else None
+    if not iid:
+        die(f"Vast did not create the instance: {res}", 1)
+    save_run(run, {"provider": "vast", "instance": iid, "job": job_local, "image": image, "created": spec.get("created"),
+                   "offer": {k: best.get(k) for k in ("id", "gpu_name", "dph_total", "geolocation")}, "bid": bid})
+    print(f"== instance {iid} starting. Follow it:  python3 scripts/cloud.py status {run}")
+    return 0
+
+
+def launch_docker(a, run, spec, image, env, conf, job_local):
+    """The boot in a local container: same image, same storage layout; the boot runs in the foreground of the
+    container (no onstart service), which is removed when it ends."""
+    name = "wk-" + run
+    cmd = ["docker", "run", "-d", "--rm", "--name", name]
+    if shutil.which("nvidia-smi") and subprocess.run(["nvidia-smi"], capture_output=True).returncode == 0:
+        cmd += ["--gpus", "all"]
+    if conf.get("LOCAL_DIR"):
+        cmd += ["-v", f"{conf['LOCAL_DIR']}:{conf['LOCAL_DIR']}"]
+    for k, v in env.items():
+        cmd += ["-e", f"{k}={v}"]
+    cmd += [image, "bash", "-c", 'rclone copyto "wk:$WK_BUCKET/runs/$WK_RUN/boot.sh" /root/wk_boot.sh '
+                                 '&& bash /root/wk_boot.sh']
+    print(f"== docker run {image} as {name}" + (" (dry run)" if a.dry_run else ""))
+    if a.dry_run:
+        return 0
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"docker run failed: {r.stderr.strip()[-400:]}", 1)
+    save_run(run, {"provider": "docker", "instance": name, "job": job_local, "image": image,
+                   "created": spec.get("created")})
+    print(f"== container {name} started. Follow it:  python3 scripts/cloud.py status {run}")
+    return 0
+
+
+def _docker_state(name):
+    r = subprocess.run(["docker", "inspect", "-f", "{{.State.Status}}", name], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _destroy(rec):
+    if rec.get("provider") == "docker":
+        subprocess.run(["docker", "rm", "-f", rec["instance"]], capture_output=True)
+    else:
+        Vast(vast_key()).destroy(rec["instance"])
+
+
+def _vast_state(vast, iid):
+    try:
+        i = vast.show(iid) or {}
+    except SystemExit:
+        return None
+    return i
+
+
+def cmd_status(a):
+    st = Store(store_conf())
+    run = a.run or last_run() or die("no run: give RUN")
+    rec = load_runs().get(run, {})
+    s = json.loads(st.cat("runs", run, "status.json") or "null")
+    done = "DONE" if st.exists("runs", run, "DONE") else "FAILED" if st.exists("runs", run, "FAILED") else None
+    print(f"run {run}: " + (f"{s['phase']} at {s['time']}, {s['frames']} frame(s); {s['detail']}" if s else
+                            "no status yet (the machine is starting or pulling the image)") + (f"  [{done}]" if done else ""))
+    if rec.get("provider") == "docker":
+        print(f"container {rec['instance']}: {_docker_state(rec['instance']) or 'gone'}")
+    elif rec.get("instance") and os.path.isfile(os.path.join(CONF, "vast_key")):
+        vast = Vast(vast_key())
+        i = _vast_state(vast, rec["instance"])
+        if i:
+            up_h = (time.time() - float(i.get("start_date") or time.time())) / 3600
+            print(f"instance {rec['instance']}: {i.get('actual_status')} ({i.get('status_msg') or ''})".rstrip()
+                  + f", ${float(i.get('dph_total') or 0):.3f}/h, up {up_h:.2f} h (~${up_h * float(i.get('dph_total') or 0):.2f})")
+            if done and not a.no_destroy:
+                print(f"run finished but instance {rec['instance']} still exists: destroying it")
+                vast.destroy(rec["instance"])
+        else:
+            print(f"instance {rec['instance']}: gone")
+    return 0
+
+
+def cmd_logs(a):
+    st = Store(store_conf())
+    run = a.run or last_run() or die("no run: give RUN")
+    txt = st.cat("runs", run, "job.log" if a.job_log else "boot.log")
+    print(txt if txt is not None else "(no log in storage yet)")
+    return 0
+
+
+def cmd_fetch(a):
+    st = Store(store_conf())
+    run = a.run or last_run() or die("no run: give RUN")
+    if not (st.exists("runs", run, "DONE") or st.exists("runs", run, "FAILED")) and not a.partial:
+        die(f"{run} is still running (cloud.py status {run}); --partial fetches what is there now")
+    spec = json.loads(st.cat("runs", run, "run.json") or "null") or die(f"no run {run} in storage")
+    job = a.job or load_runs().get(run, {}).get("job") or die("which local manifest? --job JOB.json")
+    dest = os.path.join(STATE, run)
+    os.makedirs(dest, exist_ok=True)
+    st.run("copy", st.path("runs", run, "out"), dest, "--include", "*_results.tar", "--transfers", "8", "-P",
+           "--stats-one-line")
+    st.run("copy", st.path("runs", run), dest, "--include", "*.log", "--include", "status.json", "--max-depth", "1")
+    tars = [os.path.join(d, f) for d, _, fs in os.walk(dest) for f in fs if f.endswith("_results.tar")]
+    if not tars:
+        print(f"no results archive yet; the raw outputs are in {st.path('runs', run, 'out')}")
+        return 1
+    for t in sorted(tars):
+        print(f"== import {os.path.relpath(t)}")
+        r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "results.py"), "import", t, "--job", job])
+        if r.returncode != 0:
+            die(f"results.py import failed for {t}: the archive stays in {dest}", 1)
+    rec = load_runs().get(run, {})
+    if rec.get("provider") == "docker":
+        if _docker_state(rec["instance"]):
+            _destroy(rec)
+    elif rec.get("instance") and os.path.isfile(os.path.join(CONF, "vast_key")):
+        vast = Vast(vast_key())
+        if _vast_state(vast, rec["instance"]):
+            vast.destroy(rec["instance"])
+            print(f"instance {rec['instance']} destroyed")
+    if not a.keep_remote and not a.partial:
+        st.run("purge", st.path("runs", run))
+        print(f"storage cleaned: runs/{run} (logs kept in {dest})")
+    save_run(run, {"fetched": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                   "mode": spec.get("mode")})
+    return 0
+
+
+def cmd_stop(a):
+    rec = load_runs().get(a.run) or die(f"unknown run {a.run} (cloud.py list)")
+    if not a.yes and input(f"destroy instance {rec['instance']} of {a.run}? [y/N] ").strip().lower() not in ("y", "yes"):
+        return 1
+    _destroy(rec)
+    print(f"{rec['instance']} destroyed")
+    print(f"outputs so far stay in storage: cloud.py fetch {a.run} --partial, or launch --resume {a.run}")
+    return 0
+
+
+def cmd_list(a):
+    runs = load_runs()
+    for r in sorted(runs, key=lambda r: runs[r].get("created", "")):
+        x = runs[r]
+        print(f"  {r:<40} instance {x.get('instance')}  {(x.get('offer') or {}).get('gpu_name', '')}"
+              + (f"  fetched {x['fetched']}" if x.get("fetched") else ""))
+    if os.path.isfile(os.path.join(CONF, "vast_key")):
+        live = Vast(vast_key()).instances() or []
+        print(f"live instances on the account: {len(live)}")
+        for i in live:
+            print(f"  {i.get('id')} {i.get('label') or ''} {i.get('gpu_name')} {i.get('actual_status')} "
+                  f"${float(i.get('dph_total') or 0):.3f}/h")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("check")
+    c.add_argument("--registry")
+    s = sub.add_parser("sync")
+    s.add_argument("job", nargs="?")
+    s.add_argument("--data-exclude", action="append")
+    s.add_argument("--dry-run", action="store_true")
+    la = sub.add_parser("launch")
+    la.add_argument("job", nargs="?")
+    m = la.add_mutually_exclusive_group()
+    m.add_argument("--preview", action="store_true", help="(default)")
+    m.add_argument("--look", action="store_true")
+    m.add_argument("--final", action="store_true")
+    la.add_argument("--resume", metavar="RUN")
+    la.add_argument("--provider", default="vast", choices=("vast", "docker"),
+                    help="vast (rent a GPU) or docker (this machine, same image and boot)")
+    la.add_argument("--target", default="render", choices=("render", "gen3d", "ai"), help="image target")
+    la.add_argument("--image", help="explicit image tag (default: the target's tag for the current setup)")
+    la.add_argument("--registry")
+    la.add_argument("--gpu", default="RTX_4090", help="GPU name(s), comma-separated (Vast names: RTX_4090,L40S)")
+    la.add_argument("--min-vram", type=float, help="GB")
+    la.add_argument("--disk", type=float, default=80.0, help="GB of disk (default 80)")
+    la.add_argument("--datacenter", action="store_true", help="datacenter hosts only (safer for keys, pricier)")
+    la.add_argument("--query", help="extra Vast search filters, e.g. 'geolocation in [FR,DE,NL]'")
+    la.add_argument("--hours", type=float, help="expected run time, for the cost estimate (default 1)")
+    la.add_argument("--max-hours", type=float, default=12.0, help="time cap on the machine (default 12)")
+    la.add_argument("--up-gb", type=float, default=3.0, help="GB of results, for the cost estimate")
+    la.add_argument("--interruptible", action="store_true", help="bid instance: cheaper, may pause; resumes")
+    la.add_argument("--bid-margin", type=float, default=0.1, help="bid above the minimum (default +10%%)")
+    la.add_argument("--data-exclude", action="append")
+    la.add_argument("--no-sync", action="store_true", help="skip the data/inputs upload (nothing changed)")
+    la.add_argument("--allow-dirty", action="store_true")
+    la.add_argument("--keep", action="store_true", help="do not self-destroy at the end (debugging)")
+    la.add_argument("--dry-run", action="store_true", help="plan and offers only: no upload, no rental")
+    la.add_argument("-y", "--yes", action="store_true")
+    la.add_argument("job_args", nargs=argparse.REMAINDER, help="after --: more job.py arguments (--only E,F ...)")
+    for name in ("status", "logs", "fetch"):
+        p = sub.add_parser(name)
+        p.add_argument("run", nargs="?")
+        if name == "status":
+            p.add_argument("--no-destroy", action="store_true")
+        if name == "logs":
+            p.add_argument("--job", dest="job_log", action="store_true")
+        if name == "fetch":
+            p.add_argument("--job", help="local manifest (default: the one it was launched with)")
+            p.add_argument("--partial", action="store_true")
+            p.add_argument("--keep-remote", action="store_true")
+    p = sub.add_parser("stop")
+    p.add_argument("run")
+    p.add_argument("-y", "--yes", action="store_true")
+    sub.add_parser("list")
+    a = ap.parse_args(argv)
+    if getattr(a, "job_args", None) and a.job_args[:1] == ["--"]:
+        a.job_args = a.job_args[1:]
+    return {"check": cmd_check, "sync": cmd_sync, "launch": cmd_launch, "status": cmd_status, "logs": cmd_logs,
+            "fetch": cmd_fetch, "stop": cmd_stop, "list": cmd_list}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
