@@ -68,6 +68,10 @@ MODES = {"preview": ["--preview"], "look": ["--look"], "final": []}
 DEFAULT_QUERY = "num_gpus=1 verified=true rentable=true reliability>0.99 inet_down>=500 cuda_max_good>=12.4"
 
 
+class CloudError(Exception):
+    """A storage or Vast call failed (often: no network). The guard waits and retries; other commands stop."""
+
+
 def die(msg, code=2):
     print(f"cloud: {msg}", file=sys.stderr)
     sys.exit(code)
@@ -169,7 +173,7 @@ class Store:
         cmd = [self.bin, *args]
         r = subprocess.run(cmd, env=self.env, text=True, capture_output=capture)
         if check and r.returncode != 0:
-            die(f"rclone {' '.join(args[:2])} failed" + (f": {r.stderr.strip()[-400:]}" if capture else ""), 1)
+            raise CloudError(f"rclone {' '.join(args[:2])} failed" + (f": {r.stderr.strip()[-400:]}" if capture else ""))
         return r
 
     def copy(self, src, dst, excludes=(), extra=()):
@@ -178,13 +182,24 @@ class Store:
             args += ["--exclude", e]
         return self.run(*args, *extra)
 
+    def _read(self, verb, *parts):
+        """stdout; "" when the object is missing (R2 answers 0 with nothing; a folder store exits 3/4); CloudError
+        when the store cannot be reached: "missing" and "no network" must never be confused (the guard would
+        take a working machine for a dead one)."""
+        r = self.run(verb, self.path(*parts), "--retries", "2", "--low-level-retries", "3", "--contimeout", "15s",
+                     "--timeout", "60s", capture=True, check=False)
+        if r.returncode == 0:
+            return r.stdout
+        if r.returncode in (3, 4):
+            return ""
+        raise CloudError(f"storage unreachable ({verb}): {(r.stderr.strip().splitlines() or ['?'])[-1][-200:]}")
+
     def cat(self, *parts):
-        r = self.run("cat", self.path(*parts), capture=True, check=False)
-        return r.stdout if r.returncode == 0 else None
+        out = self._read("cat", *parts)
+        return out if out else None
 
     def exists(self, *parts):
-        r = self.run("lsf", self.path(*parts), capture=True, check=False)
-        return r.returncode == 0 and bool(r.stdout.strip())
+        return bool(self._read("lsf", *parts).strip())
 
     def put_text(self, text, *parts):
         with tempfile.NamedTemporaryFile("w", delete=False, suffix=".tmp") as fh:
@@ -203,13 +218,13 @@ class Vast:
         cmd = [self.bin, *args, "--api-key", self.key] + (["--raw"] if raw else [])
         r = subprocess.run(cmd, text=True, capture_output=True)
         if r.returncode != 0:
-            die(f"vastai {' '.join(args[:2])} failed: {(r.stderr or r.stdout).strip()[-400:]}", 1)
+            raise CloudError(f"vastai {' '.join(args[:2])} failed: {(r.stderr or r.stdout).strip()[-400:]}")
         if not raw:
             return r.stdout
         try:
             return json.loads(r.stdout)
         except json.JSONDecodeError:
-            die(f"vastai {' '.join(args[:2])}: unexpected output {r.stdout.strip()[:300]!r}", 1)
+            raise CloudError(f"vastai {' '.join(args[:2])}: unexpected output {r.stdout.strip()[:300]!r}")
 
     def offers(self, query, interruptible=False):
         return self.run("search", "offers", query, "-o", "dph", *(["--type", "bid"] if interruptible else []))
@@ -738,8 +753,15 @@ def machine_state(rec):
     if rec.get("provider") == "docker":
         st = _docker_state(rec["instance"])
         return None if st in (None, "removing", "dead") else st
-    i = _vast_state(Vast(vast_key()), rec["instance"])
-    return (i.get("actual_status") or i.get("cur_state") or "unknown") if i else None
+    return vast_state_in(Vast(vast_key()).instances(), rec["instance"])     # CloudError when Vast is unreachable
+
+
+def vast_state_in(instances, iid):
+    """State of instance `iid` in a successful `show instances` answer; None = not on the account any more."""
+    for i in instances or []:
+        if str(i.get("id")) == str(iid):
+            return i.get("actual_status") or i.get("cur_state") or "unknown"
+    return None
 
 
 def _bill_text(b):
@@ -759,11 +781,11 @@ def conclude(run, st, reason=None):
 
 
 def _vast_state(vast, iid):
-    try:
-        i = vast.show(iid) or {}
-    except SystemExit:
-        return None
-    return i
+    """The instance's record, or None when it is gone (CloudError when Vast cannot be reached)."""
+    for i in vast.instances() or []:
+        if str(i.get("id")) == str(iid):
+            return i
+    return None
 
 
 def cmd_status(a):
@@ -821,14 +843,22 @@ def cmd_watch(a):
         while todo:
             for r in list(todo):
                 rec = load_runs().get(r, {})
-                status = json.loads(st.cat("runs", r, "status.json") or "null")
-                fin = "DONE" if st.exists("runs", r, "DONE") else "FAILED" if st.exists("runs", r, "FAILED") else None
-                state = machine_state(rec)
-                action, why = watch_decision(rec, status, fin, state, time.time(), a.boot_min, a.stale_min)
                 stamp = time.strftime("%H:%M:%S")
+                try:
+                    status = json.loads(st.cat("runs", r, "status.json") or "null")
+                    fin = "DONE" if st.exists("runs", r, "DONE") else "FAILED" if st.exists("runs", r, "FAILED") else None
+                    state = machine_state(rec)
+                except CloudError as e:                        # no network here: decide nothing, check again later
+                    print(f"[{stamp}] {r}: cannot check ({e}); retrying", flush=True)
+                    continue
+                action, why = watch_decision(rec, status, fin, state, time.time(), a.boot_min, a.stale_min)
                 if action == "destroy":
                     print(f"[{stamp}] {r}: DESTROY - {why}", flush=True)
-                    _destroy(rec)
+                    try:
+                        _destroy(rec)
+                    except CloudError as e:
+                        print(f"[{stamp}] {r}: destroy failed ({e}); retrying", flush=True)
+                        continue
                     b = conclude(r, st, why)["bill"]
                     print(f"[{stamp}] {r}: destroyed; {_bill_text(b)}", flush=True)
                     todo.remove(r)
@@ -1000,6 +1030,13 @@ def main(argv=None):
     argv = argv[:argv.index("--")] if "--" in argv else argv
     a = ap.parse_args(argv)
     a.job_args = extra
+    try:
+        return _dispatch(a)
+    except CloudError as e:
+        die(str(e), 1)
+
+
+def _dispatch(a):
     return {"keys": cmd_keys, "check": cmd_check, "sync": cmd_sync, "launch": cmd_launch, "status": cmd_status, "logs": cmd_logs,
             "fetch": cmd_fetch, "stop": cmd_stop, "list": cmd_list, "watch": cmd_watch}[a.cmd](a)
 

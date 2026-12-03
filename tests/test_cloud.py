@@ -252,3 +252,51 @@ def test_download_size_follows_links_and_skips_excluded(tmp_path):
     (data / "hf" / "model.bin").write_bytes(b"y" * 5000)           # excluded from the upload
     assert C.du_gb([str(data)], ["hf/**"]) == pytest.approx(1000 / 1e9)
     assert C.du_gb([str(data)]) == pytest.approx(6000 / 1e9)
+
+
+class _R:
+    def __init__(self, rc, out="", err=""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+
+
+def test_missing_object_is_not_an_unreachable_store(monkeypatch):
+    """Measured on R2 (2026-12-03): a missing object answers rc 0 with nothing; no network answers rc 5. A guard that
+    read "no network" as "missing" would destroy a working machine (no heartbeat) or drop a live one."""
+    st = C.Store.__new__(C.Store)
+    st.bucket = "b"
+    for rc, out, want in ((0, "x\n", "x\n"), (0, "", None), (3, "", None), (4, "", None)):
+        monkeypatch.setattr(st, "run", lambda *a, rc=rc, out=out, **k: _R(rc, out))
+        assert st.cat("runs", "r", "status.json") == want
+    monkeypatch.setattr(st, "run", lambda *a, **k: _R(5, "", "dial tcp: i/o timeout"))
+    with pytest.raises(C.CloudError):
+        st.cat("runs", "r", "status.json")
+    with pytest.raises(C.CloudError):
+        st.exists("runs", "r", "DONE")
+
+
+def test_gone_means_absent_from_a_successful_instance_list():
+    assert C.vast_state_in([{"id": 7, "actual_status": "running"}], "7") == "running"
+    assert C.vast_state_in([{"id": 8, "actual_status": "running"}], 7) is None
+    assert C.vast_state_in([], 7) is None
+
+
+def test_watch_does_nothing_while_offline(monkeypatch, tmp_path):
+    monkeypatch.setattr(C, "STATE", str(tmp_path))
+    C.save_run("r1", {"provider": "vast", "instance": 7, "rented": "2026-12-03T10:00:00+00:00", "max_hours": 12,
+                      "ended": None, "pricing": {"price": 0.4}})
+
+    class Offline:
+        def __init__(self, *a):
+            pass
+
+        def cat(self, *a):
+            raise C.CloudError("storage unreachable")
+
+        exists = cat
+    destroyed = []
+    monkeypatch.setattr(C, "Store", Offline)
+    monkeypatch.setattr(C, "store_conf", lambda: {})
+    monkeypatch.setattr(C, "_destroy", lambda rec: destroyed.append(rec))
+    monkeypatch.setattr(C, "machine_state", lambda rec: (_ for _ in ()).throw(C.CloudError("vast unreachable")))
+    C.main(["watch", "r1", "--once"])
+    assert destroyed == [] and not C.load_runs()["r1"]["ended"]          # still watched, nothing decided
