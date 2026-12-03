@@ -6,6 +6,7 @@ earlier targets' tags (render) as they are.
 
     python3 docker/tag.py render           # -> render-<12 hex>
     python3 docker/tag.py gen3d --files    # the files hashed, one per line
+    python3 docker/tag.py gen3d --parent   # -> render render-<12 hex> (the stage it builds FROM, and its tag)
 """
 import hashlib
 import os
@@ -91,5 +92,11 @@ def tag(target, dockerfile=DOCKERFILE, root=ROOT):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
+    if "--parent" in sys.argv:                    # the stage this target builds FROM (empty for an external image)
+        _, st = stages(open(DOCKERFILE).read())
+        chain(st, sys.argv[1])
+        par = st[sys.argv[1]][0]
+        print(f"{par} {tag(par)[0]}" if par in st else "")
+        sys.exit(0)
     t, fl = tag(sys.argv[1])
     print("\n".join(fl) if "--files" in sys.argv else t)

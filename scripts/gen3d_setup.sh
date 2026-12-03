@@ -1,25 +1,34 @@
 #!/bin/bash
 # One-time setup of open-source image-to-3D on a CUDA GPU machine (Lightning Studio, L4/T4/A100...):
-#   bash scripts/gen3d_setup.sh            (~15-25 min; ~12 GB of disk)
+#   bash scripts/gen3d_setup.sh            (~5-10 min, downloads only; ~8 GB of disk)
 #
 # Installs Microsoft TRELLIS (MIT licence, https://github.com/microsoft/TRELLIS) in its own conda env "gen3d"
-# (Python 3.10, PyTorch 2.4 + CUDA 12.1, its own nvcc), separate from Blender and from the Studio's env.
+# (Python 3.10, PyTorch 2.4 + CUDA 12.1), separate from Blender and from the Studio's env. Nothing is compiled: the
+# recipe of TRELLIS's own Hugging Face demo (microsoft/TRELLIS Space, pinned below) - prebuilt wheels for xformers,
+# spconv, and the two rasterisers it ships (mip-splatting diff_gaussian_rasterization, nvdiffrast; checksummed).
+# kaolin and diffoctreerast are not installed: image/text -> mesh + Gaussians and the GLB export run without them
+# (the demo does). Licences as before: nvdiffrast and the rasteriser are non-commercial, used only by the
+# textured export (scripts/gen3d.py gates it).
 # The model weights (JeffreyXiang/TRELLIS-image-large, MIT) download on first use (~4 GB).
 # Then: scripts/gen3d.sh IMAGES_DIR OUT_DIR   (see scripts/gen3d.py)
 set -eo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLS="${WORLDKIT_TOOLS:-$REPO/tools}"
 TRELLIS="$TOOLS/TRELLIS"
-TRELLIS_REV="${TRELLIS_REV:-main}"
+TRELLIS_REV="${TRELLIS_REV:-193e0502b5cb3eb5997ec457d5340e95d09b158e}"   # main on 2026-10-27
+# the demo's prebuilt wheels: Space microsoft/TRELLIS at a fixed commit, each checked against its SHA-256
+SPACE="https://huggingface.co/spaces/microsoft/TRELLIS/resolve/e9f217fddcd570861645dcc67214d165dc73dd2c/wheels"
+WHEELS=(
+  "diff_gaussian_rasterization-0.0.0-cp310-cp310-linux_x86_64.whl bd33150078ce0aab90b5628df0c0b6d5792671422cefe5ee2ceb36ff003239d0"
+  "nvdiffrast-0.3.3-cp310-cp310-linux_x86_64.whl 026b3031cc647d279b5beb0a3ec2bfe992666d85f66431662d8f26be2b6894f9"
+)
 mkdir -p "$TOOLS"
 # shellcheck source=lib/pyenv.sh
 source "$REPO/scripts/lib/pyenv.sh"
 say() { echo -e "\n== $*"; }
 
 if [ "${WORLDKIT_PREFETCH:-0}" = 1 ]; then
-  # install on a CPU machine: compile the CUDA extensions for the usual cloud cards (T4, A10G/L4, A100, H100)
-  export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-7.5;8.0;8.6;8.9;9.0}"
-  echo "gen3d_setup: prefetch mode (no GPU needed), CUDA archs $TORCH_CUDA_ARCH_LIST"
+  echo "gen3d_setup: prefetch mode (no GPU needed: every CUDA part comes prebuilt)"
 else
   command -v nvidia-smi >/dev/null || { echo "gen3d_setup: no NVIDIA GPU here (run it on the GPU machine, or WORLDKIT_PREFETCH=1 to install anyway)"; exit 1; }
   nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
@@ -31,29 +40,38 @@ say "conda env gen3d (python 3.10)"
 wk_conda_create gen3d 3.10
 conda activate gen3d
 
-say "CUDA 12.1 toolkit (nvcc for TRELLIS's extensions) + PyTorch 2.4.0 cu121"
-conda install -y --override-channels -c "nvidia/label/cuda-12.1.0" -c conda-forge cuda-toolkit
+say "PyTorch 2.4.0 + CUDA 12.1"
 pip install torch==2.4.0 torchvision==0.19.0 --index-url https://download.pytorch.org/whl/cu121
-export CUDA_HOME="$CONDA_PREFIX"
-export PATH="$CUDA_HOME/bin:$PATH"
-nvcc --version | tail -1
 
 if [ ! -d "$TRELLIS/.git" ]; then
-  say "cloning TRELLIS ($TRELLIS_REV)"
-  git clone --recurse-submodules https://github.com/microsoft/TRELLIS.git "$TRELLIS"
+  say "cloning TRELLIS"
+  git clone https://github.com/microsoft/TRELLIS.git "$TRELLIS"
 fi
 cd "$TRELLIS"
-git fetch -q origin && git checkout -q "$TRELLIS_REV" && git submodule update --init --recursive -q
+git fetch -q origin && git checkout -q "$TRELLIS_REV"
+echo "TRELLIS $(git rev-parse --short=12 HEAD)"
 
-say "TRELLIS dependencies and CUDA extensions (this is the long part)"
-# --basic: python deps; xformers attention; spconv; kaolin; nvdiffrast + diffoctreerast + mip-splatting rasterisers
-. ./setup.sh --basic --xformers --diffoctreerast --spconv --mipgaussian --kaolin --nvdiffrast
-pip install rembg onnxruntime-gpu >/dev/null 2>&1 || true      # background removal for photos with backgrounds
+say "TRELLIS dependencies (its setup.sh --basic --xformers --spconv for torch 2.4 / cu121, prebuilt)"
+pip install pillow imageio imageio-ffmpeg tqdm easydict opencv-python-headless scipy ninja rembg onnxruntime trimesh \
+  open3d xatlas pyvista pymeshfix igraph transformers
+pip install git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
+pip install xformers==0.0.27.post2 --index-url https://download.pytorch.org/whl/cu121
+pip install spconv-cu120
+pip install onnxruntime-gpu >/dev/null 2>&1 || true            # rembg on the GPU when the wheel fits
+
+say "rasterisers: the demo's prebuilt wheels (SHA-256 checked)"
+WD="$(mktemp -d)"
+for w in "${WHEELS[@]}"; do
+  f="${w%% *}"; sum="${w##* }"
+  curl -fsSL --retry 5 -o "$WD/$f" "$SPACE/$f"
+  echo "$sum  $WD/$f" | sha256sum -c --quiet - || { echo "gen3d_setup: $f does not match its pinned SHA-256"; exit 1; }
+  pip install --no-deps "$WD/$f"
+done
+rm -rf "$WD"
 
 say "system libraries the wheels expect (open3d: libusb, GL, OpenMP), from conda-forge when the machine lacks them"
 env_fix_libs gen3d open3d
 conda deactivate && conda activate gen3d                        # picks up the LD_LIBRARY_PATH hook
-export CUDA_HOME="$CONDA_PREFIX"
 
 say "smoke test (imports only)"
 ATTN_BACKEND=xformers SPCONV_ALGO=native python -c "

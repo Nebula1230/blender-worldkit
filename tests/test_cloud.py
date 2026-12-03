@@ -513,3 +513,22 @@ def test_boot_emails_the_result_before_destroying(tmp_path, monkeypatch):
     assert "Result:   FAILED" in m and "could not fetch the run" in m and "exit 2" in m
     assert "fetch r1" in m and "compute" in m
     assert calls.count("DELETE") == 1                                     # and then it destroyed itself
+
+
+def test_tag_parent_names_the_stage_built_from():
+    tagpy = os.path.join(ROOT, "docker", "tag.py")
+    run = lambda t: subprocess.run([sys.executable, tagpy, t, "--parent"], capture_output=True, text=True).stdout.split()
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("tagmod", tagpy)
+    tagmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tagmod)
+    assert run("gen3d") == ["render", tagmod.tag("render")[0]]                # gen3d builds on the render image
+    assert run("ai") == ["gen3d", tagmod.tag("gen3d")[0]]
+
+
+def test_smoke_script_covers_every_target():
+    text = open(os.path.join(ROOT, "docker", "smoke.sh")).read()
+    subprocess.run(["bash", "-n", os.path.join(ROOT, "docker", "smoke.sh")], check=True)
+    stages = re.findall(r"^FROM \S+ AS (\w+)", open(os.path.join(ROOT, "docker", "Dockerfile")).read(), re.M)
+    for t in [s for s in stages if s != "base"]:
+        assert re.search(rf"^\s*{t}\)", text, re.M), f"docker/smoke.sh has no check for target {t}"

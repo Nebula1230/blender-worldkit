@@ -27,9 +27,24 @@ NAME="worldkit-env"; [[ -n "$REG" ]] && NAME="$REG/worldkit-env"
 TAG="$NAME:$TT"
 [[ $PRINT == 1 ]] && { echo "$TAG"; exit 0; }
 [[ $PUSH == 1 && -z "$REG" ]] && { echo "--push needs --registry or WORLDKIT_REGISTRY"; exit 2; }
+# Build on the published parent image when there is one (gen3d on render-<tag>, ai on gen3d-<tag>): the layers
+# they share are then the registry's own, uploaded and pulled once, instead of a local rebuild of the parent stage
+# with new digests.
+BASE=()
+read -r PSTAGE PTAG <<< "$(python3 "$REPO/docker/tag.py" "$TARGET" --parent)"
+if [[ -n "${PSTAGE:-}" && -n "$REG" ]]; then
+  if docker manifest inspect "$REG/worldkit-env:$PTAG" >/dev/null 2>&1; then
+    BASE=(--build-context "$PSTAGE=docker-image://$REG/worldkit-env:$PTAG")
+    echo "== on the published $PSTAGE: $REG/worldkit-env:$PTAG"
+  elif [[ "$PSTAGE" =~ ^(render|gen3d|ai)$ ]]; then
+    echo "== $PSTAGE $PTAG is not published: built here too (docker/build.sh $PSTAGE --registry $REG --push first to share it)"
+  fi
+fi
 echo "== building $TAG"
-docker build -f docker/Dockerfile --target "$TARGET" -t "$TAG" -t "$NAME:$TARGET-latest" .
-docker run --rm "$TAG" bash -c 'blender --version | head -1; ls "$WORLDKIT_TOOLS"; du -sh "$WORLDKIT_TOOLS" "$WORLDKIT_DATA"'
+docker buildx build --load -f docker/Dockerfile --target "$TARGET" "${BASE[@]}" -t "$TAG" -t "$NAME:$TARGET-latest" .
+GPUS=()
+nvidia-smi -L >/dev/null 2>&1 && GPUS=(--gpus all)
+docker run --rm "${GPUS[@]}" -v "$REPO/docker/smoke.sh:/smoke.sh:ro" "$TAG" bash /smoke.sh "$TARGET"
 if [[ $PUSH == 1 ]]; then
   docker push "$TAG"
   docker push "$NAME:$TARGET-latest"
