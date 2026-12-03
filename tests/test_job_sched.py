@@ -112,3 +112,12 @@ def test_learned_values_reach_the_shot():
 def test_learned_build_ram_is_used_before_any_build(tmp_path):
     sid, _, cmd = _shot(tmp_path, "N")
     assert job.build_peak_gb(cmd[cmd.index("--out") + 1], {"build_ram_gb": 4.5}) == 4.5
+
+
+def test_renders_first_build_watchdog():
+    pending = ["C", "E"]
+    assert job.build_to_stop(pending, low=True, starved=False, now=10.0, last_stop=9.0) == "E"      # RAM floor
+    assert job.build_to_stop(pending, low=False, starved=True, now=100.0, last_stop=0.0) == "E"     # render waits
+    assert job.build_to_stop(pending, low=False, starved=True, now=30.0, last_stop=0.0) is None     # once a minute
+    assert job.build_to_stop(pending, low=False, starved=False, now=100.0, last_stop=0.0) is None
+    assert job.build_to_stop([], low=True, starved=True, now=100.0, last_stop=0.0) is None

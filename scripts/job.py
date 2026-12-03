@@ -365,6 +365,16 @@ def _mem_available_gb():
     return 0.0
 
 
+def build_to_stop(pending, low, starved, now, last_stop, hold=60.0):
+    """The background build to stop (the newest), or None: free RAM under the floor (`low`), or a render waiting for
+    RAM (`starved`: renders first, the GPU is what is paid for) at most once per `hold` seconds."""
+    if not pending:
+        return None
+    if low or (starved and now - last_stop > hold):
+        return pending[-1]
+    return None
+
+
 def shot_environment(shot, base_env):
     """A shot's own environment on top of the job's: the noise rung it needed last run (job.json noise_rung, written
     by results.py learn), so its workers start clean instead of climbing the ladder again."""
@@ -597,6 +607,27 @@ def main():
     def out_of(cmd):
         return cmd[cmd.index("--out") + 1]
 
+    ram_state = {"blocked": False, "last_stop": 0.0}         # renders first: a render waiting for RAM stops a build
+
+    def render_headroom_gb():
+        """RAM one more render worker needs (renders come first: the GPU is what is paid for): the biggest per-render
+        RAM of the running shots and of the built shots waiting, else WORLDKIT_RENDER_RAM_GB (8; a preview worker
+        measured 7.7 GB, 2026-12-03)."""
+        try:
+            run_, queue_ = list(running), list(queue)
+        except NameError:                                    # one shot at a time (no elastic loop): no renders known
+            run_, queue_ = [], []
+        vals = [r["ram"] / 1024.0 for r in run_ if r.get("ram")]
+        for i in queue_:
+            sid_, _, c_ = cmds[i]
+            if os.path.exists(os.path.join(out_of(c_), "scene.json")) and sid_ not in pending:
+                try:
+                    vals.append(gpuplan.shot_info(sid_, shot_def.get(sid_, {}), out_of(c_), mode == "look")["ram_mb"]
+                                / 1024.0)
+                except Exception:                            # noqa: BLE001
+                    pass
+        return max(vals) if vals else float(os.environ.get("WORLDKIT_RENDER_RAM_GB", "8"))
+
     def start_build(i):
         if not prebuild or i >= len(cmds):
             return False
@@ -607,8 +638,11 @@ def main():
         # RAM a build needs (its measured estimate from an earlier build of the shot, else 6 GB) + a 4 GB reserve,
         # on top of the builds already running (their RAM is already counted out of MemAvailable)
         # its peak + a 4 GB reserve + what the builds already running will still grow by (they start small)
+        # + the RAM of one more render worker: a build never takes what the next render needs (2026-12-03: 4 builds +
+        # renders held 28.x of 29 GB)
         need = float(os.environ.get("WORLDKIT_PREBUILD_MIN_GB", 0)) or \
-            (_build_ram_gb(sh_out) + 4.0 + 0.6 * sum(_build_ram_gb(out_of(c)) for x, _, c in cmds if x in pending))
+            (_build_ram_gb(sh_out) + 2.0 + 0.6 * sum(_build_ram_gb(out_of(c)) for x, _, c in cmds if x in pending)
+             + (render_headroom_gb() if hw["gpus"] else 0.0))
         if _mem_available_gb() < need and not hw_profile:
             print(f"   prebuild of {sid} skipped: less than {need:.0f} GB of RAM free", flush=True)
             return False
@@ -643,7 +677,8 @@ def main():
         half the CPU and 13 GB idle while the GPU waited 2 h for scenes.)"""
         cap = int(os.environ.get("WORLDKIT_MAX_BUILDS", "64"))
         per = max([_build_ram_gb(out_of(c)) for _, _, c in cmds] or [6.0])
-        by_ram = int(max(0.0, _mem_total_gb() - 8.0) // per)
+        reserve = max(8.0, 2.0 * render_headroom_gb()) if hw.get("gpus") else 4.0   # two render workers' RAM first
+        by_ram = int(max(0.0, _mem_total_gb() - reserve) // per)
         return max(1, min(cap, int(hw.get("cpu_cores", 2)) // 2, by_ram))
     lanes = gplan["lanes"]
     if lanes > 1 or (not explicit_lanes and hw["gpus"] and len(cmds) > 1):   # elastic: may grow from 1
@@ -716,16 +751,20 @@ def main():
             # RAM watchdog: builds grow after they start; when free RAM falls under WORLDKIT_RAM_MIN_GB (3), the newest
             # background build is stopped and re-queued (it restarts when RAM allows) instead of the system killing
             # the whole job
-            if pending and not hw_profile and _mem_available_gb() < float(os.environ.get("WORLDKIT_RAM_MIN_GB", "3")):
-                sid = list(pending)[-1]
+            low = _mem_available_gb() < float(os.environ.get("WORLDKIT_RAM_MIN_GB", "3"))
+            starved = ram_state["blocked"] or (gov.why or "").startswith("RAM")   # a render waits for RAM
+            sid = None if hw_profile else build_to_stop(list(pending), low, starved, now, ram_state["last_stop"])
+            if sid is not None:
+                ram_state["last_stop"] = now
                 try:
                     pending[sid].terminate()
                     pending[sid].wait(timeout=60)
                 except Exception:                            # noqa: BLE001
                     pending[sid].kill()
                 pending.pop(sid)
-                events.append(f"RAM under {os.environ.get('WORLDKIT_RAM_MIN_GB', '3')} GB free: background build of "
-                              f"{sid} stopped and re-queued")
+                events.append((f"RAM under {os.environ.get('WORLDKIT_RAM_MIN_GB', '3')} GB free" if low else
+                               "a render waits for RAM (renders first)") + f": background build of {sid} stopped and "
+                              f"re-queued")
                 print("   " + events[-1], flush=True)
             for sid in list(pending):                       # finished background builds
                 if pending[sid].poll() is not None:
@@ -742,6 +781,8 @@ def main():
                 cap = _builds_cap(hw)
                 busy = cpu_meter.busy if hw["gpus"] else None
                 order = longest_first(cmds, shots)            # longest builds first: no long build at the end
+                if ram_state["blocked"]:                      # a render waits for RAM: no new build takes it
+                    order = []
                 for i in [j for j in order if j in queue]:
                     if len(pending) >= cap or (pending and busy is not None and busy * 100 >= elastic.cpu_high):
                         break
@@ -760,6 +801,7 @@ def main():
                     ram_left = min(ram_left, gpuplan.ram_free_now(hw) -
                                    float(os.environ.get("WORLDKIT_RAM_RESERVE_GB", "4")) * 1024)
                 held = {}                                    # shot ahead in the queue -> why it waits
+                ram_state["blocked"] = False
                 for qi, i in enumerate(queue):
                     sid, q, cmd = cmds[i]
                     if sid in pending:
@@ -791,6 +833,11 @@ def main():
                             else []
                         block = False
                         if not slots:
+                            if rr and ram_left < rr:             # this render waits for RAM: builds give way
+                                ram_state["blocked"] = True
+                                held[sid] = "waits for RAM"
+                                if running:
+                                    continue
                             if running:
                                 held[sid] = "does not fit yet"
                                 continue                     # does not fit next to the running shots yet
