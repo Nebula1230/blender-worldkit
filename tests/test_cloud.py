@@ -228,12 +228,12 @@ def test_watch_leaves_a_paused_interruptible_machine():
 
 def test_r2_key_file_checks_the_values_and_stays_private(tmp_path):
     ep = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com"
-    t = C.r2_text("A" * 32, "b" * 64, ep + "/worldkit", "")                      # bucket pasted inside the endpoint
+    t = C.r2_text("a" * 32, "b" * 64, ep + "/worldkit", "")                      # bucket pasted inside the endpoint
     assert "R2_ENDPOINT=" + ep + "\n" in t and "R2_BUCKET=worldkit\n" in t
-    assert "R2_ENDPOINT=https://x1.eu.r2.cloudflarestorage.com" in C.r2_text("A" * 32, "b" * 64,
+    assert "R2_ENDPOINT=https://x1.eu.r2.cloudflarestorage.com" in C.r2_text("a" * 32, "b" * 64,
                                                                              "https://x1.eu.r2.cloudflarestorage.com", "wk-01")
-    for bad in (("A" * 32, "b" * 64, "x1.r2.cloudflarestorage.com", "wk"), ("A" * 32, "b" * 64, ep, "My Bucket"),
-                ("short", "b" * 64, ep, "worldkit")):
+    for bad in (("a" * 32, "b" * 64, "x1.r2.cloudflarestorage.com", "wk"), ("a" * 32, "b" * 64, ep, "My Bucket"),
+                ("short", "b" * 64, ep, "worldkit"), ("a" * 32, "b" * 59, ep, "worldkit")):   # 59: a cut paste
         with pytest.raises(ValueError):
             C.r2_text(*bad)
     p = tmp_path / "conf" / "r2"

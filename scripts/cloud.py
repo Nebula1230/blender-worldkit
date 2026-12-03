@@ -468,8 +468,13 @@ def r2_text(key_id, secret, endpoint, bucket):
         bucket = m.group(2)
     if not re.match(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", bucket):
         raise ValueError(f"bucket name {bucket!r}: lowercase letters, digits and dashes")
-    if not re.match(r"^[A-Za-z0-9]{16,128}$", key_id) or not re.match(r"^[A-Za-z0-9]{16,128}$", secret):
-        raise ValueError("the Access Key ID and the Secret Access Key are long strings of letters and digits")
+    # R2 S3 credentials: Access Key ID = 32 hex characters, Secret Access Key = 64 (a SHA-256); a short paste of the
+    # secret signs every request wrongly (SignatureDoesNotMatch)
+    if not re.fullmatch(r"[0-9a-f]{32}", key_id):
+        raise ValueError(f"the Access Key ID has {len(key_id)} characters; an R2 one is 32 (0-9, a-f): copy it again")
+    if not re.fullmatch(r"[0-9a-f]{64}", secret):
+        raise ValueError(f"the Secret Access Key has {len(secret)} characters; an R2 one is 64 (0-9, a-f): "
+                         "copy it again with Cloudflare's copy button")
     return f"R2_ACCESS_KEY_ID={key_id}\nR2_SECRET_ACCESS_KEY={secret}\nR2_ENDPOINT={m.group(1)}\nR2_BUCKET={bucket}\n"
 
 
