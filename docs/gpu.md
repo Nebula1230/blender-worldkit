@@ -95,6 +95,10 @@ python3 scripts/cloud.py fetch                                # results.py impor
 
 **On the machine** (`scripts/cloud_boot.sh`): clones the bundles, pulls data and inputs, pulls `runs/<run>/out` (resume), runs `job.py <job> --<mode> --pack`, pushes `out/` every 2 min and at the end, writes `DONE`/`FAILED`, destroys itself (`--keep` keeps it for debugging).
 
+**Guard (`cloud.py watch`):** `launch` starts it in the background (`--no-watch` to opt out; log `out/cloud/watch-<run>.log`). Every minute it reads the run's heartbeat (`status.json`, rewritten every 60 s by the machine) and destroys the machine when the boot never started (`--boot-min` 25: image pull failed, broken host), the heartbeat stopped while it runs (`--stale-min` 20), it is past `--max-hours` + 30 min, or the run finished and its self-destroy did not happen. A paused interruptible machine is left alone. It needs this computer awake: after a reboot, `cloud.py watch` watches every run still open.
+
+**Bill:** the rental records the host's prices ($/h, $/GB in and out, $/GB-month of disk); the run is billed from its real times (rented → the machine's end): compute + bandwidth + disk. `status` shows it so far, `list` per run and in total (`[reason]` when the guard or you stopped it). An estimate: Vast's invoice is the reference.
+
 **Interruptible** (`--interruptible`, `--bid-margin`): much cheaper; if the host pauses it, the boot runs again when it restarts and job.py skips the frames already pushed. `launch --resume RUN` starts the same run (same commits) on a new machine.
 
 **Try it locally first:** `--provider docker` runs the same image and boot on this machine (`--gpus all` when there is an NVIDIA GPU); `WORLDKIT_CLOUD_STORE_DIR=/dir` uses a folder instead of R2. E.g. `WORLDKIT_CLOUD_STORE_DIR=/tmp/wk python3 scripts/cloud.py launch JOB --provider docker --image worldkit-env:render-<hash> -- --plan`.

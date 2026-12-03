@@ -669,6 +669,10 @@ def machine_state(rec):
     return (i.get("actual_status") or i.get("cur_state") or "unknown") if i else None
 
 
+def _bill_text(b):
+    return f"bill ~${b['total']:.2f}" if b else "no bill (local run)"
+
+
 def conclude(run, st, reason=None):
     """Record the end of a run's machine and its bill (once)."""
     rec = load_runs().get(run, {})
@@ -753,12 +757,11 @@ def cmd_watch(a):
                     print(f"[{stamp}] {r}: DESTROY - {why}", flush=True)
                     _destroy(rec)
                     b = conclude(r, st, why)["bill"]
-                    print(f"[{stamp}] {r}: destroyed; bill ~${(b or {}).get('total', 0):.2f}", flush=True)
+                    print(f"[{stamp}] {r}: destroyed; {_bill_text(b)}", flush=True)
                     todo.remove(r)
                 elif action == "gone":
                     b = conclude(r, st, fin and f"run {fin}" or why)["bill"]
-                    print(f"[{stamp}] {r}: {why}{' (' + fin + ')' if fin else ''}; bill ~${(b or {}).get('total', 0):.2f}",
-                          flush=True)
+                    print(f"[{stamp}] {r}: {why}{' (' + fin + ')' if fin else ''}; {_bill_text(b)}", flush=True)
                     todo.remove(r)
                 else:
                     print(f"[{stamp}] {r}: {why}", flush=True)
