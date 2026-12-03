@@ -12,7 +12,7 @@ Blender only ever reads the compiled JSON.
     python3 scripts/video.py catalogue [--out docs/catalogue.md] [--json]   # every plug-in, from the registry
 
 Render on the GPU machine as for any video: `python3 scripts/job.py path/to/job.json --preview`.
-Blender: --blender, $WORLDKIT_BLENDER, ~/Documents/engineering-reels/tools/blender-4.5.17-linux-x64/blender, PATH.
+Blender: --blender, $WORLDKIT_BLENDER, $BLENDER, $WORLDKIT_TOOLS/blender/blender (else <repo>/tools), ~/Documents/engineering-reels/tools/blender-4.5.17-linux-x64/blender, PATH.
 """
 import argparse
 import importlib.util
@@ -99,7 +99,8 @@ def cmd_plan(a):
 
 
 def blender_path(arg=None):
-    for c in (arg, os.environ.get("WORLDKIT_BLENDER"),
+    for c in (arg, os.environ.get("WORLDKIT_BLENDER"), os.environ.get("BLENDER"),
+              os.path.join(os.environ.get("WORLDKIT_TOOLS") or os.path.join(REPO, "tools"), "blender", "blender"),
               os.path.expanduser("~/Documents/engineering-reels/tools/blender-4.5.17-linux-x64/blender"), shutil.which("blender")):
         if c and os.path.exists(c):
             return c

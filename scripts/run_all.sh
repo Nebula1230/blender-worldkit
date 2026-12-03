@@ -54,7 +54,7 @@ if [[ $SKIP_SETUP == 0 ]]; then
   fi
 fi
 T_SETUP=$(( $(now) - T0 ))
-BL="${BLENDER:-$REPO/tools/blender/blender}"
+BL="${BLENDER:-${WORLDKIT_TOOLS:-$REPO/tools}/blender/blender}"
 [[ -x "$BL" ]] || BL="$(command -v blender || true)"
 [[ -x "$BL" ]] || { echo "No Blender: run without --skip-setup or set BLENDER=/path"; exit 1; }
 

@@ -6,6 +6,7 @@
 #   bash scripts/prefetch_all.sh --list       # what would run, and the disk it needs
 #   bash scripts/prefetch_all.sh --only comfyui,wan,trellis
 #   bash scripts/prefetch_all.sh --personal   # a personal, non-commercial project: also the non-commercial tools (mocap)
+#   bash scripts/prefetch_all.sh --strict     # exit 1 when a step fails (container builds: no half-installed image)
 #
 # Steps (approximate disk):
 #   core      Blender 4.5, extensions, MakeHuman packs, CMU clips, RIFE, ffmpeg      gpu_cloud_setup.sh      ~1 GB
@@ -23,12 +24,13 @@
 set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 ALL=(core comfyui wan mmaudio trellis chars autorig motion mocap)
-ONLY=""; LIST=0; PERSONAL=0
+ONLY=""; LIST=0; PERSONAL=0; STRICT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --only) ONLY="$2"; shift 2;;
     --list) LIST=1; shift;;
     --personal) PERSONAL=1; shift;;
+    --strict) STRICT=1; shift;;
     -h|--help) sed -n 2,25p "$0"; exit 0;;
     *) echo "unknown option $1"; exit 2;;
   esac
@@ -82,6 +84,8 @@ for s in "${ALL[@]}"; do
   script="${CMD[$s]#bash }"; script="${script%% *}"
   [[ -f "$script" ]] || { echo "  missing $script: skipped" | tee -a "$LOG"; RES[$s]="missing"; continue; }
   if ${CMD[$s]} 2>&1 | tee -a "$LOG" > "$STEPLOG"; then RES[$s]="ok"; else RES[$s]="FAILED (see $LOG)"; fi
+  # strict (container builds): the log stays inside the failed layer, so show why here
+  [[ $STRICT == 1 && "${RES[$s]}" == FAILED* ]] && { echo "  --- last lines of $s:"; tail -n 40 "$STEPLOG" | sed "s/^/  | /"; }
   grep -E '^[[:space:]]*!!' "$STEPLOG" | sed -E "s/^[[:space:]]*!+[[:space:]]*/[$s] /" >> "$TODO" || true
   echo "  $s: ${RES[$s]}"
 done
@@ -94,3 +98,7 @@ echo -e "\n== manual actions"
 if [[ -s "$TODO" ]]; then awk '!seen[$0]++ { print "  " $0 }' "$TODO"; else echo "  none"; fi
 rm -f "$TODO" "$STEPLOG"
 echo -e "\nSwitch the machine back to a GPU to render; nothing here needs downloading again."
+if [[ $STRICT == 1 ]]; then
+  for s in "${ALL[@]}"; do [[ "${RES[$s]:-}" == FAILED* || "${RES[$s]:-}" == missing ]] && { echo "strict: step $s ${RES[$s]}"; exit 1; }; done
+fi
+exit 0

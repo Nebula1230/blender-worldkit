@@ -1961,7 +1961,8 @@ def check_licences(ctx, rep, bundle):
 
 # ====================================================================== 6. tools
 def blender_candidates(target):
-    c = [os.environ.get("BLENDER"), os.environ.get("WORLDKIT_BLENDER"), os.path.join(REPO, "tools", "blender", "blender")]
+    c = [os.environ.get("BLENDER"), os.environ.get("WORLDKIT_BLENDER"),
+         os.path.join(os.environ.get("WORLDKIT_TOOLS") or os.path.join(REPO, "tools"), "blender", "blender")]
     if target == "laptop":
         c.append(os.path.expanduser("~/Documents/engineering-reels/tools/blender-4.5.17-linux-x64/blender"))
     c.append(which("blender"))
@@ -2164,7 +2165,7 @@ def check_envs(ctx, rep):
     if gpu and "ComfyUI" in ctx.needs_envs:
         realism = _mod("realism")
         sec = realism.section(ctx.spec or {})
-        comfy = realism._find_tool("ComfyUI") or os.path.join(REPO, "tools", "ComfyUI")
+        comfy = realism._find_tool("ComfyUI") or os.path.join(os.environ.get("WORLDKIT_TOOLS") or os.path.join(REPO, "tools"), "ComfyUI")
         model = sec.get("model") or realism.DEFAULTS.get("model")
         info = realism.MODELS.get(model, {})
         md = os.path.join(comfy, "models")

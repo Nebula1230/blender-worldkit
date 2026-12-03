@@ -105,7 +105,8 @@ def _png(path):
 
 def _ffmpeg():
     for c in (os.environ.get("FFMPEG"), shutil.which("ffmpeg"),
-              os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "ffmpeg", "ffmpeg")):
+              os.path.join(os.environ.get("WORLDKIT_TOOLS") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"),
+                           "ffmpeg", "ffmpeg")):
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
             return c
     return None

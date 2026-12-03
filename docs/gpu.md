@@ -48,6 +48,30 @@ Pick a Docker template that exposes the full driver (`NVIDIA_DRIVER_CAPABILITIES
 
 The script prints which Cycles backend it found (`OPTIX` on RTX cards). Copy your scene scripts and `data/polyhaven` cache across (`rsync -avz data/ host:blender-worldkit/data/`) to avoid re-downloading assets.
 
+## Container image (disposable GPU machines: Vast.ai, RunPod)
+
+On a marketplace GPU the machine is thrown away after each run. The work is split so nothing on it needs keeping:
+
+| Layer | Where it lives | Changes |
+|---|---|---|
+| code (engine, projects) | git, cloned at the commits a job pins (`build_inputs.commits`, `scripts/codecheck.py`) | several times a day |
+| tools (Blender, extensions, envs, compiled CUDA extensions) | the image `worldkit-env:<target>-<hash>` | when a setup script changes |
+| data, weights, outputs | storage, fetched/streamed at run time | per run |
+| keys | environment variables given at launch | never in the image |
+
+```bash
+docker/build.sh render                                  # local build, prints the tag
+docker/build.sh gen3d --registry ghcr.io/<user> --push  # build and push
+docker/build.sh ai --print-tag                          # the tag a job pins, without building
+```
+
+- **Targets** (one chain of stages, so they share layers): `render` = core + chars (~4 GB); `gen3d` = + TRELLIS, UniRig; `ai` = + ComfyUI, MMAudio, text-to-motion. Wan weights and GVHMR mocap are not baked in (size; SMPL licence).
+- **Same scripts as a Studio prefetch:** each stage runs `scripts/prefetch_all.sh --strict --only <step>`. `--strict` fails the build when a step fails, so an image is never half installed. A Lightning Studio keeps using `prefetch_all.sh` on its persistent disk: same tools, other delivery.
+- **Paths:** tools in `/opt/worldkit/tools` (`WORLDKIT_TOOLS`), base data in `/opt/worldkit/data`, conda in `/opt/worldkit/miniforge`; `blender`, `ffmpeg` and `ffprobe` are on `PATH` and `BLENDER` is set. Every tool lookup honours `WORLDKIT_TOOLS` (guard: `tests/test_tools_dir.py`).
+- **Tag = hash of the build inputs** (the Dockerfile and the files it copies). A code commit never changes it; a host that already pulled it starts at once.
+- **GPUs:** CUDA extensions are compiled for `7.5;8.0;8.6;8.9;9.0` (T4 … H100, incl. L4, RTX 4090, L40S). Blackwell (RTX 5090) renders fine but the `gen3d` env (CUDA 12.1) has no kernels for it.
+- `NVIDIA_DRIVER_CAPABILITIES=all` is set in the image, so Eevee and RIFE see the GPU too.
+
 ## Rendering with Cycles on the GPU
 
 ```python

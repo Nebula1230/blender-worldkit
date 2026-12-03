@@ -67,7 +67,7 @@ if [[ $SKIP_APT == 0 ]] && command -v apt-get >/dev/null; then
   $SUDO apt-get update -qq
   $SUDO apt-get install -y -qq curl unzip xz-utils git python3 python3-venv python3-pip \
     libxi6 libxrender1 libxkbcommon0 libsm6 libice6 libgl1 libegl1 libxxf86vm1 libxfixes3 \
-    libvulkan1 mesa-vulkan-drivers >/dev/null
+    libvulkan1 mesa-vulkan-drivers libglib2.0-0 >/dev/null     # libglib2.0-0: OpenCV (mediapipe env) needs libgthread
 fi
 # Eevee and RIFE need the driver's graphics/Vulkan parts. In Docker-based clouds they exist
 # only when the container exposes them (NVIDIA_DRIVER_CAPABILITIES=all); Cycles works anyway.
@@ -80,11 +80,15 @@ say "worldkit setup"
 "$REPO/scripts/setup.sh" --download-blender --no-blenderkit
 
 say "Cycles GPU check"
-"$REPO/tools/blender/blender" -b --factory-startup --python-expr "
+if [[ "${WORLDKIT_PREFETCH:-0}" == 1 ]] && ! command -v nvidia-smi >/dev/null; then
+  echo "skipped: install-only machine without a GPU (WORLDKIT_PREFETCH=1)"
+else
+"$TOOLS/blender/blender" -b --factory-startup --python-expr "
 import sys; sys.path.insert(0, '$REPO')
 from worldkit import finish
 print('CYCLES_GPU =', finish.enable_gpu())
 " 2>/dev/null | grep CYCLES_GPU || echo "GPU check failed: see Blender output"
+fi
 
 # PyTorch wheel matching the driver: cu124 works with drivers >= 550, cu121 with >= 530.
 torch_index() {
@@ -188,5 +192,5 @@ if [[ $TRELLIS == 1 ]]; then
 fi
 
 say "Done"
-echo "Blender: $REPO/tools/blender/blender"
+echo "Blender: $TOOLS/blender/blender"
 echo "Next:    scripts/run_all.sh        (renders the test scene on this GPU and writes a report)"

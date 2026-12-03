@@ -73,7 +73,7 @@ done
 if [[ $LOOK == 1 ]]; then
   [[ $EVERY_SET == 1 ]] || EVERY="${WORLDKIT_LOOK_EVERY:-15}"
 fi
-BL="${BLENDER:-$REPO/tools/blender/blender}"
+BL="${BLENDER:-${WORLDKIT_TOOLS:-$REPO/tools}/blender/blender}"
 [[ -x "$BL" ]] || BL="$(command -v blender || true)"
 [[ -x "$BL" ]] || { echo "No Blender: run scripts/setup.sh or set BLENDER=/path"; exit 1; }
 mkdir -p "$OUT/logs"

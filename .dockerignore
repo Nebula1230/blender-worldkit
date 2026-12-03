@@ -1,0 +1,5 @@
+# docker/Dockerfile copies only the setup scripts; keep everything heavy out of the build context
+*
+!scripts/
+!assets/vendor/quaternius/
+scripts/__pycache__/

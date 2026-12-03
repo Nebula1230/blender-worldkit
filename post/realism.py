@@ -1060,7 +1060,8 @@ def cmd_check(a):
 
 
 def cmd_serve(a):
-    comfy = os.path.abspath(a.comfy or _find_tool("ComfyUI") or os.path.join(REPO, "tools", "ComfyUI"))
+    comfy = os.path.abspath(a.comfy or _find_tool("ComfyUI")
+                            or os.path.join(os.environ.get("WORLDKIT_TOOLS") or os.path.join(REPO, "tools"), "ComfyUI"))
     if REPO not in sys.path:
         sys.path.insert(0, REPO)
     from worldkit import toolenv
