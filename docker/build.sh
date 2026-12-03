@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build (and push) the environment image. The tag is a hash of everything the image is made from, so an unchanged
-# setup gives the same tag: a job names the tag it needs, a host that already pulled it starts at once.
+# Build (and push) the environment image. The tag is a hash of everything the target is made from (docker/tag.py), so
+# an unchanged setup gives the same tag: a job names the tag it needs, a host that already pulled it starts at once.
 #
 #   docker/build.sh [render|gen3d|ai] [--push] [--registry REG] [--print-tag]
 #     render (default)   Blender, post tools, characters            gen3d  + TRELLIS, UniRig   ai  + ComfyUI, MMAudio, motion
@@ -21,14 +21,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 cd "$REPO"
-# the build inputs: the Dockerfile and every file it copies (same list as its COPY lines)
-INPUTS=(docker/Dockerfile scripts/setup.sh scripts/gpu_cloud_setup.sh scripts/gen3d_setup.sh scripts/characters_setup.sh
-        scripts/autorig_setup.sh scripts/motiongen_setup.sh scripts/videomocap_setup.sh scripts/prefetch_all.sh
-        scripts/studio_files.sh scripts/cloud_setup.sh scripts/characters_assets.json)
-mapfile -t EXTRA < <(find scripts/lib assets/vendor/quaternius -type f -not -path '*/__pycache__/*' | LC_ALL=C sort)
-HASH="$(cat "${INPUTS[@]}" "${EXTRA[@]}" | sha256sum | cut -c1-12)"
+# the tag: a hash of this target's stages and the files they copy (docker/tag.py)
+TT="$(python3 "$REPO/docker/tag.py" "$TARGET")"
 NAME="worldkit-env"; [[ -n "$REG" ]] && NAME="$REG/worldkit-env"
-TAG="$NAME:$TARGET-$HASH"
+TAG="$NAME:$TT"
 [[ $PRINT == 1 ]] && { echo "$TAG"; exit 0; }
 [[ $PUSH == 1 && -z "$REG" ]] && { echo "--push needs --registry or WORLDKIT_REGISTRY"; exit 2; }
 echo "== building $TAG"

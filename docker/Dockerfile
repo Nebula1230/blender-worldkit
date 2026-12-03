@@ -5,7 +5,8 @@
 #   - keys come in as environment variables at launch;
 #   - weights and data come from storage at run time.
 # The image runs the same setup scripts as a Lightning Studio prefetch (scripts/prefetch_all.sh), so both give the
-# same tools. Build it with docker/build.sh (tag = hash of these inputs); see docs/gpu.md "Container image".
+# same tools. Build it with docker/build.sh (tag = docker/tag.py: hash of the target's stages and the files they
+# copy); see docs/gpu.md "Container image".
 #
 # Stages are one chain, so the targets share their layers in the registry:
 #   render   core + chars                  Cycles/Eevee renders, post, characters (MediaPipe)     ~4 GB
@@ -32,18 +33,19 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
       bash ca-certificates curl git build-essential ninja-build \
     && rm -rf /var/lib/apt/lists/*
-# the setup scripts and what they read, nothing else (a code change must not rebuild the image)
+# each stage copies only the setup files its own steps read, right before them: a change to one tool's setup rebuilds
+# that step and the ones after it, never the stages before (docker/tag.py hashes each target the same way)
 WORKDIR /opt/worldkit/setup
-COPY scripts/setup.sh scripts/gpu_cloud_setup.sh scripts/gen3d_setup.sh scripts/characters_setup.sh \
-     scripts/autorig_setup.sh scripts/motiongen_setup.sh scripts/videomocap_setup.sh scripts/prefetch_all.sh \
-     scripts/studio_files.sh scripts/cloud_setup.sh scripts/characters_assets.json scripts/
 COPY scripts/lib/ scripts/lib/
-COPY assets/vendor/quaternius/ assets/vendor/quaternius/
+COPY scripts/prefetch_all.sh scripts/studio_files.sh scripts/
 RUN mkdir -p "$WORLDKIT_TOOLS" "$WORLDKIT_DATA"
 
 FROM base AS render
+COPY scripts/setup.sh scripts/gpu_cloud_setup.sh scripts/cloud_setup.sh scripts/
 # the install archives (Blender tarball, extension and asset-pack zips: ~0.8 GB) go in the same layer, so the image never holds them
 RUN bash scripts/prefetch_all.sh --strict --only core && rm -rf "$WORLDKIT_TOOLS/downloads"
+COPY scripts/characters_setup.sh scripts/characters_assets.json scripts/
+COPY assets/vendor/quaternius/ assets/vendor/quaternius/
 RUN bash scripts/prefetch_all.sh --strict --only chars
 # every resolver also falls back to PATH; BLENDER is the first place they look
 RUN ln -sf "$WORLDKIT_TOOLS/blender/blender" /usr/local/bin/blender \
@@ -57,13 +59,17 @@ WORKDIR /workspace
 
 FROM render AS gen3d
 WORKDIR /opt/worldkit/setup
+COPY scripts/gen3d_setup.sh scripts/
 RUN bash scripts/prefetch_all.sh --strict --only trellis
+COPY scripts/autorig_setup.sh scripts/
 RUN bash scripts/prefetch_all.sh --strict --only autorig
 WORKDIR /workspace
 
 FROM gen3d AS ai
 WORKDIR /opt/worldkit/setup
+# ComfyUI and MMAudio come from gpu_cloud_setup.sh (copied in render)
 RUN bash scripts/prefetch_all.sh --strict --only comfyui
 RUN bash scripts/prefetch_all.sh --strict --only mmaudio
+COPY scripts/motiongen_setup.sh scripts/
 RUN bash scripts/prefetch_all.sh --strict --only motion
 WORKDIR /workspace

@@ -115,19 +115,45 @@ def test_boot_script_parses_and_reads_every_run_field():
         assert f'"{key}":' in src, key
 
 
-def test_build_inputs_match_dockerfile_copies():
-    """docker/build.sh hashes the files the Dockerfile copies: a COPY added without the hash input would give an
-    image whose tag does not change when that file does."""
-    df = open(os.path.join(ROOT, "docker", "Dockerfile")).read()
-    copies = set()
-    for m in re.finditer(r"^COPY ((?:[^\n]*\\\n)*[^\n]*)$", df, re.M):
-        parts = m.group(1).replace("\\\n", " ").split()
-        copies.update(p for p in parts[:-1] if not p.startswith("--"))
-    sh = open(os.path.join(ROOT, "docker", "build.sh")).read()
-    inputs = set(re.search(r"INPUTS=\(([^)]*)\)", sh).group(1).split()) - {"docker/Dockerfile"}
-    dirs = set(re.search(r"find ([^-]*) -type f", sh).group(1).split())
-    assert {c for c in copies if not c.endswith("/")} == inputs
-    assert {c.rstrip("/") for c in copies if c.endswith("/")} == dirs
+def _tag_tree(tmp_path):
+    import shutil
+    root = tmp_path / "repo"
+    shutil.copytree(os.path.join(ROOT, "scripts"), root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(os.path.join(ROOT, "assets", "vendor"), root / "assets" / "vendor")
+    (root / "docker").mkdir()
+    shutil.copy(os.path.join(ROOT, "docker", "Dockerfile"), root / "docker" / "Dockerfile")
+    return root
+
+
+def test_image_tags_change_only_for_the_targets_built_from_the_change(tmp_path):
+    """A change to one tool's setup (or to a later stage) must not change the tags of the images before it: else a
+    Wan or motion tweak would force a rebuild of every image."""
+    sys.path.insert(0, os.path.join(ROOT, "docker"))
+    import tag as T
+    root = _tag_tree(tmp_path)
+    df = str(root / "docker" / "Dockerfile")
+    tags = lambda: {t: T.tag(t, df, str(root))[0] for t in ("render", "gen3d", "ai")}
+    t0 = tags()
+    (root / "scripts" / "motiongen_setup.sh").write_text("# changed\n")             # copied by ai only
+    t1 = tags()
+    assert t1["render"] == t0["render"] and t1["gen3d"] == t0["gen3d"] and t1["ai"] != t0["ai"]
+    (root / "scripts" / "gen3d_setup.sh").write_text("# changed\n")                 # gen3d and what builds on it
+    t2 = tags()
+    assert t2["render"] == t0["render"] and t2["gen3d"] != t1["gen3d"] and t2["ai"] != t1["ai"]
+    text = open(df).read()
+    open(df, "w").write(text.replace("FROM gen3d AS ai\n", "FROM gen3d AS ai\n# a comment\n"))
+    assert tags() == t2                                                               # comments do not count
+    open(df, "w").write(text.replace("--only motion", "--only motion --personal"))
+    t3 = tags()
+    assert t3["render"] == t2["render"] and t3["gen3d"] == t2["gen3d"] and t3["ai"] != t2["ai"]
+
+
+def test_every_copy_source_exists_and_is_hashed():
+    sys.path.insert(0, os.path.join(ROOT, "docker"))
+    import tag as T
+    _, files = T.tag("ai")
+    assert "scripts/gpu_cloud_setup.sh" in files and "scripts/motiongen_setup.sh" in files
+    assert not any("__pycache__" in f for f in files)
 
 
 def test_launch_options_after_the_manifest_and_job_args_after_dashes(monkeypatch):
