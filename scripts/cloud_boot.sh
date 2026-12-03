@@ -37,6 +37,37 @@ push_out() {
   [[ -f "$W/job.log" ]] && "${RCLONE[@]}" copyto "$W/job.log" "$R/job.log" || true
   "${RCLONE[@]}" copyto "$LOG" "$R/boot.log" || true
 }
+send_mail() {   # exit code: the run-end email, from this machine (WK_MAIL set by launch; no settings = none sent)
+  local code="$1" result="DONE" why gpu dur="" cost="" logf
+  [[ -n "${WK_MAIL:-}" && -f "$W/mail.py" ]] || return 0
+  [[ $code == 0 ]] || result="FAILED"
+  case "$code" in
+    0) why="the job succeeded" ;;
+    124) why="stopped at the time cap (${MAX_HOURS:-?} h): cloud.py launch --resume $WK_RUN continues it" ;;
+    2) why="could not fetch the run (run.json or code bundles)" ;;
+    3) why="the code checkout failed" ;;
+    4) why="could not fetch the engine data or project inputs" ;;
+    5) why="the project folder is missing" ;;
+    9|130|129) why="the boot script stopped unexpectedly" ;;
+    *) why="job.py exited with $code (a failed shot or build: see the log below)" ;;
+  esac
+  gpu="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
+  dur="$(python3 -c 'import sys,datetime as d; f=lambda x: d.datetime.fromisoformat(x.replace("Z","+00:00")); s=(f(sys.argv[2])-f(sys.argv[1])).total_seconds(); print(f"{int(s//3600)} h {int(s%3600//60):02d} min" + (f" (~${float(sys.argv[3])*s/3600:.2f} compute)" if sys.argv[3] else ""))' \
+        "$(cat "$W/started")" "$(cat "$W/ended")" "${WK_PRICE:-}" 2>/dev/null)"
+  logf="$W/job.log"; [[ -s "$logf" ]] || logf="$LOG"
+  {
+    echo "Run:      $WK_RUN"
+    echo "Result:   $result: $why (exit $code)"
+    echo "Machine:  $(hostname)${gpu:+, $gpu}${CONTAINER_ID:+, Vast instance $CONTAINER_ID}: $([[ "${WK_KEEP:-0}" == 1 ]] && echo "kept (WK_KEEP=1), destroy it yourself" || echo "destroying itself now")"
+    echo "Time:     $(cat "$W/started") -> $(cat "$W/ended")${dur:+, $dur}"
+    echo "Frames:   $(frames)"
+    echo "Outputs:  bucket $WK_BUCKET, runs/$WK_RUN/out (logs: boot.log, job.log)"
+    echo "Fetch:    python3 scripts/cloud.py fetch $WK_RUN"
+    echo
+    echo "---- last 40 lines of $(basename "$logf")"
+    tail -n 40 "$logf" 2>/dev/null
+  } | timeout 90 python3 "$W/mail.py" "[worldkit] $result $WK_RUN" || log "the run-end email was not sent"
+}
 self_destroy() {   # the log is uploaded once more first: nothing after the DELETE gets out
   if [[ "${WK_KEEP:-0}" == 1 ]]; then log "WK_KEEP=1: instance kept"
   elif [[ -z "${CONTAINER_ID:-}" || -z "${CONTAINER_API_KEY:-}" ]]; then log "not on Vast (no CONTAINER_ID/CONTAINER_API_KEY): nothing to destroy"
@@ -59,6 +90,7 @@ finish() {   # exit code
   [[ -n "${BEAT_PID:-}" ]] && kill "$BEAT_PID" 2>/dev/null
   echo "$code" > "$W/EXIT"
   "${RCLONE[@]}" copyto "$W/EXIT" "$R/$([[ $code == 0 ]] && echo DONE || echo FAILED)"
+  send_mail "$code"
   self_destroy
   exit "$code"
 }
@@ -87,6 +119,7 @@ trap on_exit EXIT
 trap on_term TERM
 trap 'exit 130' INT HUP
 
+"${RCLONE[@]}" copyto "$R/mail.py" "$W/mail.py" 2>/dev/null || rm -f "$W/mail.py"   # the run-end email's sender
 log "boot $WK_RUN on $(hostname): $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | head -1)"
 rm -f "$W/ended"
 status boot "fetching the run"

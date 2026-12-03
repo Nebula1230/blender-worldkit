@@ -2,7 +2,8 @@
 """Run a job manifest on a disposable cloud GPU (Vast.ai). Nothing on the rented machine needs keeping: code, tools,
 data and results each have their own home, so a machine is destroyed after every run and the next one starts clean.
 
-    python3 scripts/cloud.py keys r2 | vast                 # type the keys in (hidden), saved chmod 600
+    python3 scripts/cloud.py keys r2 | vast | mail          # type the keys in (hidden), saved chmod 600; mail =
+                                                            # the machine emails you when its job succeeds or fails
     python3 scripts/cloud.py check                          # keys, tools, storage, image: what is missing
     python3 scripts/cloud.py sync JOB.json                  # upload engine data + the job's inputs (changed files only)
     python3 scripts/cloud.py launch JOB.json --preview      # rent a GPU, run job.py there, stream results to storage
@@ -95,6 +96,26 @@ def read_kv(path):
             if sep:
                 out[k.strip()] = v.strip().strip('"').strip("'")
     return out
+
+
+def mail_env(path=None):
+    """{"WK_MAIL": base64 settings} when ~/.config/worldkit/mail exists (checked), else {}: the machine emails the
+    run's end with them (scripts/cloud_mail.py); nothing is ever sent from this computer."""
+    import cloud_mail
+    path = path or os.path.join(CONF, "mail")
+    if not os.path.isfile(path):
+        return {}
+    text = open(path).read()
+    try:
+        cloud_mail.check(cloud_mail.parse(text))
+    except ValueError as e:
+        die(f"{path}: {e} (python3 scripts/cloud.py keys mail)")
+    return {"WK_MAIL": cloud_mail.encode(text)}
+
+
+def mail_to(path=None):
+    import cloud_mail
+    return ", ".join(cloud_mail.recipients(cloud_mail.parse(open(path or os.path.join(CONF, "mail")).read())))
 
 
 def r2_conf(path=None):
@@ -573,6 +594,22 @@ def cmd_keys(a):
                            input("R2 endpoint (https://<id>.r2.cloudflarestorage.com): "), input("Bucket name: "))
         except ValueError as e:
             die(f"not saved: {e}")
+    elif a.which == "mail":
+        import cloud_mail
+        path = os.path.join(CONF, "mail")
+        print("The run-end email is sent by the rented machine itself, through this SMTP account (use an app password\n"
+              "or a dedicated sender: the password travels to the machine like the storage keys).")
+        port = input("SMTP port [465]: ").strip() or "465"
+        conf = {"SMTP_HOST": input("SMTP host (e.g. smtp.gmail.com): ").strip(), "SMTP_PORT": port,
+                "SMTP_USER": input("SMTP user (the sending address): ").strip(),
+                "SMTP_PASS": getpass.getpass("SMTP password / app password (hidden): ").strip()}
+        conf["MAIL_FROM"] = input(f"From address [{conf['SMTP_USER']}]: ").strip() or conf["SMTP_USER"]
+        conf["MAIL_TO"] = input("Send to (one or more addresses, comma separated): ").strip()
+        try:
+            cloud_mail.check(conf)
+        except ValueError as e:
+            die(f"not saved: {e}")
+        text = "".join(f"{k}={v}\n" for k, v in conf.items())
     else:
         path = os.path.join(CONF, "vast_key")
         k = getpass.getpass("Vast.ai API key (hidden): ").strip()
@@ -597,6 +634,16 @@ def cmd_check(a):
          f"storage: folder {local}" if local else "storage keys ~/.config/worldkit/r2", "see docs/gpu.md 'Cloud runs'")
     line(os.path.isfile(os.path.join(CONF, "vast_key")), "Vast.ai key ~/.config/worldkit/vast_key",
          "Vast console: Account -> API Keys")
+    mail = os.path.join(CONF, "mail")
+    print(f"  {'ok  ' if os.path.isfile(mail) else '--  '} run-end email {mail}"
+          + (f" (the machine emails {mail_to(mail)})" if os.path.isfile(mail) else
+             "  (optional: python3 scripts/cloud.py keys mail)"))
+    if os.path.isfile(mail):
+        import cloud_mail
+        try:
+            cloud_mail.check(cloud_mail.parse(open(mail).read()))
+        except ValueError as e:
+            line(False, f"mail settings: {e}", "python3 scripts/cloud.py keys mail")
     rc = next((c for c in (os.path.join(tools_dir(), "rclone", "rclone"), shutil.which("rclone")) if c and os.path.isfile(c)), None)
     line(bool(rc), "rclone", "bash scripts/cloud_setup.sh")
     from worldkit import toolenv
@@ -714,11 +761,18 @@ def cmd_launch(a):
                 with open(os.path.join(tmp, "boot.sh"), "w") as fh:     # the committed boot script, not the worktree
                     fh.write(git(REPO, "show", f"{eng['commit']}:scripts/cloud_boot.sh") + "\n")
                 st.run("copyto", os.path.join(tmp, "boot.sh"), st.path("runs", run, "boot.sh"))
+                with open(os.path.join(tmp, "mail.py"), "w") as fh:     # the machine's run-end email sender
+                    fh.write(git(REPO, "show", f"{eng['commit']}:scripts/cloud_mail.py") + "\n")
+                st.run("copyto", os.path.join(tmp, "mail.py"), st.path("runs", run, "mail.py"))
             st.put_text(json.dumps(spec, indent=1), "runs", run, "run.json")
 
     env = {**rclone_env(conf), "WK_RUN": run, "WK_BUCKET": conf["R2_BUCKET"]}
     if a.keep:
         env["WK_KEEP"] = "1"
+    mail = mail_env()
+    env.update(mail)
+    print("== run-end email: " + ("sent by the machine to " + mail_to() if mail else
+                                  "none (python3 scripts/cloud.py keys mail to get one)"))
     if docker:
         return launch_docker(a, run, spec, image, env, conf, job_local)
     hours = a.hours or 1.0
@@ -752,6 +806,7 @@ def cmd_launch(a):
     if not a.yes and input("   rent it? [y/N] ").strip().lower() not in ("y", "yes"):
         print("not rented (the run's code and spec stay in storage: launch --resume " + run + ")")
         return 1
+    env["WK_PRICE"] = f"{bid or float(best.get('dph_total') or 0):.4f}"      # the email's compute cost line
     res = vast.create(best["id"], image, a.disk, env_arg(env), onstart_cmd(), run, bid)
     iid = res.get("new_contract") if isinstance(res, dict) else None
     if not iid:
@@ -1057,7 +1112,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     k = sub.add_parser("keys")
-    k.add_argument("which", choices=("r2", "vast"))
+    k.add_argument("which", choices=("r2", "vast", "mail"))
     c = sub.add_parser("check")
     c.add_argument("--registry")
     s = sub.add_parser("sync")

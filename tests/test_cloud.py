@@ -385,7 +385,7 @@ def _boot(tmp_path, on_run_json=""):
     for f in ("curl", "rclone"):
         os.chmod(bin_ / f, 0o755)
     store = tmp_path / "store"
-    (store / "b" / "runs" / "r1").mkdir(parents=True)
+    (store / "b" / "runs" / "r1").mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", WK_WORKDIR=str(tmp_path / "w"), WK_BUCKET="b",
                WK_RUN="r1", WK_HEARTBEAT="1", RCLONE_CONFIG="/dev/null", RCLONE_CONFIG_WK_TYPE="alias",
                RCLONE_CONFIG_WK_REMOTE=str(store), CONTAINER_ID="123", CONTAINER_API_KEY="k")
@@ -422,3 +422,91 @@ def test_boot_sigterm_pushes_but_keeps_the_machine(tmp_path):
     assert "DELETE" not in calls and not (run / "FAILED").exists() and not (run / "DONE").exists()
     assert json.load(open(run / "status.json"))["phase"] == "stopped"
     assert quiet
+
+
+import cloud_mail as M  # noqa: E402
+
+
+def test_mail_settings_are_checked_and_survive_the_env():
+    text = ("SMTP_HOST=smtp.gmail.com\nSMTP_PORT=587\nSMTP_USER=me@example.com\nSMTP_PASS=p@ss w/rd=\"x\n"
+            "MAIL_TO=a@example.com, b@example.org\n")
+    c = M.check(M.parse(text))
+    assert c["SMTP_SECURITY"] == "starttls" and c["MAIL_FROM"] == "me@example.com"
+    assert M.recipients(c) == ["a@example.com", "b@example.org"]
+    v = M.encode(text)
+    assert C.env_arg({"WK_MAIL": v})                                       # any password passes Vast's --env
+    assert M.decode(v)["SMTP_PASS"] == 'p@ss w/rd="x'
+    assert M.check(dict(c, SMTP_PORT="465", SMTP_SECURITY=""))["SMTP_SECURITY"] == "ssl"
+    for bad in ({"SMTP_PORT": "abc"}, {"MAIL_TO": "nobody"}, {"SMTP_PASS": ""}, {"SMTP_HOST": "smtp gmail"}):
+        with pytest.raises(ValueError):
+            M.check(dict(c, **bad))
+
+
+class _FakeSmtp:
+    """A plain SMTP server on localhost that keeps what it receives."""
+
+    def __init__(self):
+        import socket
+        import threading
+        self.got, self.sock = [], socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            rf, f = conn.makefile("rb"), conn.makefile("wb")
+            f.write(b"220 fake\r\n"); f.flush()
+            data = None
+            for raw in iter(rf.readline, b""):
+                line = raw.decode(errors="replace").rstrip("\r\n")
+                if data is not None:
+                    if line == ".":
+                        self.got.append("\n".join(data)); data = None
+                        f.write(b"250 ok\r\n"); f.flush()
+                    else:
+                        data.append(line)
+                    continue
+                cmd = line[:4].upper()
+                if cmd in ("EHLO", "HELO"):
+                    f.write(b"250 fake\r\n")
+                elif cmd == "DATA":
+                    data = []; f.write(b"354 go\r\n")
+                elif cmd == "QUIT":
+                    f.write(b"221 bye\r\n"); f.flush(); break
+                else:
+                    f.write(b"250 ok\r\n")
+                f.flush()
+            conn.close()
+
+
+def test_mail_send_reaches_the_server():
+    srv = _FakeSmtp()
+    M.send({"SMTP_HOST": "127.0.0.1", "SMTP_PORT": str(srv.port), "SMTP_SECURITY": "none", "SMTP_USER": "m@x.io",
+            "SMTP_PASS": "-", "MAIL_TO": "you@x.io"}, "[worldkit] DONE r1", "all good")
+    assert len(srv.got) == 1 and "Subject: [worldkit] DONE r1" in srv.got[0] and "all good" in srv.got[0]
+
+
+def test_boot_emails_the_result_before_destroying(tmp_path, monkeypatch):
+    srv = _FakeSmtp()
+    store_run = tmp_path / "store" / "b" / "runs" / "r1"
+    store_run.mkdir(parents=True)
+    (store_run / "mail.py").write_text(open(os.path.join(ROOT, "scripts", "cloud_mail.py")).read())
+    monkeypatch.setenv("WK_MAIL", M.encode(f"SMTP_HOST=127.0.0.1\nSMTP_PORT={srv.port}\nSMTP_SECURITY=none\n"
+                                           "SMTP_USER=m@x.io\nSMTP_PASS=-\nMAIL_TO=you@x.io\n"))
+    monkeypatch.setenv("WK_PRICE", "0.40")
+    p, calls, run, _ = _boot(tmp_path)                                    # no run.json: FAILED, exit 2
+    assert p.returncode == 2 and "mail: sent" in p.stdout, p.stdout
+    assert len(srv.got) == 1
+    import email
+    msg = email.message_from_string(srv.got[0])
+    m = msg.get_payload(decode=True).decode()
+    assert msg["Subject"] == "[worldkit] FAILED r1"
+    assert "Result:   FAILED" in m and "could not fetch the run" in m and "exit 2" in m
+    assert "fetch r1" in m and "compute" in m
+    assert calls.count("DELETE") == 1                                     # and then it destroyed itself
