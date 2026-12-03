@@ -520,6 +520,22 @@ def main():
 
     t0 = time.time()
     results = []
+    unbuilt = [sid for sid, _, c in cmds if not os.path.exists(os.path.join(c[c.index("--out") + 1], "scene.json"))]
+    if hw["gpus"] and unbuilt:                               # paid GPU time spent waiting for CPU builds
+        print(f"   ! {len(unbuilt)}/{len(cmds)} scene(s) still to build on this GPU machine ({', '.join(unbuilt)}): the "
+              f"GPU waits while they build; build them first on a CPU machine (job.py --build-only) to pay only for "
+              f"rendering", flush=True)
+    # the whole run's GPU load (what is paid for), not only each shot's render window: JOB_REPORT "GPU over the run"
+    run_log = os.path.join(out, mode, "gpu_run.csv")
+    tel = None
+    if hw["gpus"] or os.environ.get("WORLDKIT_FAKE_SMI"):
+        os.makedirs(os.path.dirname(run_log), exist_ok=True)
+        try:
+            os.remove(run_log)
+        except OSError:
+            pass
+        tel = subprocess.Popen([sys.executable, os.path.join(REPO, "scripts", "gpuplan.py"), "--telemetry", run_log],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     events = []                                              # out-of-memory backoffs, watchdog, admissions
     # pipeline: while shot i renders on the GPU, shot i+1's scene builds on the CPU (render_scene.sh --build-only),
     # so the GPU never waits for a build except the first. --no-prebuild turns it off.
@@ -844,7 +860,15 @@ def main():
         lines.append(f"| {sid} | {q} | {'ok' if rc == 0 else f'FAILED ({rc})'} | {dt / 60:.1f} min"
                      + (f" ([report]({rep}))" if os.path.exists(rep) else "")
                      + (f" ([stills]({still}))" if os.path.exists(still) else "") + " |")
-    lines += ["", f"Total: {(time.time() - t0) / 60:.1f} min", "", "## GPU plan", "", "```", plan_text, "```"]
+    if tel is not None:
+        tel.terminate()
+        try:
+            tel.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            tel.kill()
+    lines += ["", f"Total: {(time.time() - t0) / 60:.1f} min"]
+    lines += gpuplan.run_util_lines(gpuplan.read_gpu_log(run_log), results)
+    lines += ["", "## GPU plan", "", "```", plan_text, "```"]
     lines += tasks.report()
     by_sid = {sid: cmd for sid, _, cmd in cmds}
     failed_l, degraded_l = [], []

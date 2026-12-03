@@ -784,8 +784,8 @@ def test_disk_for_frames(project, tmp_path):
     for s in j["shots"]:
         s["frames"] = "0-59"
     ctx = P.Ctx(*project(job=j))
-    # 2 shots x (60 final + 5 preview) frames; 1080x1920 final, 540x960 preview; class passes +60 %
-    want = 2 * (60 * 1080 * 1920 * 2 + 5 * 540 * 960 * 2) * 1.6 / 1e9
+    # 2 shots x (60 final + 5 preview) frames; 1080x1920 final and preview; class passes +60 %
+    want = 2 * (60 * 1080 * 1920 * 2 + 5 * 1080 * 1920 * 2) * 1.6 / 1e9
     assert P.frames_disk_gb(ctx) == pytest.approx(want)
 
 

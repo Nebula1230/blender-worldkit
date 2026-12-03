@@ -764,6 +764,34 @@ def telemetry_loop(path, interval=None):
                 fh.write("\n".join(rows) + "\n")
 
 
+def run_util_summary(rows):
+    """{"minutes", "mean", "busy_share" (samples >= 50 %), "idle_share" (< 5 %)} of a whole run's telemetry rows
+    (read_gpu_log), averaged over cards; None without rows."""
+    if not rows:
+        return None
+    t = [r["t"] for r in rows]
+    u = [r["util"] for r in rows]
+    return {"minutes": (max(t) - min(t)) / 60.0, "mean": sum(u) / len(u),
+            "busy_share": sum(x >= 50 for x in u) / len(u), "idle_share": sum(x < 5 for x in u) / len(u)}
+
+
+def run_util_lines(rows, results=None, target=None):
+    """JOB_REPORT lines: the GPU's load over the whole run against WORLDKIT_GPU_TARGET (70 %), and why it is low."""
+    s = run_util_summary(rows)
+    if s is None:
+        return []
+    target = _env_f("WORLDKIT_GPU_TARGET", 70.0) if target is None else target
+    ok = s["mean"] >= target
+    L = ["", "## GPU over the run", "",
+         f"- {s['minutes']:.0f} min sampled: mean {s['mean']:.0f} % (target {target:.0f} %), busy (>= 50 %) "
+         f"{100 * s['busy_share']:.0f} % of the time, idle (< 5 %) {100 * s['idle_share']:.0f} % of the time"
+         + (" — **on target**" if ok else " — **under target**")]
+    if not ok and s["idle_share"] > 0.3:
+        L.append("- the GPU mostly waited: build the scenes on a CPU machine first (`job.py --build-only` on the "
+                 "Studio) so this run only renders, and see each shot's REPORT.md per-frame phases (CPU sync vs GPU)")
+    return L
+
+
 def read_gpu_log(path, t0=None, t1=None):
     """Rows of gpu_log.csv as dicts (t, util, mem, card, cpu, ram_used), optionally only inside [t0, t1]."""
     out = []

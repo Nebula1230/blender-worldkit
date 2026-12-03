@@ -71,3 +71,15 @@ def test_render_slot_growth_when_a_running_shot_has_unclaimed_frames(tmp_path):
     with open(os.path.join(out, "queue", "status.json"), "w") as fh:
         json.dump({"t": 200.0, "unclaimed": 0, "workers": []}, fh)
     assert not job.render_work_waiting([], {}, [], [r])
+
+
+def test_run_util_summary_and_lines():
+    import gpuplan
+    rows = [{"t": 1000.0 + 2 * i, "util": u, "mem": 0, "card": 0} for i, u in enumerate([0] * 70 + [90] * 30)]
+    s = gpuplan.run_util_summary(rows)
+    assert abs(s["mean"] - 27.0) < 1e-9 and abs(s["idle_share"] - 0.7) < 1e-9 and abs(s["busy_share"] - 0.3) < 1e-9
+    L = "\n".join(gpuplan.run_util_lines(rows, target=70))
+    assert "under target" in L and "--build-only" in L
+    busy = [{"t": 1000.0 + 2 * i, "util": 85.0, "mem": 0, "card": 0} for i in range(50)]
+    assert "on target" in "\n".join(gpuplan.run_util_lines(busy, target=70))
+    assert gpuplan.run_util_lines([]) == []

@@ -1112,6 +1112,13 @@ def test_fake_rerun_resumes(fake):
         else True
 
 
+def test_fake_job_report_has_the_gpu_load_over_the_run(fake):
+    r, calls = fake([{"id": "S1"}], "--jobs", "1", est={"S1": 3000}, frames=4,
+                    env_extra={"WORLDKIT_TELEMETRY_S": "0.1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "## GPU over the run" in report(fake)
+
+
 def test_fake_frames_of_an_older_build_are_not_resumed(fake):
     """A scene built again (code changed): frames and passes rendered from the older build are removed and rendered
     again, never kept by the resume (2026-12-03: a preview had rendered day-old scenes)."""

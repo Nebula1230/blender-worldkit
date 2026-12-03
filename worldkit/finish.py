@@ -24,7 +24,9 @@ PRESETS = {
     "final":   ((720, 1280),    2,    32,            24),
     "hero":    ((1080, 1920),   1,    64,            64),
     # GPU presets (Cycles on OptiX/CUDA/HIP/oneAPI): full resolution, every frame
-    "gpu_preview": ((540, 960),  1,    16,            32),
+    # full resolution: a preview frame costs ~10 s of CPU (animation + scene sync) and 0.6 s of GPU at 540x960;
+    # 4x the pixels keeps the paid GPU busy (~2.4 s) for ~+20 % per frame and audits at the real resolution
+    "gpu_preview": ((1080, 1920), 1,   16,            32),
     "gpu_final":   ((1080, 1920), 1,   64,            128),
     "gpu_fast":    ((1080, 1920), 1,   64,            64),     # gpu_final at ~60 % of the time (OIDN cleans the rest)
     "gpu_hero":    ((2160, 3840), 1,   128,           256),
