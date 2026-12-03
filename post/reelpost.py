@@ -254,16 +254,36 @@ def frame_no(name, default):
     return int(m.group(1)) if m else default
 
 
+def pick_frames(shot_dir, source=None):
+    """The frames folder of a shot: ROOT/<id>/realism/frames (the AI realism pass, post/realism.py) when it is
+    complete (as many frames as the render), else ROOT/<id>/frames, else ROOT/<id>. source (or
+    WORLDKIT_FRAMES_SOURCE): auto (default) | render (never the AI frames) | realism (the AI frames even partial)."""
+    source = source or os.environ.get("WORLDKIT_FRAMES_SOURCE", "auto")
+    fr = os.path.join(shot_dir, "frames") if os.path.isdir(os.path.join(shot_dir, "frames")) else shot_dir
+    real = os.path.join(shot_dir, "realism", "frames")
+    if source != "render" and os.path.isdir(real):
+        n_real, n_fr = len(frames_in(real)), len(frames_in(fr))
+        if n_real and (source == "realism" or n_real >= n_fr):
+            return real
+        if n_real:
+            print(f"  {os.path.basename(shot_dir)}: realism frames incomplete ({n_real}/{n_fr}): using the render")
+    return fr
+
+
 def find_shots(root, only=None):
-    """[(shot_id, frames_dir)] for ROOT/<id>/f_*.png or ROOT/<id>/frames/f_*.png; --shots gives order and subset."""
+    """[(shot_id, frames_dir)] for ROOT/<id>/f_*.png or ROOT/<id>/frames/f_*.png (ROOT/<id>/realism/frames when the
+    AI realism pass is complete: pick_frames); --shots gives order and subset."""
     found = {}
     for d in sorted(os.listdir(root)):
         p = os.path.join(root, d)
         if not os.path.isdir(p):
             continue
-        fr = os.path.join(p, "frames") if os.path.isdir(os.path.join(p, "frames")) else p
+        fr = pick_frames(p)
         if frames_in(fr):
             found[d] = fr
+    real = sorted(d for d, f in found.items() if os.path.basename(os.path.dirname(f)) == "realism")
+    if real:
+        print(f"  AI realism frames for {', '.join(real)} (WORLDKIT_FRAMES_SOURCE=render to use the renders)")
     ids = [s for s in only.split(",") if s] if only else list(found)
     missing = [s for s in ids if s not in found]
     if missing:

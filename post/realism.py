@@ -3,6 +3,7 @@
 normals, people masks, a reference frame), so faces, skin, cloth, stone and light turn photographic while the
 layout, the camera, the hero object and its mark stay ours. Output is labelled "AI-enhanced" in OUT/CREDITS.md.
 
+    python3 post/realism.py auto OUT_DIR --spec reel.json             # all of it, nothing by hand (job.json "after")
     python3 post/realism.py serve                                     # start ComfyUI headless (tools/ComfyUI)
     python3 post/realism.py run OUT_DIR --spec reel.json [--shots A,B] [--server http://127.0.0.1:8188] [--dry-run]
     python3 post/realism.py check --spec reel.json                    # validate the spec section only
@@ -1076,6 +1077,7 @@ def cmd_serve(a):
     cmd = [py or sys.executable, os.path.join(comfy, "main.py"), "--listen", "127.0.0.1",
            "--port", str(a.port), "--disable-auto-launch"] + (a.extra or [])
     p = subprocess.Popen(cmd, cwd=comfy, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+    SERVER["proc"] = p
     t0 = time.time()
     while time.time() - t0 < a.wait:
         if Comfy(url).alive():
@@ -1085,6 +1087,87 @@ def cmd_serve(a):
             raise SystemExit(f"ComfyUI exited ({p.returncode}): see {logf.name}")
         time.sleep(2)
     raise SystemExit(f"ComfyUI not answering after {a.wait} s: see {logf.name}")
+
+
+SERVER = {}                                  # the ComfyUI process cmd_serve started (auto stops it at the end)
+
+
+def comfy_dir():
+    return os.path.abspath(_find_tool("ComfyUI")
+                           or os.path.join(os.environ.get("WORLDKIT_TOOLS") or os.path.join(REPO, "tools"), "ComfyUI"))
+
+
+def ensure_comfy(install=True):
+    """ComfyUI ready to start: unparked when scripts/studio_files.sh parked it, installed (with the Wan models,
+    scripts/prefetch_all.sh --only comfyui,wan) when missing and `install`. Returns the ComfyUI folder."""
+    comfy = comfy_dir()
+    if os.path.exists(os.path.join(comfy, "main.py")):
+        return comfy
+    root = os.environ.get("WORLDKIT_STUDIO_ROOT") or ("/teamspace/studios/this_studio"
+                                                       if os.path.isdir("/teamspace/studios/this_studio")
+                                                       else os.path.expanduser("~"))
+    parked = os.environ.get("WORLDKIT_PARKED") or os.path.join(root, ".worldkit_parked")
+    if os.path.exists(os.path.join(parked, "ComfyUI.path")):
+        log("ComfyUI is parked: unparking it (scripts/studio_files.sh unpark ComfyUI)")
+        subprocess.run(["bash", os.path.join(REPO, "scripts", "studio_files.sh"), "unpark", "ComfyUI"], check=False)
+    if not os.path.exists(os.path.join(comfy, "main.py")) and install:
+        log("ComfyUI missing: installing it with the Wan models (scripts/prefetch_all.sh --only comfyui,wan)")
+        subprocess.run(["bash", os.path.join(REPO, "scripts", "prefetch_all.sh"), "--only", "comfyui,wan"], check=False)
+    comfy = comfy_dir()
+    if not os.path.exists(os.path.join(comfy, "main.py")):
+        raise SystemExit(f"no ComfyUI in {comfy} after unpark/install: see the lines above")
+    return comfy
+
+
+def stop_server():
+    p = SERVER.pop("proc", None)
+    if p is not None and p.poll() is None:
+        import signal
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        log("ComfyUI stopped")
+
+
+def cmd_auto(a):
+    """The whole pass with nothing by hand (job.json "after" runs it once the final frames are rendered): ComfyUI
+    unparked / installed, started headless, the models checked (installed and restarted when the Wan files are
+    missing), every shot the spec lists run (cached chunks reused, hero-drift fallback to the 3D frames), the server
+    stopped. Post-production (post/reelpost.py) then uses <shot>/realism/frames when they are complete."""
+    errs = validate(section(a.spec))
+    if errs:
+        raise SystemExit("realism spec:\n  " + "\n  ".join(errs))
+    comfy = ensure_comfy(install=not a.no_install)
+    url = f"http://127.0.0.1:{a.port}"
+    serve_ns = argparse.Namespace(comfy=comfy, port=a.port, wait=a.wait, extra=[])
+    try:
+        cmd_serve(serve_ns)
+        sec = section(a.spec)
+        model = sec.get("model", "auto")
+        model = pick_model(gpu_vram_gb())[0] if model == "auto" else model
+        template = load_template(sec.get("workflow", "depth"))[0]
+        try:
+            preflight(Comfy(url), template, model)
+        except ComfyError as e:
+            if a.no_install:
+                raise SystemExit(f"realism: {e}")
+            log(f"realism: {e}: installing the models (scripts/prefetch_all.sh --only wan) and restarting ComfyUI")
+            stop_server()
+            subprocess.run(["bash", os.path.join(REPO, "scripts", "prefetch_all.sh"), "--only", "wan"], check=False)
+            cmd_serve(serve_ns)
+            preflight(Comfy(url), template, model)
+        run_ns = argparse.Namespace(path=a.path, spec=a.spec, shots=a.shots, server=url, dry_run=False, force=a.force,
+                                    allow_missing_controls=a.allow_missing_controls, keep_work=False,
+                                    timeout=a.timeout)
+        cmd_run(run_ns)
+    finally:
+        stop_server()
+    return 0
 
 
 def cmd_preset(a):
@@ -1140,6 +1223,16 @@ def main(argv=None):
     r.add_argument("--allow-missing-controls", action="store_true")
     r.add_argument("--keep-work", action="store_true", help="keep each chunk's prepared input folders")
     r.add_argument("--timeout", type=float, default=3 * 3600, help="seconds per chunk")
+    au = sub.add_parser("auto", help="everything: unpark/install ComfyUI + models, serve, run every shot, stop")
+    au.add_argument("path")
+    au.add_argument("--spec", required=True)
+    au.add_argument("--shots")
+    au.add_argument("--port", type=int, default=8188)
+    au.add_argument("--wait", type=float, default=600)
+    au.add_argument("--force", action="store_true")
+    au.add_argument("--allow-missing-controls", action="store_true")
+    au.add_argument("--no-install", action="store_true", help="never install ComfyUI or models (fail instead)")
+    au.add_argument("--timeout", type=float, default=3 * 3600, help="seconds per chunk")
     c = sub.add_parser("check", help="validate the spec's realism section")
     c.add_argument("--spec", required=True)
     s = sub.add_parser("serve", help="start ComfyUI headless on 127.0.0.1 (extra ComfyUI args after --)")
@@ -1161,7 +1254,8 @@ def main(argv=None):
     ac.add_argument("--name")
     ac.add_argument("--note")
     a = ap.parse_args(argv)
-    fn = {"run": cmd_run, "check": cmd_check, "serve": cmd_serve, "preset": cmd_preset, "accept": cmd_accept}[a.cmd]
+    fn = {"run": cmd_run, "auto": cmd_auto, "check": cmd_check, "serve": cmd_serve, "preset": cmd_preset,
+          "accept": cmd_accept}[a.cmd]
     res = fn(a)
     return res if isinstance(res, int) else 0
 

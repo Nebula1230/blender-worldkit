@@ -1045,6 +1045,16 @@ def test_realism_models_on_the_gpu_machine(project, tmp_path):
     assert st(rep, "env ComfyUI") == P.PASS and st(rep, "realism models") == P.PASS, why(rep, "realism models")
 
 
+def test_realism_auto_after_the_final_installs_what_is_missing(project):
+    """job.json after = post/realism.py auto: a missing ComfyUI or Wan model is installed by the pass itself (WARN)."""
+    r = reel_data(realism={"model": "wan21-vace-1.3b", "shots": {"A": {"prompt": "x"}}})
+    j = job_data()
+    j["after"] = "python3 {repo}/post/realism.py auto {out} --spec {project}/reel.json"
+    jp, sp = project(job=j, reel=r)
+    rep = run_pf(jp, sp, target="gpu", hw="L4")
+    assert st(rep, "env ComfyUI") == P.WARN and st(rep, "realism models") == P.WARN
+
+
 def test_build_without_sceneqa_or_estimate(project):
     jp, sp = project()
     ctx = P.Ctx(jp, sp)

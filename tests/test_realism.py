@@ -348,3 +348,38 @@ def test_auto_model_fits_the_card():
     assert R.pick_model(16) == ("wan21-vace-1.3b", False)         # T4: the small model
     assert R.pick_model(None) == ("wan21-vace-1.3b", False)
     assert R.validate({"model": "auto"}) == [] or all("model" not in e for e in R.validate({"model": "auto"}))
+
+
+def test_auto_runs_the_whole_pass_with_nothing_by_hand(tmp_path, comfy, monkeypatch):
+    """realism.py auto (job.json "after"): ComfyUI ready, served, models checked, every shot run, server stopped."""
+    root = str(tmp_path / "final")
+    os.makedirs(root)
+    make_shot(root)
+    spec = tmp_path / "reel.json"
+    spec.write_text(json.dumps({"realism": SEC}))
+    calls = []
+    monkeypatch.setattr(R, "ensure_comfy", lambda install=True: calls.append(("ensure", install)) or str(tmp_path))
+    monkeypatch.setattr(R, "cmd_serve", lambda ns: calls.append(("serve", ns.port)) or 0)
+    monkeypatch.setattr(R, "stop_server", lambda: calls.append(("stop",)))
+    port = int(comfy.client.url.rsplit(":", 1)[1])
+    assert R.main(["auto", root, "--spec", str(spec), "--port", str(port)]) == 0
+    assert calls[0] == ("ensure", True) and ("serve", port) in calls and calls[-1] == ("stop",)
+    assert len(R.frames_in(os.path.join(root, "A", "realism", "frames"))) == 40
+    assert os.path.exists(os.path.join(root, "REALISM.md"))
+
+
+def test_post_prefers_complete_realism_frames(tmp_path, monkeypatch):
+    import sys
+    sys.path.insert(0, os.path.join(REPO, "post"))
+    import reelpost
+    d = make_shot(str(tmp_path), n=6)
+    assert reelpost.pick_frames(d).endswith(os.path.join("A", "frames"))
+    os.makedirs(os.path.join(d, "realism", "frames"))
+    for f in range(3):                                              # incomplete: the render is used
+        R.write_png(os.path.join(d, "realism", "frames", f"f_{f:04d}.png"), W, H, frame(f))
+    assert reelpost.pick_frames(d).endswith(os.path.join("A", "frames"))
+    for f in range(3, 6):
+        R.write_png(os.path.join(d, "realism", "frames", f"f_{f:04d}.png"), W, H, frame(f))
+    assert reelpost.pick_frames(d).endswith(os.path.join("realism", "frames"))
+    monkeypatch.setenv("WORLDKIT_FRAMES_SOURCE", "render")
+    assert reelpost.pick_frames(d).endswith(os.path.join("A", "frames"))

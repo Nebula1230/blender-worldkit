@@ -2152,11 +2152,18 @@ def check_envs(ctx, rep):
         return
     for name, (why, setup) in sorted(ctx.needs_envs.items()):
         st, py = env_status(name)
-        if st == "parked":
+        auto = name in AUTO_UNPARK and AUTO_UNPARK[name] in str((ctx.job or {}).get("after") or "")
+        if st == "parked" and auto:
+            rep.add(S, f"env {name}", WARN, f"{name} (for {why}) is parked: {AUTO_UNPARK[name]} unparks it when it "
+                    "runs (a few minutes)", f"bash scripts/studio_files.sh unpark {name}")
+        elif st == "parked":
             rep.add(S, f"env {name}", FAIL, f"{name} (for {why}) is parked (scripts/studio_files.sh)",
                     f"bash scripts/studio_files.sh unpark {name}")
         elif st == "ok":
             rep.add(S, f"env {name}", PASS, f"{py} (for {why})")
+        elif gpu and auto:
+            rep.add(S, f"env {name}", WARN, f"{name} (for {why}) is not installed here: {AUTO_UNPARK[name]} (job.json "
+                    "after) installs it when it runs (again on every job copy): install it once on the Studio", setup)
         elif gpu:
             rep.add(S, f"env {name}", FAIL, f"{name} (for {why}) is not installed here", setup)
         else:
@@ -2179,10 +2186,23 @@ def check_envs(ctx, rep):
             miss.append(realism.CLIP)
         if not have(("vae",), realism.VAE):
             miss.append(realism.VAE)
-        if miss:
+        auto = AUTO_UNPARK["ComfyUI"] in str((ctx.job or {}).get("after") or "")
+        if miss and not auto:
             rep.add(S, "realism models", FAIL, f"missing: {short(miss, 4)}", TASK_ENVS["realism.py"][1])
+        elif miss and env_status("ComfyUI")[0] == "parked":
+            rep.add(S, "realism models", SKIP, "ComfyUI is parked: its models are checked once it is unparked "
+                    "(post/realism.py auto)")
+        elif miss:
+            rep.add(S, "realism models", WARN, f"missing: {short(miss, 4)}: post/realism.py auto installs them when "
+                    "it runs (tens of GB, again on every job copy): install them once on the Studio instead",
+                    "bash scripts/prefetch_all.sh --only comfyui,wan")
         else:
             rep.add(S, "realism models", PASS, f"{comfy}: {model} weights, {realism.CLIP}, {realism.VAE}")
+
+
+# tools that unpark (or install) their own environment when they run: when the job runs them (job.json "after"),
+# a parked or missing env is a WARN, not a NO-GO
+AUTO_UNPARK = {"ComfyUI": "realism.py auto"}
 
 
 def check_disk(ctx, rep):
