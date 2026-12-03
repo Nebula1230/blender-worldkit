@@ -346,13 +346,18 @@ PULL_ERROR = re.compile(r"retrying|error|denied|unauthori[sz]ed|not found|manife
                         r"time[d ]*out|toomanyrequests", re.I)
 
 
+PULL_STALL_MIN = 15   # a boot past boot_min is still alive while the provider's pull message changes this often
+PULL_MAX_MIN = 90     # ... but never past this (a pull that slow belongs to a host too slow to keep)
+
+
 def watch_decision(rec, status, finished, state, now, boot_min=15, stale_min=5, msg="", err_since=None,
-                   grace_min=3):
+                   grace_min=3, moved=None):
     """(action, reason, host_fault) for one run. action: "destroy", "gone" (nothing left to watch), "error" (something
     is wrong: destroyed once it has lasted grace_min; the caller passes err_since, when it was first seen) or "wait".
     state: the machine's state ("running", "loading", "created", "stopped", "exited", "offline"...) or None if gone;
     msg: the provider's status message (Vast: the image pull's progress or error). host_fault: the host is to blame
-    (its pull, its network, it went away), so later launches skip it."""
+    (its pull, its network, it went away), so later launches skip it. moved: when msg last changed (the pull advancing:
+a large image outlasts boot_min while every layer still completes)."""
     if state is None:
         return "gone", "the machine no longer exists", False
     rented = _ts(rec.get("rented")) or now
@@ -372,8 +377,13 @@ def watch_decision(rec, status, finished, state, now, boot_min=15, stale_min=5, 
     elif state in ("exited", "stopped", "paused"):
         err, host = f"the machine is {state} but the run did not finish", not status
     elif not status:
-        if age_min > boot_min:
+        still = (now - moved) / 60 if moved is not None and msg else None
+        if age_min > boot_min and still is not None and still <= PULL_STALL_MIN and age_min <= PULL_MAX_MIN:
+            pass                                                 # slow, but the pull advances
+        elif age_min > boot_min:
             err = f"no heartbeat {age_min:.0f} min after renting (the boot never started: image pull, host?)"
+            if still is not None:
+                err += f"; pull message unchanged for {still:.0f} min"
     else:
         beat_min = (now - (_ts(status.get("time")) or rented)) / 60
         if beat_min > stale_min:
@@ -488,19 +498,41 @@ def image_tag(target, registry):
     return r.stdout.strip()
 
 
+MANIFEST_TYPES = ("application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,"
+                  "application/vnd.docker.distribution.manifest.list.v2+json,"
+                  "application/vnd.docker.distribution.manifest.v2+json")
+
+
+def _manifest(tag, ref=None, method="GET"):
+    """The registry's manifest of tag (or of ref, a digest in tag's repository), fetched without a login."""
+    name, _, tref = tag.rpartition(":")
+    host, _, repo = name.partition("/")
+    tok = json.load(urllib.request.urlopen(f"https://{host}/token?scope=repository:{repo}:pull", timeout=20))
+    req = urllib.request.Request(f"https://{host}/v2/{repo}/manifests/{ref or tref}", method=method, headers={
+        "Authorization": f"Bearer {tok.get('token', '')}", "Accept": MANIFEST_TYPES})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return r.status, (json.load(r) if method == "GET" else None)
+
+
 def image_public(tag):
     """True when the registry serves the image's manifest without a login (what a rented machine does)."""
-    name, _, ref = tag.rpartition(":")
-    host, _, repo = name.partition("/")
     try:
-        tok = json.load(urllib.request.urlopen(f"https://{host}/token?scope=repository:{repo}:pull", timeout=20))
-        req = urllib.request.Request(f"https://{host}/v2/{repo}/manifests/{ref}", method="HEAD", headers={
-            "Authorization": f"Bearer {tok.get('token', '')}",
-            "Accept": "application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,"
-                      "application/vnd.docker.distribution.manifest.v2+json"})
-        return urllib.request.urlopen(req, timeout=20).status == 200
+        return _manifest(tag, method="HEAD")[0] == 200
     except Exception:
         return False
+
+
+def image_gb(tag, default=3.6):
+    """The image's download in GB (its compressed layers, linux/amd64), or default when the registry does not say."""
+    try:
+        m = _manifest(tag)[1]
+        if "manifests" in m:                                     # an index: the amd64 image in it
+            pick = [x for x in m["manifests"] if x.get("platform", {}).get("architecture") == "amd64"
+                    and x.get("platform", {}).get("os", "linux") == "linux"]
+            m = _manifest(tag, (pick or m["manifests"])[0]["digest"])[1]
+        return sum(int(x.get("size", 0)) for x in m.get("layers", [])) / 1e9 or default
+    except Exception:
+        return default
 
 
 # ------------------------------------------------------------------ local run records
@@ -745,13 +777,14 @@ def cmd_launch(a):
                 "then make the package public")
         print(f"== run {run}: {os.path.relpath(job_path)} {' '.join(job_args)}")
         print(f"   engine  {eng['commit'][:12]} on {eng['branch']}   project {proj['commit'][:12]} on {proj['branch']}")
-        print(f"   image   {image}")
+        img_gb = image_gb(image)
+        print(f"   image   {image} ({img_gb:.1f} GB to download)")
         root_rel, items = (input_plan(job_path) if a.no_sync else
                            do_sync(st, job_path, a.data_exclude if a.data_exclude is not None else DEFAULT_DATA_EXCLUDE,
                                    dry=a.dry_run))
         from worldkit import config
         excl = a.data_exclude if a.data_exclude is not None else DEFAULT_DATA_EXCLUDE
-        down_gb = 3.6 + du_gb([config.DATA], excl) + du_gb([s for s, _ in items])
+        down_gb = img_gb + du_gb([config.DATA], excl) + du_gb([s for s, _ in items])
         spec = {"run": run, "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                 "image": image, "mode": mode, "job": os.path.relpath(job_path, proj["top"]), "job_args": job_args,
                 "engine": {k: eng[k] for k in ("dir", "branch", "commit")},
@@ -978,6 +1011,7 @@ def cmd_watch(a):
         open(pf, "w").write(str(os.getpid()))
         pid_files[r] = pf
     err_since = {}                                               # run -> when its current error was first seen
+    seen = {}                                                    # run -> (provider message, when it last changed)
     try:
         while todo:
             for r in list(todo):
@@ -991,8 +1025,10 @@ def cmd_watch(a):
                     print(f"[{stamp}] {r}: cannot check ({e}); retrying", flush=True)
                     continue
                 now = time.time()
+                if msg and seen.get(r, ("",))[0] != msg:
+                    seen[r] = (msg, now)
                 action, why, host_fault = watch_decision(rec, status, fin, state, now, a.boot_min, a.stale_min, msg,
-                                                         err_since.get(r), a.grace_min)
+                                                         err_since.get(r), a.grace_min, seen.get(r, (0, None))[1])
                 if action == "error":
                     err_since.setdefault(r, now)
                 else:

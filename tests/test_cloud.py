@@ -242,6 +242,19 @@ def test_watch_waits_the_grace_then_destroys():
     assert C.watch_decision(_rec(), st, None, "running", now + 9 * 60, err_since=now + 5 * 60)[0] == "destroy"
 
 
+def test_watch_gives_an_advancing_pull_time():
+    """The 47 GB ai image outlasted boot_min while every layer still completed: alive, not the host's fault."""
+    msg = "e519f05c9dcf: Pull complete"
+    now = T0 + 20 * 60                                                            # past boot_min (15)
+    assert C.watch_decision(_rec(), None, None, "loading", now, msg=msg, moved=now - 60)[0] == "wait"
+    a, why, host = C.watch_decision(_rec(), None, None, "loading", now, msg=msg, moved=now - 16 * 60)
+    assert a == "error" and "unchanged for 16 min" in why and host                # stalled: the host's pull
+    late = T0 + (C.PULL_MAX_MIN + 1) * 60                                         # advancing, but too slow to keep
+    assert C.watch_decision(_rec(), None, None, "loading", late, msg=msg, moved=late - 60)[0] == "error"
+    assert C.watch_decision(_rec(), None, None, "loading", now, msg="", moved=now - 60)[0] == "error"   # no message
+    assert C.watch_decision(_rec(), None, None, "loading", T0 + 10 * 60, msg=msg)[0] == "wait"         # within boot
+
+
 def test_watch_leaves_a_paused_interruptible_machine():
     st = {"time": _iso(T0), "phase": "running"}
     assert C.watch_decision(_rec(bid=0.2), st, None, "stopped", T0 + 90 * 60)[0] == "wait"
