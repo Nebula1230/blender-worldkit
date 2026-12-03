@@ -2,6 +2,7 @@
 """Run a job manifest on a disposable cloud GPU (Vast.ai). Nothing on the rented machine needs keeping: code, tools,
 data and results each have their own home, so a machine is destroyed after every run and the next one starts clean.
 
+    python3 scripts/cloud.py keys r2 | vast                 # type the keys in (hidden), saved chmod 600
     python3 scripts/cloud.py check                          # keys, tools, storage, image: what is missing
     python3 scripts/cloud.py sync JOB.json                  # upload engine data + the job's inputs (changed files only)
     python3 scripts/cloud.py launch JOB.json --preview      # rent a GPU, run job.py there, stream results to storage
@@ -444,6 +445,54 @@ def last_run():
     return max(runs, key=lambda r: runs[r].get("created", "")) if runs else None
 
 
+def write_secret(path, text):
+    """Create or replace a key file readable by its owner only (never world-readable, not even briefly)."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def r2_text(key_id, secret, endpoint, bucket):
+    """The r2 key file, after checking the values look right (a pasted endpoint often carries the bucket name)."""
+    key_id, secret, endpoint, bucket = (x.strip() for x in (key_id, secret, endpoint, bucket))
+    m = re.match(r"^(https://[a-z0-9]+(?:\.[a-z]+)?\.r2\.cloudflarestorage\.com)(?:/([^/]+))?/?$", endpoint)
+    if not m:
+        raise ValueError("the endpoint is https://<account id>.r2.cloudflarestorage.com (R2 -> bucket -> Settings -> S3 API)")
+    if m.group(2) and not bucket:
+        bucket = m.group(2)
+    if not re.match(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", bucket):
+        raise ValueError(f"bucket name {bucket!r}: lowercase letters, digits and dashes")
+    if not re.match(r"^[A-Za-z0-9]{16,128}$", key_id) or not re.match(r"^[A-Za-z0-9]{16,128}$", secret):
+        raise ValueError("the Access Key ID and the Secret Access Key are long strings of letters and digits")
+    return f"R2_ACCESS_KEY_ID={key_id}\nR2_SECRET_ACCESS_KEY={secret}\nR2_ENDPOINT={m.group(1)}\nR2_BUCKET={bucket}\n"
+
+
+def cmd_keys(a):
+    import getpass
+    if a.which == "r2":
+        path = os.path.join(CONF, "r2")
+        try:
+            text = r2_text(getpass.getpass("R2 Access Key ID (hidden): "), getpass.getpass("R2 Secret Access Key (hidden): "),
+                           input("R2 endpoint (https://<id>.r2.cloudflarestorage.com): "), input("Bucket name: "))
+        except ValueError as e:
+            die(f"not saved: {e}")
+    else:
+        path = os.path.join(CONF, "vast_key")
+        k = getpass.getpass("Vast.ai API key (hidden): ").strip()
+        if not re.match(r"^[A-Za-z0-9]{20,}$", k):
+            die("not saved: a Vast API key is a long string of letters and digits (Account -> API Keys)")
+        text = k + "\n"
+    write_secret(path, text)
+    print(f"saved {path} (only you can read it). Next: python3 scripts/cloud.py check")
+    return 0
+
+
 # ------------------------------------------------------------------ commands
 def cmd_check(a):
     ok = True
@@ -864,6 +913,8 @@ def cmd_list(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    k = sub.add_parser("keys")
+    k.add_argument("which", choices=("r2", "vast"))
     c = sub.add_parser("check")
     c.add_argument("--registry")
     s = sub.add_parser("sync")
@@ -925,7 +976,7 @@ def main(argv=None):
     argv = argv[:argv.index("--")] if "--" in argv else argv
     a = ap.parse_args(argv)
     a.job_args = extra
-    return {"check": cmd_check, "sync": cmd_sync, "launch": cmd_launch, "status": cmd_status, "logs": cmd_logs,
+    return {"keys": cmd_keys, "check": cmd_check, "sync": cmd_sync, "launch": cmd_launch, "status": cmd_status, "logs": cmd_logs,
             "fetch": cmd_fetch, "stop": cmd_stop, "list": cmd_list, "watch": cmd_watch}[a.cmd](a)
 
 
