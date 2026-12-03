@@ -283,13 +283,19 @@ class Vast:
 
 
 # ------------------------------------------------------------------ pure parts (tests/test_cloud.py)
-def vast_query(gpu=None, min_vram=None, disk_gb=80, datacenter=False, extra="", base=DEFAULT_QUERY):
+def vast_query(gpu=None, min_vram=None, disk_gb=80, datacenter=False, extra="", base=DEFAULT_QUERY, min_ram=64,
+               min_cpus=16):
+    """Vast search query. Vast's query units are GB for gpu_ram and cpu_ram (the offers it returns give MB)."""
     q = [base, f"disk_space>={int(disk_gb)}"]
+    if min_ram:      # scene builds and big textures need host RAM: the Lightning L4 box (29 GB) ran out
+        q.append(f"cpu_ram>={float(min_ram):g}")
+    if min_cpus:     # the CPU prebuilds the next shot while the GPU renders
+        q.append(f"cpu_cores_effective>={float(min_cpus):g}")
     if gpu:
         names = [g.strip().replace(" ", "_") for g in gpu.split(",") if g.strip()]
         q.append(f"gpu_name={names[0]}" if len(names) == 1 else "gpu_name in [" + ",".join(names) + "]")
     if min_vram:
-        q.append(f"gpu_ram>={float(min_vram) * 1024:.0f}")
+        q.append(f"gpu_ram>={float(min_vram):g}")
     if datacenter:
         q.append("datacenter=true")
     if extra:
@@ -776,7 +782,8 @@ def cmd_launch(a):
     if docker:
         return launch_docker(a, run, spec, image, env, conf, job_local)
     hours = a.hours or 1.0
-    query = vast_query(a.gpu, a.min_vram, a.disk, a.datacenter, a.query or "")
+    query = vast_query(a.gpu, a.min_vram, a.disk, a.datacenter, a.query or "", min_ram=a.min_ram,
+                       min_cpus=a.min_cpus)
     offers = vast.offers(query, a.interruptible) or []
     if not offers:
         die(f"no offer matches: {query}")
@@ -1132,7 +1139,9 @@ def main(argv=None):
     la.add_argument("--image", help="explicit image tag (default: the target's tag for the current setup)")
     la.add_argument("--registry")
     la.add_argument("--gpu", default="RTX_4090", help="GPU name(s), comma-separated (Vast names: RTX_4090,L40S)")
-    la.add_argument("--min-vram", type=float, help="GB")
+    la.add_argument("--min-vram", type=float, help="GB of GPU memory")
+    la.add_argument("--min-ram", type=float, default=64.0, help="GB of host RAM (64; 0 = any)")
+    la.add_argument("--min-cpus", type=float, default=16.0, help="CPU cores for the instance (16; 0 = any)")
     la.add_argument("--disk", type=float, default=80.0, help="GB of disk (default 80)")
     la.add_argument("--datacenter", action="store_true", help="datacenter hosts only (safer for keys, pricier)")
     la.add_argument("--query", help="extra Vast search filters, e.g. 'geolocation in [FR,DE,NL]'")

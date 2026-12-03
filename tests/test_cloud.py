@@ -41,8 +41,11 @@ def test_vast_query():
     q = C.vast_query("RTX_4090", disk_gb=80)
     assert "gpu_name=RTX_4090" in q and "disk_space>=80" in q and "reliability>0.99" in q and "verified=true" in q
     q = C.vast_query("RTX 4090, L40S", min_vram=24, datacenter=True, extra="geolocation in [FR,DE]")
-    assert "gpu_name in [RTX_4090,L40S]" in q and "gpu_ram>=24576" in q and "datacenter=true" in q
+    assert "gpu_name in [RTX_4090,L40S]" in q and "gpu_ram>=24 " in q and "datacenter=true" in q   # Vast: GB
     assert q.endswith("geolocation in [FR,DE]")
+    assert "cpu_ram>=64 " in q and "cpu_cores_effective>=16 " in q                # the default host minimums
+    q = C.vast_query("RTX_4090", min_ram=0, min_cpus=0)
+    assert "cpu_ram" not in q and "cpu_cores" not in q
 
 
 def test_rank_counts_bandwidth_and_storage():
