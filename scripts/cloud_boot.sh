@@ -53,10 +53,10 @@ finish() {   # exit code
   local code="$1"
   FINISHING=1
   [[ -n "${SYNC_PID:-}" ]] && kill "$SYNC_PID" 2>/dev/null
-  [[ -n "${BEAT_PID:-}" ]] && kill "$BEAT_PID" 2>/dev/null
   now > "$W/ended"
-  status "$([[ $code == 0 ]] && echo done || echo failed)" "exit $code"
-  push_out
+  status "$([[ $code == 0 ]] && echo done || echo failed)" "exit $code; pushing the outputs"
+  push_out             # the heartbeat beats on meanwhile: a long final upload is not a dead machine to the guard
+  [[ -n "${BEAT_PID:-}" ]] && kill "$BEAT_PID" 2>/dev/null
   echo "$code" > "$W/EXIT"
   "${RCLONE[@]}" copyto "$W/EXIT" "$R/$([[ $code == 0 ]] && echo DONE || echo FAILED)"
   self_destroy

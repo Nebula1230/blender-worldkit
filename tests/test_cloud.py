@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -208,22 +209,66 @@ def test_bill_from_real_times():
 @pytest.mark.parametrize("status,finished,state,minutes,action,why", [
     (None, None, None, 5, "gone", "no longer exists"),
     (None, None, "loading", 10, "wait", "starting"),
-    (None, None, "loading", 30, "destroy", "never started"),                       # image pull failed, host broken
+    (None, None, "loading", 20, "destroy", "never started"),                       # silent: grace 0 here
     ({"time": 0, "phase": "running"}, None, "running", 50, "destroy", "heartbeat stopped"),
-    ({"time": 45, "phase": "running", "frames": 3}, None, "running", 50, "wait", "running"),
+    ({"time": 47, "phase": "running", "frames": 3}, None, "running", 50, "wait", "running"),
     ({"time": 45, "phase": "done"}, "DONE", "running", 50, "destroy", "self-destroy did not happen"),
     ({"time": 12 * 60 + 40, "phase": "running"}, None, "running", 12 * 60 + 41, "destroy", "time cap"),
+    ({"time": 49, "phase": "running"}, None, "offline", 50, "destroy", "offline"),
+    ({"time": 49, "phase": "running"}, None, "exited", 50, "destroy", "did not finish"),
 ])
 def test_watch_decision(status, finished, state, minutes, action, why):
     st = dict(status, time=_iso(T0 + status["time"] * 60)) if status else None
-    got, reason = C.watch_decision(_rec(), st, finished, state, T0 + minutes * 60)
-    assert got == action and why in reason
+    got, reason, _ = C.watch_decision(_rec(), st, finished, state, T0 + minutes * 60, grace_min=0)
+    assert got == action and why in reason, reason
+
+
+def test_watch_waits_the_grace_then_destroys():
+    now = T0 + 6 * 60
+    msg = "b52e5eea86aa: Retrying in 1 second"                                    # the first real run's stuck pull
+    a, why, host = C.watch_decision(_rec(), None, None, "loading", now, msg=msg)
+    assert a == "error" and "image pull fails" in why and "3 min" in why and host
+    assert C.watch_decision(_rec(), None, None, "loading", now + 120, msg=msg, err_since=now)[0] == "error"
+    a, why, host = C.watch_decision(_rec(), None, None, "loading", now + 180, msg=msg, err_since=now)
+    assert a == "destroy" and host
+    assert C.watch_decision(_rec(), None, None, "loading", now, msg="Downloading 1.2GB/3.5GB")[0] == "wait"
+    st = {"time": _iso(now - 60), "phase": "running"}                            # booted: pull messages are old news
+    assert C.watch_decision(_rec(), st, None, "running", now, msg="Retrying in 1 second")[0] == "wait"
+    st = {"time": _iso(now - 6 * 60), "phase": "running"}                         # stale heartbeat: error, then destroy
+    assert C.watch_decision(_rec(), st, None, "running", now + 9 * 60)[0] == "error"
+    assert C.watch_decision(_rec(), st, None, "running", now + 9 * 60, err_since=now + 5 * 60)[0] == "destroy"
 
 
 def test_watch_leaves_a_paused_interruptible_machine():
     st = {"time": _iso(T0), "phase": "running"}
     assert C.watch_decision(_rec(bid=0.2), st, None, "stopped", T0 + 90 * 60)[0] == "wait"
-    assert C.watch_decision(_rec(), st, None, "stopped", T0 + 90 * 60)[0] == "destroy"    # on-demand: stuck, billing
+    a, _, host = C.watch_decision(_rec(), st, None, "stopped", T0 + 90 * 60, grace_min=0)
+    assert a == "destroy" and not host                                    # on-demand: stuck, billing; ours, not the host's
+
+
+def test_watch_loop_counts_the_grace_across_checks(monkeypatch, tmp_path):
+    monkeypatch.setattr(C, "STATE", str(tmp_path))
+    C.save_run("r1", dict(_rec(), instance=9, rented=_iso(time.time() - 60), offer={"id": 1, "machine_id": 5}))
+
+    class Store:
+        def __init__(self, conf):
+            pass
+
+        def cat(self, *a):
+            return None
+
+        def exists(self, *a):
+            return False
+    destroyed, clock = [], [time.time()]
+    monkeypatch.setattr(C, "Store", Store)
+    monkeypatch.setattr(C, "store_conf", lambda: {})
+    monkeypatch.setattr(C, "_destroy", lambda rec: destroyed.append(rec["instance"]))
+    monkeypatch.setattr(C, "machine_state", lambda rec: ("loading", "abc: Retrying in 5 seconds"))
+    monkeypatch.setattr(C.time, "time", lambda: clock[0])
+    monkeypatch.setattr(C.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    C.main(["watch", "r1", "--interval", "60"])                           # error at t, t+1, t+2 min; destroyed at t+3
+    assert destroyed == [9] and C.load_runs()["r1"]["ended"]
+    assert {"m5", "o1"} <= set(json.load(open(tmp_path / "bad_hosts.json")))   # the host is skipped next time
 
 
 def test_r2_key_file_checks_the_values_and_stays_private(tmp_path):

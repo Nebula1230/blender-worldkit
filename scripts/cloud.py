@@ -33,9 +33,12 @@ Layers (docs/gpu.md "Container image" and "Cloud runs"):
          the R2 token to the bucket); the Vast account key never leaves this machine: an instance destroys itself
          with the per-instance key Vast gives it (CONTAINER_API_KEY).
 Guard (`watch`, started by launch unless --no-watch; log in out/cloud/watch-<run>.log): every minute it reads the
-run's heartbeat (status.json, rewritten every 60 s by the machine) and destroys the machine when it never started
-the boot (--boot-min, 25), its heartbeat stopped while it runs (--stale-min, 20), it is past --max-hours + 30 min,
-or it finished and its self-destroy did not happen. A paused interruptible machine is left alone (it resumes).
+run's heartbeat (status.json, rewritten every 60 s by the machine) and the provider's state. Errors: the image pull
+fails (Vast's status message: retrying, denied, no space...), the host goes offline, the machine exited or stopped
+before the run finished, no heartbeat --boot-min (15) after renting, heartbeat stopped for --stale-min (5). An error
+that lasts --grace-min (3) destroys the machine (a passing hiccup clears and is forgotten); a host at fault is
+skipped by later launches (out/cloud/bad_hosts.json). Destroyed at once: past --max-hours + 30 min, or finished and
+its self-destroy did not happen. A paused interruptible machine is left alone (it resumes).
 It stops when the run is over; it needs this computer awake (`cloud.py watch` again after a reboot).
 Bill: the prices are recorded at rental (price/h, the host's $/GB in and out, $/GB-month disk) and the run is billed
 from its real times (rented -> ended): compute + bandwidth + storage, an estimate shown by status and list.
@@ -312,28 +315,50 @@ def bill(rec, status=None, now=None):
             "storage": round(storage, 3), "total": round(compute + bandwidth + storage, 2)}
 
 
-def watch_decision(rec, status, finished, state, now, boot_min=25, stale_min=20):
-    """(action, reason) for one run: "destroy", "gone" (nothing left to watch) or "wait".
-    state: the machine's state ("running", "loading", "created", "stopped", "exited", "offline"...) or None if gone."""
+PULL_ERROR = re.compile(r"retrying|error|denied|unauthori[sz]ed|not found|manifest unknown|no space|failed|"
+                        r"time[d ]*out|toomanyrequests", re.I)
+
+
+def watch_decision(rec, status, finished, state, now, boot_min=15, stale_min=5, msg="", err_since=None,
+                   grace_min=3):
+    """(action, reason, host_fault) for one run. action: "destroy", "gone" (nothing left to watch), "error" (something
+    is wrong: destroyed once it has lasted grace_min; the caller passes err_since, when it was first seen) or "wait".
+    state: the machine's state ("running", "loading", "created", "stopped", "exited", "offline"...) or None if gone;
+    msg: the provider's status message (Vast: the image pull's progress or error). host_fault: the host is to blame
+    (its pull, its network, it went away), so later launches skip it."""
     if state is None:
-        return "gone", "the machine no longer exists"
+        return "gone", "the machine no longer exists", False
     rented = _ts(rec.get("rented")) or now
     age_min = (now - rented) / 60
     if finished:
-        return "destroy", f"run {finished} but the machine still exists (self-destroy did not happen)"
+        return "destroy", f"run {finished} but the machine still exists (self-destroy did not happen)", False
     cap = float(rec.get("max_hours") or 12) + 0.5
     if age_min > cap * 60:
-        return "destroy", f"past the time cap ({cap - 0.5:g} h + 30 min)"
-    if not status:
-        if age_min > boot_min:
-            return "destroy", f"no heartbeat {age_min:.0f} min after renting (the boot never started: image pull, host?)"
-        return "wait", "starting"
+        return "destroy", f"past the time cap ({cap - 0.5:g} h + 30 min)", False
     if state in ("stopped", "paused") and rec.get("bid"):
-        return "wait", "paused by the host (interruptible): resumes by itself"
-    beat_min = (now - (_ts(status.get("time")) or rented)) / 60
-    if beat_min > stale_min:
-        return "destroy", f"heartbeat stopped {beat_min:.0f} min ago (machine {state})"
-    return "wait", f"{status.get('phase')}, {status.get('frames')} frame(s)"
+        return "wait", "paused by the host (interruptible): resumes by itself", False
+    err, host = None, True
+    if not status and msg and PULL_ERROR.search(msg):
+        err = f"the image pull fails on this host ({msg.strip()[:120]})"
+    elif state == "offline":
+        err = "the host went offline"
+    elif state in ("exited", "stopped", "paused"):
+        err, host = f"the machine is {state} but the run did not finish", not status
+    elif not status:
+        if age_min > boot_min:
+            err = f"no heartbeat {age_min:.0f} min after renting (the boot never started: image pull, host?)"
+    else:
+        beat_min = (now - (_ts(status.get("time")) or rented)) / 60
+        if beat_min > stale_min:
+            err = f"heartbeat stopped {beat_min:.0f} min ago (machine {state})"
+    if err:
+        t = now if err_since is None else err_since
+        if now - t >= grace_min * 60:
+            return "destroy", err + (f" for {(now - t) / 60:.0f} min" if grace_min else ""), host
+        return "error", f"{err}: destroyed in {grace_min - (now - t) / 60:.0f} min unless it clears", host
+    if not status:
+        return "wait", "starting" + (f" ({msg.strip()[:80]})" if msg else ""), False
+    return "wait", f"{status.get('phase')}, {status.get('frames')} frame(s)", False
 
 
 def run_id(name, mode, now=None):
@@ -797,11 +822,14 @@ def _destroy(rec):
 
 
 def machine_state(rec):
-    """The machine's state string, or None when it no longer exists."""
+    """(state, status message) of the machine; state None when it no longer exists."""
     if rec.get("provider") == "docker":
         st = _docker_state(rec["instance"])
-        return None if st in (None, "removing", "dead") else st
-    return vast_state_in(Vast(vast_key()).instances(), rec["instance"])     # CloudError when Vast is unreachable
+        return (None if st in (None, "removing", "dead") else st), ""
+    inst = _vast_state(Vast(vast_key()), rec["instance"])                  # CloudError when Vast is unreachable
+    if inst is None:
+        return None, ""
+    return inst.get("actual_status") or inst.get("cur_state") or "unknown", inst.get("status_msg") or ""
 
 
 def vast_state_in(instances, iid):
@@ -887,6 +915,7 @@ def cmd_watch(a):
         os.makedirs(STATE, exist_ok=True)
         open(pf, "w").write(str(os.getpid()))
         pid_files[r] = pf
+    err_since = {}                                               # run -> when its current error was first seen
     try:
         while todo:
             for r in list(todo):
@@ -895,11 +924,17 @@ def cmd_watch(a):
                 try:
                     status = json.loads(st.cat("runs", r, "status.json") or "null")
                     fin = "DONE" if st.exists("runs", r, "DONE") else "FAILED" if st.exists("runs", r, "FAILED") else None
-                    state = machine_state(rec)
+                    state, msg = machine_state(rec)
                 except CloudError as e:                        # no network here: decide nothing, check again later
                     print(f"[{stamp}] {r}: cannot check ({e}); retrying", flush=True)
                     continue
-                action, why = watch_decision(rec, status, fin, state, time.time(), a.boot_min, a.stale_min)
+                now = time.time()
+                action, why, host_fault = watch_decision(rec, status, fin, state, now, a.boot_min, a.stale_min, msg,
+                                                         err_since.get(r), a.grace_min)
+                if action == "error":
+                    err_since.setdefault(r, now)
+                else:
+                    err_since.pop(r, None)
                 if action == "destroy":
                     print(f"[{stamp}] {r}: DESTROY - {why}", flush=True)
                     try:
@@ -907,7 +942,7 @@ def cmd_watch(a):
                     except CloudError as e:
                         print(f"[{stamp}] {r}: destroy failed ({e}); retrying", flush=True)
                         continue
-                    if "heartbeat" in why and rec.get("provider") != "docker":     # the host failed, not the run
+                    if host_fault and rec.get("provider") != "docker":             # the host failed, not the run
                         keys = mark_bad_host(rec, why, r)
                         if keys:
                             print(f"[{stamp}] {r}: host {', '.join(keys)} skipped by later launches", flush=True)
@@ -919,7 +954,7 @@ def cmd_watch(a):
                     print(f"[{stamp}] {r}: {why}{' (' + fin + ')' if fin else ''}; {_bill_text(b)}", flush=True)
                     todo.remove(r)
                 else:
-                    print(f"[{stamp}] {r}: {why}", flush=True)
+                    print(f"[{stamp}] {r}: {'ERROR - ' if action == 'error' else ''}{why}", flush=True)
             if a.once or not todo:
                 break
             time.sleep(a.interval)
@@ -1077,8 +1112,10 @@ def main(argv=None):
     w = sub.add_parser("watch")
     w.add_argument("runs", nargs="*", help="default: every run whose machine has not ended")
     w.add_argument("--interval", type=float, default=60.0, help="seconds between checks (60)")
-    w.add_argument("--boot-min", type=float, default=25.0, help="minutes allowed before the first heartbeat (25)")
-    w.add_argument("--stale-min", type=float, default=20.0, help="minutes without heartbeat before destroying (20)")
+    w.add_argument("--boot-min", type=float, default=15.0, help="minutes allowed before the first heartbeat (15)")
+    w.add_argument("--stale-min", type=float, default=5.0, help="minutes without heartbeat that count as an error (5)")
+    w.add_argument("--grace-min", type=float, default=3.0,
+                   help="minutes an error must last before the machine is destroyed (3; 0 = at once)")
     w.add_argument("--once", action="store_true", help="one check, then exit")
     argv = list(sys.argv[1:] if argv is None else argv)
     extra = argv[argv.index("--") + 1:] if "--" in argv else []      # after --: job.py's own arguments (--only E,F)
