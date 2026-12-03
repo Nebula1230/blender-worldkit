@@ -6,8 +6,8 @@
 # (Python 3.10, PyTorch 2.4 + CUDA 12.1), separate from Blender and from the Studio's env. Nothing is compiled: the
 # recipe of TRELLIS's own Hugging Face demo (microsoft/TRELLIS Space, pinned below) - prebuilt wheels for xformers,
 # spconv, and the two rasterisers it ships (mip-splatting diff_gaussian_rasterization, nvdiffrast; checksummed).
-# kaolin and diffoctreerast are not installed: image/text -> mesh + Gaussians and the GLB export run without them
-# (the demo does). Licences as before: nvdiffrast and the rasteriser are non-commercial, used only by the
+# kaolin comes as NVIDIA's prebuilt wheel; diffoctreerast is not installed (radiance-field rendering only: image/
+# text -> mesh + Gaussians and the GLB export run without it, as in the demo). Licences as before: nvdiffrast and the rasteriser are non-commercial, used only by the
 # textured export (scripts/gen3d.py gates it).
 # The model weights (JeffreyXiang/TRELLIS-image-large, MIT) download on first use (~4 GB).
 # Then: scripts/gen3d.sh IMAGES_DIR OUT_DIR   (see scripts/gen3d.py)
@@ -50,14 +50,19 @@ git remote get-url origin >/dev/null 2>&1 || git remote add origin https://githu
 if [ "$(git rev-parse -q --verify HEAD 2>/dev/null)" != "$TRELLIS_REV" ]; then
   git fetch -q --depth 1 origin "$TRELLIS_REV" && git checkout -q --force FETCH_HEAD
 fi
+git submodule update --init --depth 1 -q                         # FlexiCubes (the mesh decoder's extractor)
 echo "TRELLIS $(git rev-parse --short=12 HEAD)"
 
-say "TRELLIS dependencies (its setup.sh --basic --xformers --spconv for torch 2.4 / cu121, prebuilt)"
-pip install pillow imageio imageio-ffmpeg tqdm easydict opencv-python-headless scipy ninja rembg onnxruntime trimesh \
-  open3d xatlas pyvista pymeshfix igraph transformers
+say "TRELLIS dependencies (its setup.sh --basic --xformers --spconv, at the demo's pinned versions; prebuilt)"
+# unpinned, pip takes today's releases: transformers then needs torch >= 2.6 and turns its PyTorch side off
+pip install pillow==10.4.0 imageio==2.36.1 imageio-ffmpeg==0.5.1 tqdm==4.67.1 easydict==1.13 \
+  opencv-python-headless==4.10.0.84 scipy==1.14.1 rembg==2.0.60 onnxruntime==1.20.1 trimesh==4.5.3 xatlas==0.0.9 \
+  pyvista==0.44.2 pymeshfix==0.17.0 igraph==0.11.8 transformers==4.46.3 open3d==0.18.0 "numpy<2"
 pip install git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
 pip install xformers==0.0.27.post2 --index-url https://download.pytorch.org/whl/cu121
-pip install spconv-cu120
+pip install spconv-cu120==2.3.6
+# FlexiCubes (the mesh extractor) imports kaolin: NVIDIA's prebuilt wheel for torch 2.4.0 / cu121 (Apache-2.0)
+pip install kaolin==0.18.0 -f https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.4.0_cu121.html
 pip install onnxruntime-gpu >/dev/null 2>&1 || true            # rembg on the GPU when the wheel fits
 
 say "rasterisers: the demo's prebuilt wheels (SHA-256 checked)"
