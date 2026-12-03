@@ -1112,6 +1112,28 @@ def test_fake_rerun_resumes(fake):
         else True
 
 
+def test_fake_frames_of_an_older_build_are_not_resumed(fake):
+    """A scene built again (code changed): frames and passes rendered from the older build are removed and rendered
+    again, never kept by the resume (2026-12-03: a preview had rendered day-old scenes)."""
+    r, calls = fake([{"id": "S1"}], "--jobs", "1", est={"S1": 3000}, frames=6)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = fake.tmp / "out" / "final" / "S1"
+    (out / "passes" / "depth").mkdir(parents=True, exist_ok=True)
+    (out / "passes" / "depth" / "f_0001.png").write_text("old")
+    import time as _t
+    old = _t.time() - 3600
+    for p in list((out / "frames").glob("*.png")) + [out / "passes" / "depth" / "f_0001.png"]:
+        os.utime(p, (old, old))
+    (out / "scene.blend").unlink()                                  # the next run builds it again
+    (fake.tmp / "state" / "calls.log").unlink()
+    r, calls = fake([{"id": "S1"}], "--jobs", "1", est={"S1": 3000}, frames=6)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sorted(rendered(calls, "S1")) == [1, 2, 3, 4, 5, 6]
+    assert not (out / "passes" / "depth" / "f_0001.png").exists()
+    logs = r.stdout + ((out / "logs" / "run.log").read_text() if (out / "logs" / "run.log").exists() else "")
+    assert "older build of this scene" in logs
+
+
 def test_fake_outputs_identical_whatever_the_worker_count(fake):
     r, _ = fake([{"id": "S1"}], "--jobs", "1", est={"S1": 3000}, frames=16)
     assert r.returncode == 0

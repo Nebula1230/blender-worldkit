@@ -99,6 +99,7 @@ trap cleanup EXIT
 
 # ------------------------------------------------------------------ 1. build
 REUSED=0
+BUILT=0                                    # 1 when this run built a fresh scene (older frames are then stale)
 if [[ $REBUILD == 0 && ! -f "$BLEND" ]]; then
   if R=$(python3 "$REPO/scripts/buildkey.py" reuse "$OUT" "$SCENE" "$QUALITY" -- "${SCENE_ARGS[@]}"); then
     say "1/4 build: reused build from ${R#REUSED }"; REUSED=1
@@ -116,6 +117,7 @@ if [[ $REUSED == 0 && ( $REBUILD == 1 || ! -f "$BLEND" ) ]]; then
   [[ -f "$OUT/scene.json" ]] || { echo "--- build.log (last 40 lines) ---"; tail -40 "$OUT/logs/build.log";
                                   echo "build did not save the scene: see $OUT/logs/build.log"; exit 1; }
   echo "build: $(( $(now) - T )) s"
+  BUILT=1
 elif [[ $REUSED == 0 ]]; then
   say "1/4 build: reusing $BLEND (--rebuild to rebuild)"
 fi
@@ -126,6 +128,17 @@ import json,sys; m=json.load(open(sys.argv[1])); print(m['frame_start'], m['fram
 [[ "$RQ" != - ]] && export WORLDKIT_RENDER_QUALITY="$RQ"
 if [[ -n "$FRAMES" ]]; then FS="${FRAMES%-*}"; FE="${FRAMES#*-}"; fi
 FRAME_DIR="$(dirname "$PATTERN")"; mkdir -p "$FRAME_DIR"
+# frames (and their control passes) older than a freshly built scene come from another version of it: never resume
+# them (2026-12-03: day-old scenes had rendered a preview; a resume would have kept their frames)
+if [[ $BUILT == 1 ]]; then
+  STALE=$( { find "$FRAME_DIR" "$OUT/passes" -type f \( -name '*.png' -o -name '*.exr' -o -name '*.jpg' \) \
+          ! -newer "$OUT/scene.json" 2>/dev/null || true; } | wc -l)          # passes/ may not exist (pipefail)
+  if (( STALE > 0 )); then
+    find "$FRAME_DIR" "$OUT/passes" -type f \( -name '*.png' -o -name '*.exr' -o -name '*.jpg' \) \
+         ! -newer "$OUT/scene.json" -delete 2>/dev/null || true
+    echo "removed $STALE frame/pass image(s) rendered from an older build of this scene"
+  fi
+fi
 
 # ------------------------------------------------------------------ 2. plan (workers to start with; no probe)
 PLAN_WHY=""; SLOTS=""; CPUFLAG=()
