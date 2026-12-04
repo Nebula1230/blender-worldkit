@@ -29,6 +29,11 @@
                                                 # memory feeds the final's plan); no GPU side tasks, no "after";
                                                 # OUT/final/PROBE.md = the hours and cost the final still needs
                                                 # (scripts/costplan.py, WK_PRICE = $/h)
+    python3 scripts/job.py --no-after           # render, but not the manifest's "after" step (e.g. the realism
+                                                # pass on a machine without its tools: it runs later, elsewhere)
+    python3 scripts/job.py --after-only         # only the "after" step, on the frames already in the output
+                                                # (cloud.py launch --seed brings them from earlier runs): no build,
+                                                # no render (a fresh build would drop frames older than it)
 
 Automatic plan (scripts/gpuplan.py, printed at the start and in JOB_REPORT.md): without --jobs/--parallel-shots
 the job reads the machine (GPU model, count, VRAM; CPU cores; RAM; disk) and each shot's memory per render
@@ -487,9 +492,12 @@ def main():
         print("\n".join(list_manifests()) or "no manifests in jobs/")
         return
     probe = "--probe" in args                                # a final, measured on 2 frames per shot
+    after_only, no_after = "--after-only" in args, "--no-after" in args
+    if after_only and (no_after or probe):
+        sys.exit("--after-only runs only the after step: not with --no-after or --probe")
     mode = "look" if "--look" in args else "preview" if "--preview" in args else "final"
-    if probe and mode != "final":
-        sys.exit("--probe measures the final: not with --look or --preview")
+    if (probe or after_only) and mode != "final":
+        sys.exit(f"{'--probe' if probe else '--after-only'} works on the final: not with --look or --preview")
     plan_only = "--plan" in args
     valued = ("--only", "--every", "--quality", "--jobs", "--parallel-shots", "--queue")
 
@@ -532,6 +540,10 @@ def main():
     env["WORLDKIT_BUILD_ENV"] = ",".join(sorted(set(filter(None, os.environ.get("WORLDKIT_BUILD_ENV", "").split(",")))
                                                 | set(m.get("env", {}))))
     shots = [s for s in m["shots"] if only is None or s["id"] in only]
+    if after_only:
+        if not m.get("after"):
+            sys.exit("--after-only: the manifest has no \"after\" step")
+        shots = []                                           # the frames are there: build and render nothing
 
     print(f"== job: {m.get('name')} ({m.get('type', 'video')}), manifest {path} [found via {how}]")
     print(f"   mode {mode}, {len(shots)} shot(s), output {out}"
@@ -972,7 +984,7 @@ def main():
             elif rc != 0:
                 print(f"shot {sid} failed (exit {rc}); continuing with the next shot", flush=True)
     tasks.finish(poll)
-    if mode == "final" and not probe and m.get("after") and all(r[2] == 0 for r in results):
+    if mode == "final" and not probe and not no_after and m.get("after") and all(r[2] == 0 for r in results):
         cmd = expand(m["after"], base, os.path.join(out, mode))
         print(f"\n######## after: {cmd}", flush=True)
         results.append(("after", "-", subprocess.call(cmd, shell=True, env=env, cwd=base), 0))

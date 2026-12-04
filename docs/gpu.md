@@ -258,6 +258,18 @@ the noise rung, the GPU memory per render and the hours the frames still to rend
 `cloud.py launch`) turns them into dollars. `scripts/costplan.py` does the same over several runs' folders (a stopped
 final and a probe add up) and is the number to quote before a final.
 
+### Render on one image, realism on another (`--no-after`, `--seed`, `--after-only`)
+
+```bash
+# 1. the frames, on the small render image (boots in minutes); the realism pass is left for step 2
+python3 scripts/cloud.py launch JOB.json --final --target render -- --every 2 --quality gpu_guide --no-after
+# 2. the realism pass only, on the ai image, from the frames of earlier runs (copied inside storage, later wins)
+python3 scripts/cloud.py launch JOB.json --final --target ai --seed RUN1 --seed RUN2 -- --after-only
+```
+
+`--after-only` builds and renders nothing (a fresh build drops frames older than itself): it runs the manifest's
+`"after"` step on the frames already in the output.
+
 ## Faster finals
 
 `scripts/job.py` takes three overrides on top of the manifest:

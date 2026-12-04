@@ -418,6 +418,21 @@ def env_arg(env):
     return " ".join(parts)
 
 
+def seed_outputs(st, run, seeds, dry=False):
+    """Copy earlier runs' outputs into this run's (storage-side, in order: a later seed wins for the same file), so
+    its machine starts with them: job.py skips frames on disk, and --after-only works on them. Returns the seeds."""
+    for sd in seeds:
+        if not st.exists("runs", sd, "run.json"):
+            die(f"--seed {sd}: no such run in storage")
+        if not st.exists("runs", sd, "out"):
+            die(f"--seed {sd}: that run has no outputs")
+    for sd in seeds:
+        print(f"== seed: runs/{sd}/out -> runs/{run}/out" + (" (dry run)" if dry else ""))
+        if not dry:
+            st.copy(st.path("runs", sd, "out"), st.path("runs", run, "out"))
+    return list(seeds)
+
+
 def boot_cmd():
     """The container's command (bash -c): fetch this run's boot script from storage and become it, in the
     foreground as PID 1 (the container lives as long as the boot script, and a stop's SIGTERM reaches its trap).
@@ -754,6 +769,8 @@ def cmd_launch(a):
     vast = None if docker else Vast(vast_key())
     reg = a.registry or os.environ.get("WORLDKIT_REGISTRY") or ("" if a.image else
                                                                 die("--registry ghcr.io/<user> or WORLDKIT_REGISTRY"))
+    if a.resume and a.seed:
+        die("--seed starts a new run from earlier outputs: not with --resume (which continues its own)")
     if a.resume:
         run = a.resume
         spec = json.loads(st.cat("runs", run, "run.json") or "null") or die(f"no run {run} in storage")
@@ -808,6 +825,9 @@ def cmd_launch(a):
                 with open(os.path.join(tmp, "mail.py"), "w") as fh:     # the machine's run-end email sender
                     fh.write(git(REPO, "show", f"{eng['commit']}:scripts/cloud_mail.py") + "\n")
                 st.run("copyto", os.path.join(tmp, "mail.py"), st.path("runs", run, "mail.py"))
+        if a.seed:
+            spec["seeds"] = seed_outputs(st, run, a.seed, a.dry_run)
+        if not a.dry_run:
             st.put_text(json.dumps(spec, indent=1), "runs", run, "run.json")
 
     env = {**rclone_env(conf), "WK_RUN": run, "WK_BUCKET": conf["R2_BUCKET"]}
@@ -1176,6 +1196,9 @@ def main(argv=None):
                    help="measure the final first: 2 frames per shot at final quality (job.py --probe); its PROBE.md "
                         "gives the hours and dollars the final needs")
     la.add_argument("--resume", metavar="RUN")
+    la.add_argument("--seed", metavar="RUN", action="append",
+                    help="start from this earlier run's outputs (repeatable, later wins): frames on disk are "
+                         "skipped; with -- --after-only, only the manifest's after step runs on them")
     la.add_argument("--provider", default="vast", choices=("vast", "docker"),
                     help="vast (rent a GPU) or docker (this machine, same image and boot)")
     la.add_argument("--target", default="render", choices=("render", "gen3d", "ai"), help="image target")

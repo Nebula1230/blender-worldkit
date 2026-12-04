@@ -589,3 +589,30 @@ def test_ai_tools_never_change_the_render_image():
                      if not l.lstrip().startswith("#"))                        # its code, not its usage text
     for tool in ("ComfyUI", "MMAudio", "make_env", "torch_index"):              # the core script installs no AI tool
         assert tool not in code, tool
+
+
+def test_seed_copies_earlier_outputs_in_order(tmp_path, monkeypatch):
+    """launch --seed: the realism run starts from the night run's frames (A Q B J) and the render run's (C-I), copied
+    inside storage; a later seed wins for the same file."""
+    monkeypatch.setenv("WORLDKIT_CLOUD_STORE_DIR", str(tmp_path / "store"))
+    try:
+        st = C.Store(C.store_conf())
+    except SystemExit:
+        pytest.skip("no rclone here")
+    root = tmp_path / "store" / "worldkit" / "runs"
+    for run, files in (("night", {"A/f_0000.png": "night", "C/f_0600.png": "night-final"}),
+                       ("render", {"C/f_0600.png": "guide", "D/f_0780.png": "guide"})):
+        (root / run).mkdir(parents=True)
+        (root / run / "run.json").write_text("{}")
+        for rel, text in files.items():
+            f = root / run / "out" / "final" / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+    assert C.seed_outputs(st, "real", ["night", "render"], dry=True) == ["night", "render"]
+    assert not (root / "real").exists()                                   # a dry run copies nothing
+    C.seed_outputs(st, "real", ["night", "render"])
+    out = root / "real" / "out" / "final"
+    assert (out / "A" / "f_0000.png").read_text() == "night" and (out / "D" / "f_0780.png").read_text() == "guide"
+    assert (out / "C" / "f_0600.png").read_text() == "guide"              # the later seed wins
+    with pytest.raises(SystemExit):
+        C.seed_outputs(st, "real", ["nope"])

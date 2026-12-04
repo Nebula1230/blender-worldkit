@@ -11,10 +11,20 @@ import pytest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.join(REPO, "scripts"))
-for _m in ("bpy", "addon_utils"):                      # render.py / finish.py import them at the top
+import worldkit  # noqa: E402
+import buildkey  # noqa: E402
+
+# render.py / finish.py import bpy and addon_utils at the top: import them on stand-ins, then take the stand-ins and
+# those modules back out, so later tests see a Python without Blender (test_registry checks bpy is never imported)
+_before = set(sys.modules)
+for _m in ("bpy", "addon_utils"):
     sys.modules.setdefault(_m, types.ModuleType(_m))
 from worldkit import finish, render  # noqa: E402
-import buildkey  # noqa: E402
+for _m in set(sys.modules) - _before:
+    del sys.modules[_m]
+for _a in ("finish", "render"):
+    if f"worldkit.{_a}" not in _before and hasattr(worldkit, _a):
+        delattr(worldkit, _a)
 
 
 # ---------------------------------------------------------------- a stand-in compositor graph
@@ -145,6 +155,8 @@ def test_guide_preset_is_complete():
 def test_a_build_renders_at_another_quality_with_its_clamps(monkeypatch):
     """render.render_quality (a build reused at another quality) applied samples and bounces but not the clamps and
     minimum samples: a guide rendered from a final's build kept the final's clamp 6 (fireflies, ladder climbs)."""
+    monkeypatch.setitem(sys.modules, "worldkit.finish", finish)      # render_quality imports it at call time
+    monkeypatch.setattr(worldkit, "finish", finish, raising=False)
     monkeypatch.setattr(finish, "texture_limit", lambda sc, q: None)
     monkeypatch.setattr(finish, "render_detail", lambda sc, q: None)
     sc = Scene()

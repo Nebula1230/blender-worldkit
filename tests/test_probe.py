@@ -164,4 +164,48 @@ def test_probe_is_a_final(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", ["job.py", str(tmp_path / "none.json"), "--probe", "--look"])
     with pytest.raises(SystemExit) as ex:
         job.main()
-    assert "--probe measures the final" in str(ex.value.code)
+    assert "--probe works on the final" in str(ex.value.code)
+
+
+def _job(tmp_path, monkeypatch, *flags):
+    """job.py in-process on a stand-in render_scene.sh; returns (exit code, out dir)."""
+    repo = tmp_path / "engine"
+    (repo / "scripts").mkdir(parents=True)
+    fake = repo / "scripts" / "render_scene.sh"
+    fake.write_text(FAKE_RENDER)
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "scene.py").write_text("")
+    out = tmp_path / "out"
+    man = proj / "job.json"
+    man.write_text(json.dumps({
+        "name": "t", "out": str(out), "quality": {"final": "gpu_final"},
+        "shots": [{"id": "A", "scene": "scene.py", "frames": "0-20"}],
+        "after": f"touch {tmp_path}/AFTER_RAN"}))
+    monkeypatch.setattr(job, "REPO", str(repo))
+    monkeypatch.setenv("WORLDKIT_CODECHECK", "0")
+    monkeypatch.setenv("WORLDKIT_HW_PROFILE", "L4")
+    monkeypatch.setattr(sys, "argv", ["job.py", str(man), *flags])
+    with pytest.raises(SystemExit) as ex:
+        job.main()
+    return ex.value.code, out
+
+
+def test_no_after_renders_without_the_after_step(tmp_path, monkeypatch):
+    """The render run on the render image: the realism pass ("after") runs later on the ai image."""
+    code, out = _job(tmp_path, monkeypatch, "--no-after")
+    assert code == 0 and (out / "final" / "A" / "args.txt").exists() and not (tmp_path / "AFTER_RAN").exists()
+
+
+def test_after_only_runs_the_after_step_and_renders_nothing(tmp_path, monkeypatch):
+    """The realism run: frames come from earlier runs (cloud.py launch --seed); a build would drop them."""
+    code, out = _job(tmp_path, monkeypatch, "--after-only")
+    assert code == 0 and (tmp_path / "AFTER_RAN").exists() and not (out / "final" / "A").exists()
+
+
+@pytest.mark.parametrize("flags", [("--after-only", "--no-after"), ("--after-only", "--probe"),
+                                   ("--after-only", "--look")])
+def test_after_only_conflicts(tmp_path, monkeypatch, flags):
+    code, _ = _job(tmp_path, monkeypatch, *flags)
+    assert "--after-only" in str(code)
