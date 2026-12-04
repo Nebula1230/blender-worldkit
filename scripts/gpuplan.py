@@ -696,6 +696,32 @@ def live_sample(hw):
     return used, util
 
 
+def worker_mb(workers, apps, live, baseline, slack_mb=512):
+    """Device memory per worker pid (MiB), from the per-process numbers, checked against the card. 2026-12-04, Vast
+    container: nvidia-smi gave each of two renders 11702 MiB while the whole card used 11809: every process reads as
+    the card's total, so admission saw 11.7 GB a render and let no third one in with 12 GB free. When the renders of a
+    card add up to more than the card uses, each gets the card's rise over its baseline shared between them; the
+    cards fixed that way are listed under "inflated"."""
+    out, inflated = {}, []
+    cards = {}
+    for w in workers:
+        mb = apps.get(w["p"].pid)
+        if mb:
+            out[w["p"].pid] = mb
+            cards.setdefault(w["card"], []).append(w["p"].pid)
+    for c, pids in cards.items():
+        if len(pids) < 2 or c not in live:
+            continue
+        if sum(out[p] for p in pids) > live[c] + slack_mb:
+            share = round(max(0, live[c] - baseline.get(c, 0)) / len(pids))
+            for p in pids:
+                out[p] = share
+            inflated.append(c)
+    if inflated:
+        out["inflated"] = inflated
+    return out
+
+
 def live_apps():
     """Device memory per process id (MiB) right now (nvidia-smi --query-compute-apps). Empty when the container hides
     host PIDs: callers then fall back to card totals."""
@@ -1420,6 +1446,7 @@ class ShotRunner:
         self.cpu = CpuMeter()
         self.cpu.sample()
         self.live, self.util, self.apps = {}, {}, {}
+        self.inflated = set()                           # cards whose per-process numbers are the card's total
         self.baseline = live_sample(self.hw)[0] if self.gpus else {}
         self.peak_card = 0
         self.single_oom = {}                            # level -> frames out of memory with one worker
@@ -1599,8 +1626,14 @@ class ShotRunner:
         busy = self.cpu.sample()
         self.gov.feed(now, self.util, busy)
         rows = []
+        per = worker_mb(self.workers, self.apps, self.live, self.baseline)
+        for c in per.pop("inflated", []):
+            if c not in self.inflated:
+                self.inflated.add(c)
+                self.event(f"card {c}: nvidia-smi gives each render the card's total (a container): memory per "
+                           f"render = the card's rise / renders on it")
         for w in self.workers:
-            mb = self.apps.get(w["p"].pid)
+            mb = per.get(w["p"].pid)
             if mb:
                 w["cur"], w["peak"] = mb, max(w["peak"], mb)
                 if w["first_done"]:

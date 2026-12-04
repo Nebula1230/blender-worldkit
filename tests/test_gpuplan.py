@@ -1265,3 +1265,21 @@ def test_fake_build_only_builds_every_shot_and_renders_nothing(fake):
     assert sum(1 for c in calls if c.startswith("BUILD ")) == 4      # every shot built once
     assert not any(c.startswith("START") for c in calls)            # nothing rendered
     assert "4/4 built" in r.stdout
+
+
+def _w(pid, card=0):
+    return {"p": type("P", (), {"pid": pid})(), "card": card}
+
+
+def test_worker_memory_when_each_process_reads_as_the_card_total():
+    """2026-12-04, Vast container: two renders at 11702 MiB each, the card at 11809 in all. Each render is the card's
+    rise shared between them, not 11.7 GB (which kept a third render out of 12 GB free)."""
+    per = G.worker_mb([_w(6434), _w(6982)], {6434: 11702, 6982: 11702}, {0: 11809}, {0: 9})
+    assert per == {6434: 5900, 6982: 5900, "inflated": [0]}
+
+
+def test_worker_memory_kept_when_the_numbers_add_up():
+    per = G.worker_mb([_w(1), _w(2), _w(3, card=1)], {1: 5000, 2: 6000, 3: 9000}, {0: 11200, 1: 9100}, {})
+    assert per == {1: 5000, 2: 6000, 3: 9000}
+    assert G.worker_mb([_w(1)], {1: 11702}, {0: 11809}, {}) == {1: 11702}       # one render: its number is right
+    assert G.worker_mb([_w(1), _w(2)], {1: 11702, 2: 11702}, {}, {}) == {1: 11702, 2: 11702}   # no card reading
