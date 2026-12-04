@@ -233,8 +233,8 @@ def measured(archive):
                 rec = json.loads(line)
             except ValueError:
                 continue
-            if rec.get("noise_rung") is not None:
-                rungs.append(int(rec["noise_rung"]))
+            if rec.get("noise_rung") is not None and rec.get("noise_ladder") == 2:   # version 1 numbered the rungs
+                rungs.append(int(rec["noise_rung"]))                                 # the other way round
         if rungs:
             r["noise_rung"] = max(rungs)
         if r:

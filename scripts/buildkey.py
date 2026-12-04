@@ -50,10 +50,10 @@ SIDE_FILES = ("tracks.json", "CREDITS.md", "fingerprint.json")
 
 
 def quality_class(q, independent=True):
-    """The build class of a quality: gpu_preview / gpu_fast / gpu_final share one; gpu_max / gpu_hero stay apart
+    """The build class of a quality: gpu_preview / gpu_fast / gpu_guide / gpu_final share one; gpu_max / gpu_hero stay apart
     unless the scene declares BUILD_QUALITY_INDEPENDENT = "all" (nothing it builds depends on the quality: dicing,
     volume steps, texture caps, resolution and samples are all set at render time, render.render_quality)."""
-    if q in ("gpu_preview", "gpu_fast", "gpu_final") or (independent == "all" and str(q).startswith("gpu")):
+    if q in ("gpu_preview", "gpu_fast", "gpu_guide", "gpu_final") or (independent == "all" and str(q).startswith("gpu")):
         return "gpu"
     return q
 

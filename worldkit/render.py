@@ -435,6 +435,7 @@ def render_quality(sc, quality):
             noise, vol, mx, dif, glo, tra = finish.GPU_TUNING[quality]
             c.adaptive_threshold, c.volume_bounces, c.max_bounces = noise, vol, mx
             c.diffuse_bounces, c.glossy_bounces, c.transmission_bounces = dif, glo, tra
+        finish.gpu_clean(c, quality)                        # clamps and minimum samples of the target quality too
     print("RENDER QUALITY", quality, f"{r.resolution_x}x{r.resolution_y}", flush=True)
 
 
@@ -630,37 +631,55 @@ def degrade(sc, level):
 
 
 # Noise ladder: a frame the denoiser left speckled (isolated pixels, worldkit.imagestats.speckle) is rendered again a
-# rung cleaner, and the shot's later frames keep that rung (2026-12-03 preview: 4-20 % salt-and-pepper on shots
-# Q B E F J that no static setting had removed). WORLDKIT_SPECKLE_MAX (%, 0.5) is the limit, WORLDKIT_NOISE_LADDER=0
-# turns it off. Rungs, each on top of the previous one:
-#   1  no early adaptive stop (min samples = samples), 2 x samples, indirect clamp <= 1
-#   2  4 x the base samples, direct clamp <= 4, volume step rate halved (finer volume sampling)
-#   3  the compositor's Despeckle on the final image (isolated pixels replaced by their neighbourhood)
+# rung cleaner, the shot's later frames keep that rung, and after a run of clean frames the shot tries one rung lower
+# (imagestats.noise_ladder). 2026-12-03 preview: 4-20 % salt-and-pepper on shots Q B E F J that no static setting had
+# removed. WORLDKIT_SPECKLE_MAX (%, 0.5) is the limit, WORLDKIT_NOISE_LADDER=0 turns it off, finish.NOISE_MAX_RUNG
+# (per quality) or WORLDKIT_NOISE_MAX_RUNG caps it. Rungs, cheapest first (2026-12-04: with samples first, shot B
+# rendered 118 frames at 4x samples, 127 s each), each on top of the previous one:
+#   1  the compositor's Despeckle on the final image (isolated pixels replaced by their neighbourhood): ~free
+#   2  2 x samples, no early adaptive stop (min samples = samples), indirect clamp <= 1
+#   3  4 x the base samples, direct clamp <= 4, volume step rate halved (finer volume sampling)
 NOISE_RUNGS = 3
 
 
 def noise_rung(sc, rung, base_samples):
-    """Set noise rung `rung` (cumulative, from the scene's settings before any rung: idempotent) on a Cycles scene;
+    """Set noise rung `rung` on a Cycles scene, up or down, from its settings before any rung (rung 0 restores them);
     returns a short description."""
-    if rung <= 0 or sc.render.engine != "CYCLES":
+    if sc.render.engine != "CYCLES":
         return ""
     c = sc.cycles
     if "wk_noise_base" not in sc:
         sc["wk_noise_base"] = {"samples": c.samples, "min": c.adaptive_min_samples, "ci": c.sample_clamp_indirect,
                                "cd": c.sample_clamp_direct, "vs": c.volume_step_rate}
     b = dict(sc["wk_noise_base"])
-    spp = max(b["samples"], base_samples * (4 if rung >= 2 else 2))
-    c.samples = spp
-    c.adaptive_min_samples = spp                               # no early adaptive stop
-    c.sample_clamp_indirect = min(b["ci"] or 1e9, 1.0)
-    did = [f"{spp} spp, no early stop, indirect clamp {c.sample_clamp_indirect:g}"]
+    c.samples, c.adaptive_min_samples = b["samples"], b["min"]
+    c.sample_clamp_indirect, c.sample_clamp_direct, c.volume_step_rate = b["ci"], b["cd"], b["vs"]
+    did = [despeckle(sc) if rung >= 1 else remove_despeckle(sc)]
     if rung >= 2:
+        spp = max(b["samples"], base_samples * (4 if rung >= 3 else 2))
+        c.samples = spp
+        c.adaptive_min_samples = spp                           # no early adaptive stop
+        c.sample_clamp_indirect = min(b["ci"] or 1e9, 1.0)
+        did.append(f"{spp} spp, no early stop, indirect clamp {c.sample_clamp_indirect:g}")
+    if rung >= 3:
         c.sample_clamp_direct = min(b["cd"] or 1e9, 4.0)
         c.volume_step_rate = max(0.25, b["vs"] * 0.5)
         did.append(f"direct clamp {c.sample_clamp_direct:g}, volume step x{c.volume_step_rate:g}")
-    if rung >= 3:
-        did.append(despeckle(sc))
-    return ", ".join(did)
+    return ", ".join(d for d in did if d) or "base settings"
+
+
+def remove_despeckle(sc):
+    """Take out the Despeckle node despeckle() added, relinking around it. Returns a description ("" if none)."""
+    nt = sc.node_tree if sc.use_nodes else None
+    nodes = [n for n in (nt.nodes if nt else []) if n.get("wk_despeckle")]
+    for dn in nodes:
+        src = dn.inputs["Image"].links[0].from_socket if dn.inputs["Image"].is_linked else None
+        dests = [lk.to_socket for lk in dn.outputs["Image"].links]
+        nt.nodes.remove(dn)
+        if src is not None:
+            for d in dests:
+                nt.links.new(src, d)
+    return "no despeckle" if nodes else ""
 
 
 def despeckle(sc, threshold=0.5, neighbor=0.5):
@@ -725,10 +744,15 @@ def worker(argv):
     ladder = os.environ.get("WORLDKIT_NOISE_LADDER", "1") != "0" and r.engine == "CYCLES" and "--look" not in argv
     limit = float(os.environ.get("WORLDKIT_SPECKLE_MAX", "0.5"))
     base_spp = sc.cycles.samples if r.engine == "CYCLES" else 0
+    from worldkit import finish
+    top = int(os.environ.get("WORLDKIT_NOISE_MAX_RUNG") or
+              finish.NOISE_MAX_RUNG.get(os.environ.get("WORLDKIT_QUALITY", ""), NOISE_RUNGS))
+    top = max(0, min(top, NOISE_RUNGS))
+    ladder = ladder and top > 0
     noise = {"rung": 0}
     start = int(os.environ.get("WORLDKIT_NOISE_START", "0") or 0) if ladder else 0
     if start > 0:                                        # the rung this shot needed last run (job.json noise_rung)
-        noise["rung"] = min(start, NOISE_RUNGS)
+        noise["rung"] = min(start, top)
         print(f"NOISE start at rung {noise['rung']}: {noise_rung(sc, noise['rung'], base_spp)}", flush=True)
 
     def render(f):
@@ -745,27 +769,11 @@ def worker(argv):
             sp = frame_speckle(path)
             return None if sp is None else sum(sp)
         extra = imagestats.noise_ladder(lambda: bpy.ops.render.render(animation=True), measure,
-                                        lambda rung: noise_rung(sc, rung, base_spp), noise, limit, NOISE_RUNGS,
+                                        lambda rung: noise_rung(sc, rung, base_spp), noise, limit, top,
                                         log=lambda m: print(f"{m} (frame {f})", flush=True))
         out = dict(marks)
         if extra:
             out["extra"] = extra
-        return out
-        path = sc.render.frame_path(frame=f)
-        sp = frame_speckle(path)
-        first = sp
-        while sp is not None and sum(sp) > limit and noise["rung"] < NOISE_RUNGS:
-            noise["rung"] += 1                              # this frame again, a rung cleaner; later frames keep it
-            how = noise_rung(sc, noise["rung"], base_spp)
-            print(f"NOISE frame {f}: {sum(sp):.2f}% isolated pixels > {limit:g}% -> rung {noise['rung']} ({how})",
-                  flush=True)
-            bpy.ops.render.render(animation=True)
-            sp = frame_speckle(path)
-        if first is not None:
-            out["extra"] = {"speckle": round(sum(sp if sp is not None else first), 2),
-                            "speckle_first": round(sum(first), 2), "noise_rung": noise["rung"]}
-            if sp is not None and sum(sp) > limit:
-                print(f"NOISE frame {f}: still {sum(sp):.2f}% isolated pixels at the last rung", flush=True)
         return out
     sys.path.insert(0, os.path.join(REPO, "scripts"))
     import gpuplan

@@ -1838,15 +1838,24 @@ def noise_lines(recs, limit=None):
     rs = [r for r in recs if r.get("speckle") is not None]
     if not rs:
         return []
-    up = [r for r in rs if r.get("noise_rung")]
+    v2 = [r for r in rs if r.get("noise_ladder") == 2]
+    up = [r for r in rs if r.get("noise_climbs")] if v2 else [r for r in rs if r.get("noise_rung")]
     bad = [r for r in rs if r["speckle"] > limit]
     L = ["", f"**Noise** (isolated pixels, limit {limit:g} %): first renders "
          f"{min(r.get('speckle_first', r['speckle']) for r in rs):.2f}-{max(r.get('speckle_first', r['speckle']) for r in rs):.2f} %, "
          f"final {min(r['speckle'] for r in rs):.2f}-{max(r['speckle'] for r in rs):.2f} %"]
     if up:
         top = max(r["noise_rung"] for r in up)
-        L.append(f"- noise ladder: {len(up)} frame(s) rendered again, up to rung {top} (1 more samples / no early "
-                 f"stop, 2 4x samples + clamps + finer volumes, 3 despeckle): the cause shows in the rung that cleaned it")
+        L.append(f"- noise ladder: {len(up)} frame(s) rendered again, up to rung {top} " +
+                 ("(1 despeckle, 2 2x samples / no early stop, 3 4x samples + clamps + finer volumes)" if v2 else
+                  "(1 more samples / no early stop, 2 4x samples + clamps + finer volumes, 3 despeckle)") +
+                 ": the cause shows in the rung that cleaned it")
+    if v2:
+        hist = {}
+        for r in v2:
+            hist[r["noise_rung"]] = hist.get(r["noise_rung"], 0) + 1
+        if any(k for k in hist):
+            L.append("- frames per rung: " + ", ".join(f"rung {k}: {v}" for k, v in sorted(hist.items())))
     if bad:
         L.append(f"- **still speckled** at the last rung: frames {', '.join(str(r['frame']) for r in bad[:20])}")
     return L

@@ -27,7 +27,8 @@ def _tar(path, shots):
 
 def test_measured_and_learned(tmp_path):
     arc = str(tmp_path / "r.tar")
-    frames = "\n".join(json.dumps({"frame": f, "noise_rung": r}) for f, r in ((1, 0), (2, 2), (3, 2)))
+    frames = "\n".join(json.dumps({"frame": f, "noise_rung": r, "noise_ladder": 2}) for f, r in ((1, 0), (2, 2), (3, 2)))
+    frames += "\n" + json.dumps({"frame": 4, "noise_rung": 3})   # ladder version 1 (rungs the other way round): ignored
     _tar(arc, {
         "A": {"scene.json": json.dumps({"build_steps": {"scene": 301.0}, "build_rss_mb": 4096}),
               "workers.json": json.dumps({"peak_mb": 12000, "failed": [], "missing": []}),

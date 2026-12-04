@@ -2,7 +2,7 @@
 # Render any worldkit scene at full GPU throughput: build once, render one frame at a time with as many workers
 # as the live load allows.
 #
-#   scripts/render_scene.sh SCENE.py [--out DIR] [--quality gpu_final|gpu_fast|gpu_max|gpu_hero|gpu_preview|final|preview]
+#   scripts/render_scene.sh SCENE.py [--out DIR] [--quality gpu_final|gpu_fast|gpu_guide|gpu_max|gpu_hero|gpu_preview|final|preview]
 #                           [--frames A-B] [--frame-list 12,40,41] [--every N] [--jobs N|auto] [--scale PCT]
 #                           [--rebuild] [--build-only] [--cpu] [--look] [--stillcheck] [-- scene args...]
 #
@@ -137,6 +137,7 @@ read -r FS FE PATTERN RQ < <(python3 -c "
 import json,sys; m=json.load(open(sys.argv[1])); print(m['frame_start'], m['frame_end'], m['pattern'], m.get('render_quality', '-'))" "$OUT/scene.json")
 # a build reused from another quality: the jobs apply this quality's resolution/samples/bounces at render time
 [[ "$RQ" != - ]] && export WORLDKIT_RENDER_QUALITY="$RQ"
+export WORLDKIT_QUALITY="$QUALITY"         # the workers' noise ladder: its highest rung per quality (finish.NOISE_MAX_RUNG)
 if [[ -n "$FRAMES" ]]; then FS="${FRAMES%-*}"; FE="${FRAMES#*-}"; fi
 if [[ $PROBE == 1 && -z "$FRAME_LIST" ]]; then
   FRAME_LIST="$(probe_frames "$FS" "$FE" "$EVERY")"

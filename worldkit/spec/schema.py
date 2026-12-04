@@ -101,6 +101,6 @@ BUNDLE = {"root": P("str", "."), "prefix": P("str", None), "out": P("str", None)
           "dirs": P("list", []), "map": P("dict", {}), "licensed": P("dict", {}), "private": P("list", []),
           "exclude": P("list", ["*/__pycache__/*", "*.blend1"])}
 
-QUALITIES = ("gpu_preview", "gpu_fast", "gpu_final", "gpu_hero", "gpu_max", "preview", "final", "draft")
+QUALITIES = ("gpu_preview", "gpu_fast", "gpu_guide", "gpu_final", "gpu_hero", "gpu_max", "preview", "final", "draft")
 
 RESERVED_STEP_KEYS = ("use", "id", "stage", "doc", "with")

@@ -267,8 +267,17 @@ final and a probe add up) and is the number to quote before a final.
 | `--every 2` | renders every 2nd frame (half the time); fill the gaps with RIFE: `post/reelpost.py FRAMES OUT.mp4 --step 2` | slight ghosting on very fast hands only |
 | `--quality gpu_fast` | 1080x1920, up to 64 samples, noise threshold 0.05, OIDN (~60 % of `gpu_final`) | practically none |
 | `--jobs N` | fixed number of parallel renders per shot: skips the tuning probe (~5 min per shot) | none |
+| `--quality gpu_guide` | for shots the AI realism pass redraws (`post/realism.py` works at 720x1280, 16 fps): 720x1280, 48 samples, noise threshold 0.05, clamp 2, 2k textures, dicing 2 px, preview volume steps; the noise ladder stops at despeckle. Assemble with `reelpost.py render ... --size 1080x1920` | none after the realism pass; a chunk its QA rejects shows our 720 frame scaled up (slightly softer) |
 
 Manifests can set the same as `"final_every"` and `"jobs"`. Take N from a previous run's `tune.txt`.
+
+**Noise ladder** (`worldkit/render.py`, every Cycles render but the look pass): a frame whose saved image has more
+than 0.5 % isolated pixels (`WORLDKIT_SPECKLE_MAX`) is rendered again a rung cleaner, cheapest first: 1 the
+compositor's Despeckle (~free), 2 twice the samples with no early adaptive stop, 3 four times the samples, tighter
+clamps, finer volumes. Later frames of the shot start at its rung, and after 4 clean frames in a row at rung 2 or 3 the
+next frame tries one rung lower (a step down that does not hold doubles the wait). `finish.NOISE_MAX_RUNG` caps it per
+quality (`gpu_guide`: 1), `WORLDKIT_NOISE_MAX_RUNG` / `WORLDKIT_NOISE_LADDER=0` override. 2026-12-04: with the samples
+first and no way down, one speckled frame kept shot B at 4x samples for 118 frames (127 s each) and C at 2x (418 s).
 
 ## Look passes and still checks
 

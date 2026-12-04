@@ -31,6 +31,11 @@ PRESETS = {
     "gpu_fast":    ((1080, 1920), 1,   64,            64),     # gpu_final at ~60 % of the time (OIDN cleans the rest)
     "gpu_hero":    ((2160, 3840), 1,   128,           256),
     "gpu_max":     ((1080, 1920), 1,   128,           512),
+    # the guide for the AI realism pass (post/realism.py): it works at 720x1280 and 16 fps, regenerates the picture at
+    # 25-70 % strength and is scaled back up at assembly (reelpost.py render --size 1080x1920), so pixels finer than
+    # 720 wide and grain finer than its denoise never reach the phone (2026-12-04: the pyramid final spent 7.9 h at
+    # 1080, 4k textures and 256-512 spp on frames the realism pass then redrew)
+    "gpu_guide":   ((720, 1280),  1,   16,            48),
 }
 
 # GPU path-tracing settings per preset: adaptive-sampling noise threshold (lower = cleaner, slower;
@@ -43,6 +48,7 @@ GPU_TUNING = {
     "gpu_fast":    (0.05,   1,      10,  4,       3,      8),
     "gpu_hero":    (0.02,   2,      12,  4,       4,      8),
     "gpu_max":     (0.01,   2,      16,  6,       6,      12),
+    "gpu_guide":   (0.05,   1,      8,   3,       3,      4),
 }
 
 # Against single bright / dark pixels (fireflies, salt-and-pepper in haze, water and shadows) that OIDN keeps:
@@ -54,19 +60,39 @@ GPU_CLEAN = {
     "gpu_final":   (6.0,            32),
     "gpu_hero":    (8.0,            48),
     "gpu_max":     (10.0,           64),
+    "gpu_guide":   (2.0,            16),
 }
 
 # Texture cap per quality (Cycles Simplify, render time only): a 540-px-wide preview never shows more than 2k of a
 # texture; 4k textures made each preview render worker take 18-19 GB of a 22 GB L4, so one worker ran alone and the
 # GPU sat at 5-29 % waiting for the CPU (2026-12-03). Finals keep every texel. Never loosens a stricter cap.
-TEXTURE_LIMIT = {"gpu_preview": "2048", "preview": "2048", "look": "1024"}
+TEXTURE_LIMIT = {"gpu_preview": "2048", "gpu_guide": "2048", "preview": "2048", "look": "1024"}
 
 
 # Render-time detail per quality (render_preset at build, render.render_quality when a build is reused): micropolygon
 # size in pixels for adaptive subdivision (x the scene's own wk_dicing_scale), and the volumes' ray-march step
 # multiplier and step cap. Built geometry never depends on them, so a preview and a final can share one build.
-DICING_RATE = {"gpu_preview": 2.0}                  # others: 1.0
-VOLUME_QUALITY = {"gpu_preview": (1.875, 128)}       # (step rate x, max steps); others: (1.0, 256)
+DICING_RATE = {"gpu_preview": 2.0, "gpu_guide": 2.0}                       # others: 1.0
+VOLUME_QUALITY = {"gpu_preview": (1.875, 128), "gpu_guide": (1.875, 128)}   # (step rate x, max steps); others: (1.0, 256)
+
+# The render workers' noise ladder (worldkit/render.py) stops at this rung per quality (others: every rung). A guide
+# keeps rung 1, the despeckle filter, nearly free: the realism pass redraws what more samples would clean.
+NOISE_MAX_RUNG = {"gpu_guide": 1}
+
+
+def gpu_clean(c, quality):
+    """Apply GPU_CLEAN[quality] to scene.cycles `c` (its samples already set): at build (render_preset) and when a
+    build renders at another quality (render.render_quality). No-op for a quality without an entry."""
+    if quality not in GPU_CLEAN:
+        return
+    clamp, min_spp = GPU_CLEAN[quality]
+    c.sample_clamp_indirect = clamp
+    # direct light too: sun and sky glints on glossy water/metal at low sample counts leave isolated bright
+    # (blue-sky) pixels that OIDN keeps; a high direct clamp only trims those outliers
+    c.sample_clamp_direct = max(8.0, clamp * 3.0)
+    c.adaptive_min_samples = min(min_spp, c.samples)
+    if hasattr(c, "denoising_prefilter"):
+        c.denoising_prefilter = "ACCURATE"
 
 
 def render_detail(scene, quality):
@@ -190,15 +216,7 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
         else:
             noise, vol, mx, dif, glo, tra = 0.05, 0, 6, 2, 2, 4
         c.adaptive_threshold = noise if noise_threshold is None else noise_threshold
-        if quality in GPU_CLEAN:
-            clamp, min_spp = GPU_CLEAN[quality]
-            c.sample_clamp_indirect = clamp
-            # direct light too: sun and sky glints on glossy water/metal at low sample counts leave isolated bright
-            # (blue-sky) pixels that OIDN keeps; a high direct clamp only trims those outliers
-            c.sample_clamp_direct = max(8.0, clamp * 3.0)
-            c.adaptive_min_samples = min(min_spp, cy_samples)
-            if hasattr(c, "denoising_prefilter"):
-                c.denoising_prefilter = "ACCURATE"
+        gpu_clean(c, quality)
         c.max_bounces, c.diffuse_bounces, c.glossy_bounces = mx, dif, glo
         c.transmission_bounces, c.volume_bounces, c.transparent_max_bounces = tra, vol, 16
         c.blur_glossy = 1.0                       # filter glossy: no fireflies from sun glints
