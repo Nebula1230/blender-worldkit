@@ -65,6 +65,50 @@ def merged(base, over):
 
 
 
+QUESTION_RISE = {"semitones": 5.0, "dur": 0.32}
+_RISE_WARNED = []
+
+
+def question_rise(a, sr, semitones=5.0, dur=0.32):
+    """A question's rising end, made with Praat's PSOLA resynthesis (parselmouth): over the last `dur` s of voiced
+    speech the pitch glides from what the TTS said to `semitones` above the line's median pitch. Kokoro ends most
+    questions falling (bm_fable "World's oldest diary?": -7.7 semitones into the pause, 2026-12-04), whatever the
+    text around them, so the contour is set here, not hoped for. -> (audio, {"from": Hz, "to": Hz}) or (a, None)."""
+    import numpy as np
+    try:
+        import parselmouth
+        from parselmouth.praat import call
+    except ImportError:
+        if not _RISE_WARNED:
+            _RISE_WARNED.append(1)
+            print("   question_rise: parselmouth missing in this Python (pip install praat-parselmouth): questions "
+                  "keep Kokoro's falling end")
+        return a, None
+    snd = parselmouth.Sound(np.asarray(a, np.float64), sampling_frequency=sr)
+    f0 = snd.to_pitch(time_step=0.01, pitch_floor=60, pitch_ceiling=400)
+    ts, hz = f0.xs(), f0.selected_array["frequency"]
+    voiced = np.where(hz > 0)[0]
+    if len(voiced) < 10:
+        return a, None
+    t_end = float(ts[voiced[-1]])
+    t0 = max(float(ts[voiced[0]]), t_end - dur)
+    base = float(np.median(hz[voiced]))
+    near = voiced[np.abs(ts[voiced] - t0).argmin()]
+    f_start = float(hz[near])
+    target = base * 2 ** (semitones / 12)
+    man = call(snd, "To Manipulation", 0.01, 60, 400)
+    tier = call(man, "Extract pitch tier")
+    call(tier, "Remove points between", t0, t_end + 0.05)
+    for k in range(9):
+        u = k / 8
+        call(tier, "Add point", t0 + u * (t_end - t0), f_start + (target - f_start) * u ** 1.6)
+    call([tier, man], "Replace pitch tier")
+    out = call(man, "Get resynthesis (overlap-add)").values[0].astype(np.float32)
+    n = len(a)
+    out = out[:n] if len(out) >= n else np.pad(out, (0, n - len(out)))
+    return out, {"from": round(f_start, 1), "to": round(target, 1)}
+
+
 def split_questions(text):
     """A text cut after each question that has more text after it: ["World's oldest diary?", "Blocks like this
     one."]. Kokoro gives a question its rising end only at the end of its input (see kk)."""
@@ -276,7 +320,8 @@ class Cut:
         def kk(text, speed, o):
             # Kokoro raises the pitch of a question only at the end of its input: "World's oldest diary? Blocks like
             # this one." in one call ends the question falling (-6 semitones measured), alone it rises; a question
-            # with more text after it is synthesised on its own (split_questions), joined by a short pause
+            # with more text after it is synthesised on its own (split_questions), joined by a short pause, and its
+            # end is then bent upward (question_rise), since even alone Kokoro mostly ends a question falling
             ep = o.get("ellipsis_pause", V.get("ellipsis_pause"))     # per line, else the voice default
             parts = [p for p in re.split(r"\s*(?:\.\.\.|…)\s*", text) if p.strip()] if ep else [text]
             if len(parts) > 1 and min(len(p.split()) for p in parts) < 2:
@@ -286,17 +331,25 @@ class Cut:
             # "emphasis" words only drive captions/overlay highlights. The old split read is opt-in, short lines only.
             words = (o.get("emphasis") or []) if V.get("emphasis_mode") == "split" else []
             out, sr = [], 24000
+            rise = o.get("question_rise", V.get("question_rise", QUESTION_RISE))     # false: Kokoro's own end
+            rise = {**QUESTION_RISE, **rise} if isinstance(rise, dict) else (QUESTION_RISE if rise is True else None)
             self.phrases = []                  # [(start s, end s, text)] of the "..."-separated parts, for captions
             for q, part in enumerate(parts):
                 t0 = sum(len(x) for x in out) / sr
                 for qi, sent in enumerate(split_questions(part)):
                     if qi:
                         out.append(np.zeros(int(V.get("question_pause", 0.22) * sr), np.float32))
-                    for c, (piece, em) in enumerate(chunks(sent, words) if words else [(sent, False)]):
+                    pieces = chunks(sent, words) if words else [(sent, False)]
+                    for c, (piece, em) in enumerate(pieces):
                         if em and c > 0:
                             out.append(np.zeros(int(E["pause"] * sr), np.float32))
                         a, sr = kok.create(piece, voice=V["voice"], speed=speed * (E["speed"] if em else 1.0),
                                            lang=V["lang"], **kw)
+                        last = c == len(pieces) - 1
+                        if last and rise and sent.rstrip().endswith("?"):
+                            a, info = question_rise(a, sr, **rise)
+                            if info:
+                                print(f"   question {sent!r}: end {info['from']} -> {info['to']} Hz")
                         out.append(a)
                 self.phrases.append((round(t0, 4), round(sum(len(x) for x in out) / sr, 4),
                                      part + ("..." if q < len(parts) - 1 else "")))

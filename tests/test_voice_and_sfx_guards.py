@@ -78,3 +78,35 @@ def test_a_cue_without_a_usable_sound_is_skipped_not_crashed(tmp_path):
     cues.at = lambda ref: 0.1
     out, log = cues.render()
     assert not out.any() and log == [{"cue": 0, "sound": "crowd", "kind": "skipped", "why": "no recording"}]
+
+
+def _f0_end_vs_median(a, sr):
+    import parselmouth
+    hz = parselmouth.Sound(a.astype(np.float64), sr).to_pitch(0.01, 60, 400).selected_array["frequency"]
+    v = hz[hz > 0]
+    return 12 * np.log2(np.median(v[-6:]) / np.median(v))
+
+
+def test_question_rise_bends_a_falling_end_upward():
+    import pytest
+    pytest.importorskip("parselmouth")
+    sr = 24000
+    t = np.arange(int(0.8 * sr)) / sr
+    f = 140 * 2 ** (-6 * np.clip(t - 0.5, 0, None) / 0.3 / 12)         # a voice-like tone falling 6 semitones
+    a = (0.3 * np.sign(np.sin(2 * np.pi * np.cumsum(f) / sr))).astype(np.float32)
+    assert _f0_end_vs_median(a, sr) < -3
+    b, info = reelcut.question_rise(a, sr, semitones=5, dur=0.3)
+    assert len(b) == len(a) and info["to"] > info["from"]
+    assert _f0_end_vs_median(b, sr) > 2
+
+
+def test_question_rise_is_applied_to_questions_only_and_can_be_off(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(reelcut, "question_rise", lambda a, sr, **k: (seen.append(k) or a, {"from": 1, "to": 2}))
+    _kokoro_calls(monkeypatch, tmp_path, "World's oldest diary? Blocks like this one.")
+    assert seen == [reelcut.QUESTION_RISE]                              # once: the question, not the statement
+    seen.clear()
+    _kokoro_calls(monkeypatch, tmp_path, "The trick? Wet it.", {"question_rise": False})
+    assert seen == []
+    _kokoro_calls(monkeypatch, tmp_path, "The trick? Wet it.", {"question_rise": {"semitones": 3}})
+    assert seen == [{"semitones": 3, "dur": 0.32}]
