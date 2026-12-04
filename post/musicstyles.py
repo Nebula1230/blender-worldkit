@@ -106,6 +106,37 @@ STYLES = {
                    "negative": "lyrics, singing words, pop beat, electronic synth, modern drum kit, distortion",
                    "backend": "stable-audio", "seed": 3, "gain_db": -10},
     },
+    "cinematic_calm": {
+        "about": "Calm documentary score under a narrator: slow (66 BPM), warm low string pads on slow modal chords "
+                 "(Hijaz on D: I - bII - I - bvii, 2 bars each), a soft choir 'aah' kept low, sparse harp notes, a "
+                 "soft ney lead that ducks under the voice, a faint reed drone; no drums. A video adds its swells and "
+                 "hits on the edit's events (curves, 'hit' layers). 2026-12-04: the pyramid's 120 BPM darbuka score "
+                 "made the reel feel rushed and was disliked.",
+        "bpm": 66, "seed": 3,
+        "maqam": {"tonic": 62, "name": "hijaz"},
+        "harmony": {"chords": [[0, 2, 4], [1, 3, 5], [0, 2, 4], [6, 8, 10]], "bars": 2},
+        "curves": {
+            "drone": [[0, 0.5], ["end-3", 0.4], ["end", 0.0]],
+            "strings": [[0, 0.75], ["end-3", 0.55], ["end", 0.0]],
+            "choir": [[0, 0.35], ["end-3", 0.25], ["end", 0.0]],
+            "harp": [[0, 0.5], ["end", 0.4]],
+            "lead": [[0, 0.8], ["end", 0.8]]},
+        "layers": [
+            {"id": "drone", "type": "drone", "timbre": "arghul", "curve": "drone", "curve_scale": 1.0,
+             "rel": [[-24, 1.0], [-12, 0.2]], "level": 0.03},
+            {"id": "strings", "type": "strings", "curve": "strings", "octave": -1, "level": 0.3, "voice_duck": 0.8},
+            {"id": "choir", "type": "choir", "curve": "choir", "octave": 0, "vowel": "a", "level": 0.14,
+             "voice_duck": 0.7},
+            {"id": "harp", "type": "harp", "curve": "harp", "pattern": [0, 2, 4, 2], "step": 1.0, "level": 0.12,
+             "voice_duck": 0.8},
+            {"id": "ney", "type": "ney", "curve": "lead", "mode": "taqsim", "density": 0.6, "level": 0.09,
+             "voice_duck": 0.5},
+        ],
+        "master": {"peak": 0.8, "lowpass": 10000, "highpass": 35, "fade_out": 3.0,
+                   "reverb": {"hall": {"rt60": 2.6, "predelay": 0.03, "low": 1.1, "damp": 0.5}, "wet": 0.3},
+                   "loudness": {"I": -24, "TP": -5, "LRA": 9}},
+        "sources": {},
+    },
 }
 
 

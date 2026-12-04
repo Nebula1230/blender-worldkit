@@ -525,3 +525,14 @@ def test_library_add_skips_identical_reruns(tmp_path, monkeypatch):
     assert music.lib_add(lib, "sound", "t", str(f), licence="procedural")["version"] == 1   # same bytes: no copy
     f.write_bytes(b"RIFF-two")
     assert music.lib_add(lib, "sound", "t", str(f), licence="procedural")["version"] == 2
+
+
+def test_cinematic_calm_is_a_slow_score_without_drums():
+    # 2026-12-04: the pyramid's 120 BPM darbuka score made the reel feel rushed; the calm style has no drum layer
+    import musicstyles as MS
+    e = MS.expand({"style": "cinematic_calm"})
+    types = {x["type"] for x in e["layers"]}
+    assert e["bpm"] <= 72 and not types & {"darbuka", "frame_drum", "taiko", "oud"}
+    assert {"strings", "choir", "ney"} <= types and e["harmony"]["chords"]
+    e = MS.expand({"style": "cinematic_calm", "layers": [{"id": "hit", "type": "hit", "at": "capstone"}]})
+    assert [x["id"] for x in e["layers"]][-1] == "hit"                  # a video's own events added on top
