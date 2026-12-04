@@ -209,3 +209,24 @@ def test_after_only_runs_the_after_step_and_renders_nothing(tmp_path, monkeypatc
 def test_after_only_conflicts(tmp_path, monkeypatch, flags):
     code, _ = _job(tmp_path, monkeypatch, *flags)
     assert "--after-only" in str(code)
+
+
+def test_after_only_passes_the_shots_chosen(tmp_path, monkeypatch):
+    """The realism pass starts on the finished shots while others still render: {only} in "after" = --only's shots."""
+    repo = tmp_path / "engine"
+    (repo / "scripts").mkdir(parents=True)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    man = proj / "job.json"
+    man.write_text(json.dumps({
+        "name": "t", "out": str(tmp_path / "out"), "quality": {"final": "gpu_final"},
+        "shots": [{"id": s, "scene": "scene.py", "frames": "0-20"} for s in "ABC"],
+        "after": f"echo 'shots={{only}}' > {tmp_path}/AFTER"}))
+    monkeypatch.setattr(job, "REPO", str(repo))
+    monkeypatch.setenv("WORLDKIT_CODECHECK", "0")
+    monkeypatch.setenv("WORLDKIT_HW_PROFILE", "L4")
+    for flags, want in ((["--only", "C,A"], "shots=A,C"), ([], "shots=")):
+        monkeypatch.setattr(sys, "argv", ["job.py", str(man), "--after-only", *flags])
+        with pytest.raises(SystemExit) as ex:
+            job.main()
+        assert ex.value.code == 0 and (tmp_path / "AFTER").read_text().strip() == want

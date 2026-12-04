@@ -142,11 +142,14 @@ def frames_count(rng):
     return b - a + 1
 
 
-def expand(cmd, project, out_dir):
+def expand(cmd, project, out_dir, only=None):
     """Placeholders in a command from the manifest (gpu_tasks, queue.d, --queue, "after"): {repo} = the engine root,
-    {project} / {manifest_dir} = the job.json folder, {out} = this mode's output folder. Only these names are
-    replaced, so shell syntax (${VAR}, $VAR, JSON braces) passes through untouched."""
-    for k, v in (("{repo}", REPO), ("{project}", project), ("{manifest_dir}", project), ("{out}", out_dir)):
+    {project} / {manifest_dir} = the job.json folder, {out} = this mode's output folder, {only} = the shots of
+    --only, comma-separated ("" without --only: every shot; e.g. "realism.py auto {out} --shots '{only}'" runs the
+    realism pass on the shots chosen, so it can start on the finished shots while others still render). Only these
+    names are replaced, so shell syntax (${VAR}, $VAR, JSON braces) passes through untouched."""
+    for k, v in (("{repo}", REPO), ("{project}", project), ("{manifest_dir}", project), ("{out}", out_dir),
+                 ("{only}", ",".join(sorted(only or ())))):
         cmd = cmd.replace(k, v)
     return cmd
 
@@ -1005,7 +1008,7 @@ def main():
                 print(f"shot {sid} failed (exit {rc}); continuing with the next shot", flush=True)
     tasks.finish(poll)
     if mode == "final" and not probe and not no_after and m.get("after") and all(r[2] == 0 for r in results):
-        cmd = expand(m["after"], base, os.path.join(out, mode))
+        cmd = expand(m["after"], base, os.path.join(out, mode), only)
         print(f"\n######## after: {cmd}", flush=True)
         results.append(("after", "-", subprocess.call(cmd, shell=True, env=env, cwd=base), 0))
 
