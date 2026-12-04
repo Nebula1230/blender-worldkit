@@ -64,6 +64,13 @@ def merged(base, over):
     return out
 
 
+
+def split_questions(text):
+    """A text cut after each question that has more text after it: ["World's oldest diary?", "Blocks like this
+    one."]. Kokoro gives a question its rising end only at the end of its input (see kk)."""
+    parts = [p for p in re.split(r"(?<=\?)\s+", text.strip()) if p]
+    return parts or [text]
+
 class Cut:
     def __init__(self, spec):
         self.S = spec
@@ -267,6 +274,9 @@ class Cut:
             return out or [(text, False)]
 
         def kk(text, speed, o):
+            # Kokoro raises the pitch of a question only at the end of its input: "World's oldest diary? Blocks like
+            # this one." in one call ends the question falling (-6 semitones measured), alone it rises; a question
+            # with more text after it is synthesised on its own (split_questions), joined by a short pause
             ep = o.get("ellipsis_pause", V.get("ellipsis_pause"))     # per line, else the voice default
             parts = [p for p in re.split(r"\s*(?:\.\.\.|…)\s*", text) if p.strip()] if ep else [text]
             if len(parts) > 1 and min(len(p.split()) for p in parts) < 2:
@@ -279,11 +289,15 @@ class Cut:
             self.phrases = []                  # [(start s, end s, text)] of the "..."-separated parts, for captions
             for q, part in enumerate(parts):
                 t0 = sum(len(x) for x in out) / sr
-                for c, (piece, em) in enumerate(chunks(part, words) if words else [(part, False)]):
-                    if em and c > 0:
-                        out.append(np.zeros(int(E["pause"] * sr), np.float32))
-                    a, sr = kok.create(piece, voice=V["voice"], speed=speed * (E["speed"] if em else 1.0), lang=V["lang"], **kw)
-                    out.append(a)
+                for qi, sent in enumerate(split_questions(part)):
+                    if qi:
+                        out.append(np.zeros(int(V.get("question_pause", 0.22) * sr), np.float32))
+                    for c, (piece, em) in enumerate(chunks(sent, words) if words else [(sent, False)]):
+                        if em and c > 0:
+                            out.append(np.zeros(int(E["pause"] * sr), np.float32))
+                        a, sr = kok.create(piece, voice=V["voice"], speed=speed * (E["speed"] if em else 1.0),
+                                           lang=V["lang"], **kw)
+                        out.append(a)
                 self.phrases.append((round(t0, 4), round(sum(len(x) for x in out) / sr, 4),
                                      part + ("..." if q < len(parts) - 1 else "")))
                 if q < len(parts) - 1:

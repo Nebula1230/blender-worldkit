@@ -1,0 +1,80 @@
+"""2026-12-04 feedback on the pyramid reel: "the interrogation phrases don't get the intention" (Kokoro ends a
+question with a falling pitch when more text follows it in the same call) and "weird sound at 0:53" (a procedural
+crowd cheer made of oscillators, used because no recording had been fetched)."""
+import os
+import sys
+import types
+
+import numpy as np
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "post"))
+import reelcut  # noqa: E402
+import sfx  # noqa: E402
+import sfxgen  # noqa: E402
+
+
+def test_split_questions_cuts_after_each_question_followed_by_text():
+    assert reelcut.split_questions("World's oldest diary? Blocks like this one.") == \
+        ["World's oldest diary?", "Blocks like this one."]
+    assert reelcut.split_questions("Where? Here? Yes.") == ["Where?", "Here?", "Yes."]
+    assert reelcut.split_questions("No question here.") == ["No question here."]
+    assert reelcut.split_questions("Only a question?") == ["Only a question?"]
+    assert reelcut.split_questions("A 3?5 ratio stays whole.") == ["A 3?5 ratio stays whole."]
+
+
+def _kokoro_calls(monkeypatch, tmp_path, text, o=None):
+    calls = []
+
+    class FakeKokoro:
+        def __init__(self, *a):
+            pass
+
+        def create(self, piece, voice, speed, lang, **kw):
+            calls.append(piece)
+            return np.ones(2400, np.float32), 24000
+    monkeypatch.setitem(sys.modules, "kokoro_onnx", types.SimpleNamespace(Kokoro=FakeKokoro))
+    cut = reelcut.Cut.__new__(reelcut.Cut)
+    cut.S = types.SimpleNamespace(voices_dir=lambda: str(tmp_path))
+    V = {"engine": "kokoro", "model": "m.onnx", "voices": "v.bin", "voice": "bm_fable", "lang": "en-gb",
+         "ellipsis_pause": 0.3}
+    a, sr = cut.tts(V)(text, 1.0, o or {})
+    return calls, a, sr
+
+
+def test_a_question_ends_its_own_tts_call(monkeypatch, tmp_path):
+    calls, a, sr = _kokoro_calls(monkeypatch, tmp_path, "World's oldest diary? Blocks like this one.")
+    assert calls == ["World's oldest diary?", "Blocks like this one."]
+    assert len(a) == 2 * 2400 + int(0.22 * sr)                         # the two reads and the pause between
+    calls, *_ = _kokoro_calls(monkeypatch, tmp_path, "Dragged on sand. The trick? Wet the sand... and it drops.")
+    assert calls == ["Dragged on sand. The trick?", "Wet the sand", "and it drops."]
+    calls, *_ = _kokoro_calls(monkeypatch, tmp_path, "A statement only. Another one.")
+    assert calls == ["A statement only. Another one."]                 # no question: one call, as before
+
+
+def _library(tmp_path, sources):
+    S = types.SimpleNamespace(d={"sound": {"sources": sources, "seed": 0}}, rel=lambda p: None)
+    os.environ["WORLDKIT_SFX"] = str(tmp_path)
+    try:
+        return sfx.Library(S, "ffmpeg")
+    finally:
+        del os.environ["WORLDKIT_SFX"]
+
+
+def test_a_voice_like_sound_is_never_synthesised_without_consent(tmp_path):
+    assert "cheer" in sfxgen.NEEDS_RECORDING
+    lib = _library(tmp_path, {"crowd": {"procedural": "cheer"}, "hit": {"procedural": "hit"}})
+    assert lib.get("crowd") == [] and lib.used["crowd"] == []          # no file, no fake cheer, no credit
+    assert len(lib.get("hit")) > 0                                     # other procedural sounds still work
+    lib = _library(tmp_path, {"crowd": {"procedural": "cheer", "allow_procedural": True}})
+    assert len(lib.get("crowd")) > 0
+
+
+def test_a_cue_without_a_usable_sound_is_skipped_not_crashed(tmp_path):
+    lib = _library(tmp_path, {"crowd": {"procedural": "cheer"}})
+    cues = sfx.Cues.__new__(sfx.Cues)
+    cues.S, cues.lib, cues.N, cues.sil = None, lib, sfx.SR, []
+    cues.sec = {"seed": 0, "cues": [{"sound": "crowd", "at": "x"}]}
+    cues.at = lambda ref: 0.1
+    out, log = cues.render()
+    assert not out.any() and log == [{"cue": 0, "sound": "crowd", "kind": "skipped", "why": "no recording"}]

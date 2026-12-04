@@ -301,6 +301,13 @@ class Library:
         else:
             import sfxgen
             kind = src.get("procedural", name)
+            if kind in sfxgen.NEEDS_RECORDING and not src.get("allow_procedural"):
+                print(f"  sound {name!r}: no recording in {os.path.join(self.dir, name)} and a procedural {kind!r} "
+                      f"sounds fake: its cues are skipped (`sfx.py fetch` with a provider key, a local file, or "
+                      f"\"allow_procedural\": true in sound.sources.{name})")
+                self.used[name] = []
+                self.cache[name] = []
+                return []
             seed = int(self.S.d.get("sound", {}).get("seed", 0))
             out = [as_stereo(sfxgen.generate(kind, SR, seed=seed * 1000 + k, **src.get("params", {}))) for k in range(n_proc)]
             self.used[name] = [{"title": f"procedural '{kind}'", "license": "generated (CC0)", "source": "post/sfxgen.py"}]
@@ -431,6 +438,9 @@ class Cues:
             if (only is not None and ci != only) or ci == skip:
                 continue
             var = self.lib.get(c["sound"])
+            if not var:                                   # no usable source (Library.get said why)
+                log.append({"cue": ci, "sound": c["sound"], "kind": "skipped", "why": "no recording"})
+                continue
             if c.get("bed"):
                 rng = np.random.default_rng([int(self.sec.get("seed", 0)), ci])
                 a, b = self.at(c["from"]), self.at(c["to"])
@@ -493,8 +503,11 @@ def cmd_render(S):
                         "source": "post/foley.py"})
     json.dump(credits, open(S.o("credits_sfx.json"), "w"), indent=1)
     write_credits(S)
-    n1 = sum(1 for e in log if e["kind"] != "bed")
-    print(f"sfx: {len(log)} events ({n1} hits, {len(log) - n1} beds), {len(lib.used)} sounds -> {S.o('sfx_stem.wav')}")
+    n1 = sum(1 for e in log if e["kind"] not in ("bed", "skipped"))
+    nb = sum(1 for e in log if e["kind"] == "bed")
+    skipped = sorted({e["sound"] for e in log if e["kind"] == "skipped"})
+    print(f"sfx: {n1 + nb} events ({n1} hits, {nb} beds), {len(lib.used)} sounds -> {S.o('sfx_stem.wav')}"
+          + (f"; cues skipped (no recording): {', '.join(skipped)}" if skipped else ""))
 
 
 def write_credits(S):
@@ -626,7 +639,7 @@ def cmd_check(S, final, fps):
     full, _ = cues.render()
     done = set()
     for e in log:
-        if e["kind"] == "bed" or e["cue"] is None or e["cue"] in done:
+        if e["kind"] in ("bed", "skipped") or e["cue"] is None or e["cue"] in done:
             continue
         done.add(e["cue"])
         alone, _ = cues.render(only=e["cue"])

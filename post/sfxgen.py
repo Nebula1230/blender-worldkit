@@ -344,6 +344,12 @@ GENERATORS = {k: v for k, v in globals().items() if callable(v) and k in (
     "sail_flap", "oars", "riser", "swell", "hit", "resolve", "breath", "bustle", "pigeons")}
 
 
+# Human voices made from oscillators sound fake in the foreground (2026-12-04: the pyramid's procedural capstone
+# cheer was "a weird sound"): no procedural stand-in for these unless the sound source says "allow_procedural": true;
+# without a recording the cue is skipped (post/sfx.py says so in the build).
+NEEDS_RECORDING = {"cheer"}
+
+
 def generate(kind, sr=48000, seed=0, **kw):
     if kind not in GENERATORS:
         raise KeyError(f"no procedural sound {kind!r} (have: {', '.join(sorted(GENERATORS))})")
