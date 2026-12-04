@@ -100,12 +100,15 @@ def active_hours(state, now, tick):
     return state.get("active_s", 0.0) / 3600
 
 
-def check(out_dir, manifest, price, budget, state, now=None, every=None, only=None, log_text="", tick=300):
+def check(out_dir, manifest, price, budget, state, now=None, every=None, only=None, log_text="", tick=300,
+          render=True):
     """(text for status.json, [warning lines to send]); `state` (a dict, kept by the caller) carries the active time
     and the levels already warned."""
     now = time.time() if now is None else now
     act = active_hours(state, now, tick)
-    r_h, n_left, unknown = render_left(out_dir, manifest, every, only, now)
+    # an --after-only run renders nothing (2026-12-04: the realism-only F/G run, without --every, counted 214 frames
+    # of the step-2 render as still to do)
+    r_h, n_left, unknown = render_left(out_dir, manifest, every, only, now) if render else (0.0, 0, [])
     z_h = realism_left(log_text)
     left = r_h + (z_h or 0)
     proj = price * (act + left)
@@ -136,6 +139,7 @@ def main(argv=None):
     c.add_argument("--only")
     c.add_argument("--log", help="the job log (the realism pass plans its chunks there)")
     c.add_argument("--tick", type=float, default=300)
+    c.add_argument("--no-render", action="store_true", help="the job renders nothing (job.py --after-only)")
     c.add_argument("--mail", help="cloud_mail.py: send the warnings by email")
     c.add_argument("--run", default=os.environ.get("WK_RUN", "run"))
     a = ap.parse_args(argv)
@@ -154,7 +158,8 @@ def main(argv=None):
     out = os.path.join(out if os.path.isabs(out) else os.path.join(a.out_root, out),
                        "final" if a.mode == "probe" else a.mode)
     text, warn = check(out, m, a.price, a.budget, state, every=a.every,
-                       only=set(a.only.split(",")) if a.only else None, log_text=log_text, tick=a.tick)
+                       only=set(a.only.split(",")) if a.only else None, log_text=log_text, tick=a.tick,
+                       render=not a.no_render)
     with open(a.state + ".tmp", "w") as fh:
         json.dump(state, fh)
     os.replace(a.state + ".tmp", a.state)

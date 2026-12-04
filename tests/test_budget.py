@@ -105,3 +105,12 @@ def test_cli_writes_state_and_mails_the_warning(tmp_path):
     assert "[worldkit] BUDGET 80 % r1" in txt and "cloud.py stop r1" in txt
     budget.main(args)
     assert sent.read_text() == txt                               # no second email for the same levels
+
+
+def test_after_only_runs_count_no_render(tmp_path):
+    _shot(tmp_path, "F", [_rec(f, 60.0, NOW - 100) for f in range(0, 300, 2)])
+    m = {"shots": [{"id": "F", "frames": "0-299"}]}
+    text, _ = budget.check(str(tmp_path), m, 0.5, 5.0, {}, now=NOW, log_text=REALISM_LOG)   # no --every: step 1
+    assert "150 frame(s)" in text
+    text, _ = budget.check(str(tmp_path), m, 0.5, 5.0, {}, now=NOW, log_text=REALISM_LOG, render=False)
+    assert "0 frame(s)" in text and "realism 1.0 h" in text

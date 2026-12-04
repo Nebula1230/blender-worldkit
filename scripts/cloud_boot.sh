@@ -186,6 +186,7 @@ v = {"ENGINE": d["engine"]["dir"], "ENGINE_BRANCH": d["engine"]["branch"], "ENGI
 args = d["job_args"]
 for k, flag in (("EVERY", "--every"), ("ONLY", "--only")):     # the budget check counts the frames this job wants
     v[k] = args[args.index(flag) + 1] if flag in args[:-1] else ""
+v["NO_RENDER"] = "1" if "--after-only" in args else ""        # ... and none when the job only runs its after step
 for k, x in v.items():
     print(f"{k}={shlex.quote(str(x))}")
 print("JOB_ARGS=(" + " ".join(shlex.quote(a) for a in d["job_args"]) + ")")
@@ -223,7 +224,7 @@ budget_check() {
   [[ -n "$BUDGET" && -n "${WK_PRICE:-}" ]] || return 0
   python3 "$ENGINE/scripts/budget.py" check --out-root "$W/out" --mode "$MODE" --job "$JOB" --price "$WK_PRICE" \
     --budget "$BUDGET" --state "$W/budget_state.json" --log "$W/job.log" --tick "${WK_BUDGET_EVERY:-300}" \
-    ${EVERY:+--every "$EVERY"} ${ONLY:+--only "$ONLY"} ${WK_MAIL:+--mail "$W/mail.py"} \
+    ${EVERY:+--every "$EVERY"} ${ONLY:+--only "$ONLY"} ${NO_RENDER:+--no-render} ${WK_MAIL:+--mail "$W/mail.py"} \
     > "$W/budget.tmp" 2> >(while read -r l; do log "$l"; done) && mv "$W/budget.tmp" "$W/budget"
 }
 ( last_b=0

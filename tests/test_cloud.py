@@ -659,7 +659,11 @@ def test_boot_reads_the_budget_and_the_frames_the_job_wants(tmp_path):
     d["job_args"] = ["--final"]
     run.write_text(json.dumps(d))
     out = subprocess.run([sys.executable, "-c", py, str(run)], capture_output=True, text=True, check=True).stdout
-    assert "BUDGET=''" in out and "EVERY=''" in out
+    assert "BUDGET=''" in out and "EVERY=''" in out and "NO_RENDER=''" in out
+    d["job_args"] = ["--final", "--after-only", "--only", "F,G"]
+    run.write_text(json.dumps(d))
+    out = subprocess.run([sys.executable, "-c", py, str(run)], capture_output=True, text=True, check=True).stdout
+    assert "NO_RENDER=1" in out
 
 
 def test_boot_budget_check_calls_budget_py_with_the_run(tmp_path):
@@ -671,12 +675,12 @@ def test_boot_budget_check_calls_budget_py_with_the_run(tmp_path):
                                     f'echo "\\$1.20 of \\$2.5 projected"\n')
     (bindir / "python3").chmod(0o755)
     script = (f'log() {{ echo "LOG $*"; }}\n{fn}\nW={tmp_path}; ENGINE=/eng; JOB=/p/job.json; MODE=final; BUDGET=2.5\n'
-              f'EVERY=2; ONLY=F,G; WK_PRICE=0.45; WK_MAIL=x\nbudget_check\ncat "$W/budget"\n'
+              f'EVERY=2; ONLY=F,G; NO_RENDER=1; WK_PRICE=0.45; WK_MAIL=x\nbudget_check\ncat "$W/budget"\n'
               f'BUDGET=""; rm -f {seen}; budget_check; test ! -e {seen} && echo NO-BUDGET-NO-CALL\n')
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=dict(os.environ, PATH=f"{bindir}:/usr/bin:/bin"))
     assert "$1.20 of $2.5 projected" in r.stdout and "NO-BUDGET-NO-CALL" in r.stdout, r.stdout + r.stderr
     args = (tmp_path / "args.txt.first").read_text()
-    for part in ("/eng/scripts/budget.py check", "--price 0.45", "--budget 2.5", "--every 2", "--only F,G",
+    for part in ("/eng/scripts/budget.py check", "--price 0.45", "--budget 2.5", "--every 2", "--only F,G", "--no-render",
                  f"--mail {tmp_path}/mail.py", "--mode final", "--job /p/job.json"):
         assert part in args, (part, args)
 
