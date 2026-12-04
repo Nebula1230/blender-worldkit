@@ -69,7 +69,7 @@ R2_KEYS = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_BUCKET
 DATA_PREFIX = "engine-data"
 DEFAULT_DATA_EXCLUDE = ["hf/**"]
 SYNC_EXCLUDE = ["**/__pycache__/**", "*.blend1", "*.pyc", "*.part"]
-MODES = {"preview": ["--preview"], "look": ["--look"], "final": []}
+MODES = {"preview": ["--preview"], "look": ["--look"], "final": [], "probe": ["--probe"]}
 DEFAULT_QUERY = "num_gpus=1 verified=true rentable=true reliability>0.99 inet_down>=500 cuda_max_good>=12.6"   # the ai image's PyTorch: a CUDA 12.6 build
 
 
@@ -768,7 +768,7 @@ def cmd_launch(a):
                     + "\n    ".join(r["dirty"][:10]) + "\n  commit them, or --allow-dirty to run the last commit")
         if eng["dir"] == proj["dir"]:
             proj = {**proj, "dir": proj["dir"] + "-project"}
-        mode = "look" if a.look else "final" if a.final else "preview"
+        mode = "look" if a.look else "final" if a.final else "probe" if a.probe else "preview"
         run = run_id(m["name"], mode)
         job_args = MODES[mode] + ["--pack"] + a.job_args
         image = a.image or image_tag(a.target, reg)
@@ -1168,6 +1168,9 @@ def main(argv=None):
     m.add_argument("--preview", action="store_true", help="(default)")
     m.add_argument("--look", action="store_true")
     m.add_argument("--final", action="store_true")
+    m.add_argument("--probe", action="store_true",
+                   help="measure the final first: 2 frames per shot at final quality (job.py --probe); its PROBE.md "
+                        "gives the hours and dollars the final needs")
     la.add_argument("--resume", metavar="RUN")
     la.add_argument("--provider", default="vast", choices=("vast", "docker"),
                     help="vast (rent a GPU) or docker (this machine, same image and boot)")

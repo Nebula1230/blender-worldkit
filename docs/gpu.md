@@ -151,7 +151,7 @@ Scene-side, a GPU allows what the CPU path avoids: higher `max_polys` on scatter
 | Step | Estimate | Notes |
 |---|---|---|
 | Build scenes (crowds, scatter, assets) | 15–30 min | ~8 shots |
-| Final render, Cycles | 1.5–4 h | 720 frames at 10–20 s with `--step 2`; every frame doubles it; simple space shots are faster |
+| Final render, Cycles | 1.5–4 h for light scenes; **measure first** | 720 frames at 10–20 s with `--step 2` holds for light scenes only: the pyramid final (4k textures, displacement, haze, `gpu_final`) measured 32–47 s a frame on its light shots and 127 s (B) and 418 s (C) on heavy ones once the noise ladder had raised their samples (2026-12-04: estimated 5 h, ran 7.9 h for 37 % of the frames). Run `--probe` first (below) |
 | RIFE + upscale | 10–20 min | |
 | AI foley (MMAudio) | ~5 min | |
 | Voice + assembly | ~5 min | |
@@ -241,6 +241,22 @@ sc.frame_set(41); sc.render.filepath='/tmp/yard_gpu_041.png'; bpy.ops.render.ren
 ```
 
 Compare the `FRAME … s` lines and the stills, then update the table above with real numbers.
+
+## Measure the final before paying for it (`--probe`)
+
+```bash
+python3 scripts/cloud.py launch JOB.json --probe --target render --max-hours 1.5 -- --every 2 --only D,E
+python3 scripts/job.py --probe --every 2                   # the same on a GPU machine you already have
+python3 scripts/costplan.py JOB.json out/<name>/final [other-run/final ...] --every 2 --price 0.43
+```
+
+`--probe` renders 2 frames from the middle of each shot (on the `--every` grid) at final quality, one shot and one
+render at a time, with no GPU side tasks and no `"after"` step: the first frame finds the noise rung the shot needs,
+the second gives its steady cost. The frames go into the final's folder, so they count as final frames and their
+memory feeds the final's plan. `OUT/final/PROBE.md` (also in `JOB_REPORT.md`) lists per shot the seconds per frame,
+the noise rung, the GPU memory per render and the hours the frames still to render take; `WK_PRICE` (set by
+`cloud.py launch`) turns them into dollars. `scripts/costplan.py` does the same over several runs' folders (a stopped
+final and a probe add up) and is the number to quote before a final.
 
 ## Faster finals
 

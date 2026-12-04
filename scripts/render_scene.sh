@@ -42,13 +42,15 @@
 #              every 15th frame, then the still checks. Overrides: --every, WORLDKIT_LOOK_SCALE (% of 1080x1920),
 #              WORLDKIT_LOOK_SPP. Applied at render time by each worker: the build is the normal one.
 # --stillcheck run the still checks after rendering (job.py --preview does).
+# --probe      measure the shot: render only 2 frames from its middle on the --every grid (job.py --probe), the first
+#              finds the noise rung, the second the steady cost (scripts/costplan.py).
 # BLENDER=/path overrides the Blender binary; WORLDKIT_FRAME_PATTERN overrides OUT/frames/f_####.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ $# -ge 1 && "$1" != -* ]] || { sed -n 2,47p "$0"; exit 2; }
 SCENE="$(realpath "$1")"; shift
 OUT="$PWD/out/$(basename "$SCENE" .py)"; QUALITY=gpu_final; FRAMES=""; JOBS=auto; SCALE=""; REBUILD=0; EVERY=1; BUILD_ONLY=0
-LOOK=0; STILLCHECK=0; EVERY_SET=0; JOBS_SET=0; FRAME_LIST=""
+LOOK=0; STILLCHECK=0; EVERY_SET=0; JOBS_SET=0; FRAME_LIST=""; PROBE=0
 SCENE_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,6 +66,7 @@ while [[ $# -gt 0 ]]; do
     --cpu) export WORLDKIT_ALLOW_CPU=1; shift;;
     --look) LOOK=1; STILLCHECK=1; shift;;
     --stillcheck) STILLCHECK=1; shift;;
+    --probe) PROBE=1; shift;;
     --) shift; SCENE_ARGS=("$@"); break;;
     -h|--help) sed -n 2,47p "$0"; exit 0;;
     *) echo "unknown option $1"; exit 2;;
@@ -79,6 +82,14 @@ BL="${BLENDER:-${WORLDKIT_TOOLS:-$REPO/tools}/blender/blender}"
 mkdir -p "$OUT/logs"
 now() { date +%s; }
 say() { printf '\n== %s %s\n' "$(date +%T)" "$*"; }   # timed: a stall shows in run.log
+probe_frames() {   # FS FE EVERY -> "mid,next": the middle frame of the range on the EVERY grid and the one after it
+  local fs="$1" fe="$2" step="$3" n mid nxt
+  (( step < 1 )) && step=1
+  n=$(( (fe - fs) / step )); mid=$(( fs + step * (n / 2) )); nxt=$(( mid + step ))
+  (( nxt > fe )) && nxt=$(( mid - step ))
+  (( nxt < fs || nxt == mid )) && { echo "$mid"; return; }
+  (( nxt < mid )) && echo "$nxt,$mid" || echo "$mid,$nxt"
+}
 T0=$(now)
 HAS_NVIDIA=0; command -v nvidia-smi >/dev/null && nvidia-smi >/dev/null 2>&1 && HAS_NVIDIA=1
 GP="$REPO/scripts/gpuplan.py"
@@ -127,6 +138,9 @@ import json,sys; m=json.load(open(sys.argv[1])); print(m['frame_start'], m['fram
 # a build reused from another quality: the jobs apply this quality's resolution/samples/bounces at render time
 [[ "$RQ" != - ]] && export WORLDKIT_RENDER_QUALITY="$RQ"
 if [[ -n "$FRAMES" ]]; then FS="${FRAMES%-*}"; FE="${FRAMES#*-}"; fi
+if [[ $PROBE == 1 && -z "$FRAME_LIST" ]]; then
+  FRAME_LIST="$(probe_frames "$FS" "$FE" "$EVERY")"
+fi
 FRAME_DIR="$(dirname "$PATTERN")"; mkdir -p "$FRAME_DIR"
 # frames (and their control passes) older than a freshly built scene come from another version of it: never resume
 # them (2026-12-03: day-old scenes had rendered a preview; a resume would have kept their frames)

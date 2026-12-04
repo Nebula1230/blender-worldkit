@@ -22,6 +22,13 @@
                                                 # (WORLDKIT_JOBS_PER_SHOT=2 for 2 each); a shot starts only
                                                 # when its memory fits next to the running ones
     python3 scripts/job.py --parallel-shots 1   # one shot at a time (the automatic plan may run several)
+    python3 scripts/job.py --probe --every 2 --only D,E
+                                                # measure before paying for a final: 2 frames from the middle of
+                                                # each shot at final quality, one shot and one render at a time,
+                                                # into the final's folder (they count as final frames, and their
+                                                # memory feeds the final's plan); no GPU side tasks, no "after";
+                                                # OUT/final/PROBE.md = the hours and cost the final still needs
+                                                # (scripts/costplan.py, WK_PRICE = $/h)
 
 Automatic plan (scripts/gpuplan.py, printed at the start and in JOB_REPORT.md): without --jobs/--parallel-shots
 the job reads the machine (GPU model, count, VRAM; CPU cores; RAM; disk) and each shot's memory per render
@@ -73,6 +80,7 @@ Scene paths are resolved against the manifest's folder first, then the repo root
 import glob
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -150,10 +158,13 @@ class GpuTasks:
     Commands may use {repo} (engine root), {project} / {manifest_dir} (the job.json folder) and {out} (this mode's
     output folder); environment variables work through the shell as usual."""
 
-    def __init__(self, m, base, env, log_dir, cli_cmds, hw):
+    def __init__(self, m, base, env, log_dir, cli_cmds, hw, enabled=True):
         self.base, self.env, self.log_dir, self.hw = base, env, log_dir, hw
         self.todo, self.running, self.done, self.files = [], [], [], set()
         self.meter = gpuplan.IdleMeter()
+        self.enabled = enabled
+        if not enabled:
+            return
         for i, t in enumerate(m.get("gpu_tasks") or []):
             self.add(dict(t, id=t.get("id") or f"task{i + 1}"), "manifest")
         for i, c in enumerate(cli_cmds):
@@ -172,7 +183,7 @@ class GpuTasks:
 
     def scan(self):
         qd = os.path.join(self.base, "queue.d")
-        if not os.path.isdir(qd):
+        if not self.enabled or not os.path.isdir(qd):
             return
         for f in sorted(os.listdir(qd)):
             p = os.path.join(qd, f)
@@ -475,7 +486,10 @@ def main():
     if "--list" in args:
         print("\n".join(list_manifests()) or "no manifests in jobs/")
         return
+    probe = "--probe" in args                                # a final, measured on 2 frames per shot
     mode = "look" if "--look" in args else "preview" if "--preview" in args else "final"
+    if probe and mode != "final":
+        sys.exit("--probe measures the final: not with --look or --preview")
     plan_only = "--plan" in args
     valued = ("--only", "--every", "--quality", "--jobs", "--parallel-shots", "--queue")
 
@@ -533,6 +547,8 @@ def main():
             jobs = jobs_cli or str(s.get("look_jobs", m.get("look_jobs", "auto")))
         else:
             jobs = jobs_cli or str(s.get("jobs", m.get("jobs", "auto")))
+        if probe:
+            jobs = "1"                                       # alone on the card: the cost of one render
         if jobs.isdigit():
             explicit_jobs[s["id"]] = int(jobs)
         cmd = [os.path.join(REPO, "scripts", "render_scene.sh"), resolve(s["scene"], base),
@@ -551,6 +567,8 @@ def main():
             cmd += ["--every", str(every)]
         if "--rebuild" in args:
             cmd += ["--rebuild"]
+        if probe:
+            cmd += ["--probe"]
         if s.get("args"):
             cmd += ["--"] + [str(a) for a in s["args"]]
         cmds.append((s["id"], q, cmd))
@@ -559,15 +577,15 @@ def main():
     def shot_env(sid, base_env):
         return shot_environment(next((x for x in shots if x["id"] == sid), {}), base_env)
         print(f"   shot {s['id']:>6}: {q:<12} frames {s.get('frames', 'scene range'):<10} {os.path.relpath(cmd[1], REPO) if cmd[1].startswith(REPO) else cmd[1]}")
-    par_opt = opt("--parallel-shots") or str(m.get("parallel_shots", "auto"))
+    par_opt = "1" if probe else opt("--parallel-shots") or str(m.get("parallel_shots", "auto"))
     explicit_lanes = int(par_opt) if par_opt.isdigit() else None
     dirs = {sid: cmd[cmd.index("--out") + 1] for sid, _, cmd in cmds}
     hw = gpuplan.detect(out_root)
     gplan = gpuplan.plan(m, dirs, mode, hw, explicit_jobs, explicit_lanes, {s["id"] for s in shots})
     plan_text = gpuplan.text(gplan)
     print(plan_text, flush=True)
-    tasks = GpuTasks(m, base, env, os.path.join(out, mode, "tasks"),
-                     [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--queue"], hw)
+    tasks = GpuTasks(m, base, env, os.path.join(out, mode, "tasks"),     # a probe measures renders alone: no tasks
+                     [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--queue"], hw, enabled=not probe)
     if tasks.todo:
         print(f"   GPU side tasks: {', '.join(t['id'] for t in tasks.todo)} (start when the GPU idles and they fit)",
               flush=True)
@@ -954,7 +972,7 @@ def main():
             elif rc != 0:
                 print(f"shot {sid} failed (exit {rc}); continuing with the next shot", flush=True)
     tasks.finish(poll)
-    if mode == "final" and m.get("after") and all(r[2] == 0 for r in results):
+    if mode == "final" and not probe and m.get("after") and all(r[2] == 0 for r in results):
         cmd = expand(m["after"], base, os.path.join(out, mode))
         print(f"\n######## after: {cmd}", flush=True)
         results.append(("after", "-", subprocess.call(cmd, shell=True, env=env, cwd=base), 0))
@@ -1008,6 +1026,15 @@ def main():
         lines += ["", "## Events", ""] + [f"- {e}" for e in events]
         lines += [f"- shot {sid}: {l}" for sid, ls in oom for l in ls]
     os.makedirs(os.path.join(out, mode), exist_ok=True)
+    if probe:                                                # what the final still costs, from these measures
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import costplan
+        price = float(os.environ["WK_PRICE"]) if re.fullmatch(r"[0-9.]+", os.environ.get("WK_PRICE", "")) else None
+        ptext = costplan.markdown(costplan.plan(m, [os.path.join(out, mode)], int(every_cli) if every_cli else None,
+                                                price))
+        with open(os.path.join(out, mode, "PROBE.md"), "w") as fh:
+            fh.write(ptext)
+        lines += ["", ptext.replace("# Cost of the final render", "## Cost of the final render")]
     with open(os.path.join(out, mode, "JOB_REPORT.md"), "w") as fh:
         fh.write("\n".join(lines) + "\n")
     print("\n".join(lines))
