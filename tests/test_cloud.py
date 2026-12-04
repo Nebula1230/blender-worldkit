@@ -769,3 +769,14 @@ def test_run_end_email_shows_the_setup_before_the_job(tmp_path):
     assert r.stdout.strip() == "Setup:    10 min before the job started (boot, image, data, model cache)"
     (tmp_path / "job_started").unlink()
     assert subprocess.run(["bash", "-c", f"W={tmp_path}\n{line}"], capture_output=True, text=True).stdout == ""
+
+
+def test_watch_names_an_outbid_bid_machine_and_does_not_blame_the_host():
+    """2026-12-04: a bid machine stayed "created" 25 min with its image loaded: outbid, not a broken host."""
+    msg = "Successfully loaded ghcr.io/nebula1230/worldkit-env:ai-fb6f12631093"
+    a, why, host = C.watch_decision(_rec(bid=0.367), None, None, "created", T0 + 25 * 60, msg=msg, grace_min=0)
+    assert a == "destroy" and "outbid" in why and host is False
+    a, why, host = C.watch_decision(_rec(bid=0.367), None, None, "created", T0 + 5 * 60, msg=msg)
+    assert a == "wait"                                            # still within the boot time
+    a, why, host = C.watch_decision(_rec(), None, None, "created", T0 + 25 * 60, msg=msg, grace_min=0)
+    assert a == "destroy" and "outbid" not in why                 # on-demand: the old reading

@@ -424,6 +424,12 @@ a large image outlasts boot_min while every layer still completes)."""
         err = "the host went offline"
     elif state in ("exited", "stopped", "paused"):
         err, host = f"the machine is {state} but the run did not finish", not status
+    elif not status and rec.get("bid") and state == "created" and msg and re.search(r"loaded|downloaded", msg, re.I) \
+            and age_min > boot_min:
+        # 2026-12-04: a bid machine with its image loaded stayed "created" 25 min: outbid, never scheduled. Not the
+        # host's fault; relaunch (a higher --bid-margin, or --on-demand)
+        err, host = (f"the bid machine never started {age_min:.0f} min after renting, its image loaded (outbid?): "
+                     f"relaunch with a higher --bid-margin or --on-demand"), False
     elif not status:
         still = (now - moved) / 60 if moved is not None and msg else None
         if age_min > boot_min and still is not None and still <= PULL_STALL_MIN and age_min <= PULL_MAX_MIN:
