@@ -679,3 +679,93 @@ def test_boot_budget_check_calls_budget_py_with_the_run(tmp_path):
     for part in ("/eng/scripts/budget.py check", "--price 0.45", "--budget 2.5", "--every 2", "--only F,G",
                  f"--mail {tmp_path}/mail.py", "--mode final", "--job /p/job.json"):
         assert part in args, (part, args)
+
+
+def test_boot_model_cache_fills_comfyui_and_keeps_new_models(tmp_path):
+    """2026-12-04: each realism machine downloaded Wan (~32 GB) from Hugging Face for 15-25 paid minutes."""
+    head = _boot_part("WK_MODEL_CACHE=", '--include "*.gguf")')
+    funcs = _boot_part("models_in() {", "\n}") + "\n" + _boot_part("models_out() {", "\n}")
+    calls = tmp_path / "rclone.txt"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "rclone").write_text(f'#!/bin/bash\necho "$@" >> {calls}\n')
+    (bindir / "rclone").chmod(0o755)
+    tools = tmp_path / "tools"
+
+    def run(make_comfy):
+        if make_comfy:
+            (tools / "ComfyUI" / "models").mkdir(parents=True, exist_ok=True)
+        calls.unlink(missing_ok=True)
+        script = (f'log() {{ echo "LOG $*"; }}\nRCLONE=(rclone -q)\nWK_BUCKET=bk\nWORLDKIT_TOOLS={tools}\n{head}\n'
+                  f'{funcs}\nmodels_in\nmodels_out\n')
+        subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True,
+                       env=dict(os.environ, PATH=f"{bindir}:/usr/bin:/bin"))
+        return calls.read_text().splitlines() if calls.exists() else []
+
+    assert run(False) == []                                      # a render machine: no ComfyUI, no model traffic
+    got = run(True)
+    models = str(tools / "ComfyUI" / "models")
+    assert got[0].startswith(f"-q copy wk:bk/model-cache {models}") and "--include *.safetensors" in got[0]
+    assert got[1].startswith("-q copyto wk:bk/model-cache/realism_bench.json")      # the shared card speeds
+    assert got[2].startswith(f"-q copy {models} wk:bk/model-cache --ignore-existing --min-size 1M")
+    assert len(got) == 3                                         # no speed measured here: nothing to merge back
+
+
+def test_boot_merges_the_realism_bench_into_the_shared_one(tmp_path):
+    funcs = _boot_part("models_out() {", "\nPY\n") + _boot_part('  "${RCLONE[@]}" copyto "$W/realism_bench.shared', "\n}")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / "realism_bench.json").write_text(json.dumps({"NVIDIA L40S": {"speed": 0.5}, "NVIDIA GeForce RTX 4090":
+                                                         {"speed": 0.1}}))
+    # a fake rclone over a folder: "copyto SRC DST", wk:x/model-cache being the store folder
+    fake = "\n".join(['#!/bin/bash',
+                      'args=(); for a in "$@"; do [[ $a == -q ]] || args+=("$a"); done',
+                      '[[ ${args[0]} == copyto ]] || exit 0',
+                      'm() { echo "${1/wk:x\\/model-cache/STORE}"; }',
+                      'cp "$(m "${args[1]}")" "$(m "${args[2]}")"', ""]).replace("STORE", str(store))
+    (bindir / "rclone").write_text(fake)
+    (bindir / "rclone").chmod(0o755)
+    (tmp_path / "tools" / "ComfyUI" / "models").mkdir(parents=True)
+    (tmp_path / "realism_bench.json").write_text(json.dumps({"NVIDIA GeForce RTX 4090": {"speed": 0.24}}))
+    script = "\n".join(['log() { echo "LOG $*"; }', "RCLONE=(rclone -q)", f"W={tmp_path}",
+                        "WK_MODEL_CACHE=wk:x/model-cache", f"COMFY_MODELS={tmp_path}/tools/ComfyUI/models",
+                        "MODEL_FILES=()", funcs, "models_out", ""])
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                       env=dict(os.environ, PATH=f"{bindir}:/usr/bin:/bin"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    got = json.load(open(store / "realism_bench.json"))
+    assert got == {"NVIDIA L40S": {"speed": 0.5}, "NVIDIA GeForce RTX 4090": {"speed": 0.24}}
+
+
+def test_ai_offers_rank_by_dollars_per_realism_chunk():
+    bench = {"NVIDIA GeForce RTX 4090": {"speed": 0.6}}
+    sp, src = C.realism_speed(bench, "RTX 4090", 24)
+    assert src == "measured" and abs(sp - 0.6 / 2.5) < 1e-9       # 24 GB: the 14B streams from RAM (offload)
+    sp48, src48 = C.realism_speed(bench, "L40S", 48)
+    assert src48 == "table" and sp48 == 0.5                       # 48 GB: no offload, table speed until measured
+    offers = [{"id": 1, "gpu_name": "RTX 4090", "dph_total": 0.40}, {"id": 2, "gpu_name": "L40S", "dph_total": 0.80}]
+    speed = {1: sp / sp48, 2: 1.0}
+    ranked = C.rank(offers, 1.0, 0, 0, 0, speed=lambda o: speed[o["id"]])
+    assert [o["id"] for o in ranked] == [2, 1]                    # $0.80 / 0.5 beats $0.40 / 0.24
+    assert [o["id"] for o in C.rank(offers, 1.0, 0, 0, 0)] == [1, 2]   # by price alone: the 4090
+
+
+def test_default_target_runs_render_and_realism_on_one_machine():
+    m = {"after": "python3 {repo}/post/realism.py auto {out} --shots '{only}'"}
+    assert C.default_target(m, "final") == "ai"
+    assert C.default_target(m, "final", ["--no-after"]) == "render"           # realism later, elsewhere
+    assert C.default_target(m, "look") == "render"
+    assert C.default_target({"after": "python3 post/reelpost.py x"}, "final") == "render"
+    assert C.default_target({}, "final") == "render"
+
+
+def test_run_end_email_shows_the_setup_before_the_job(tmp_path):
+    line = next(ln for ln in open(os.path.join(ROOT, "scripts", "cloud_boot.sh")) if 'echo "Setup:' in ln)
+    (tmp_path / "started").write_text("2026-12-04T12:19:00Z\n")
+    (tmp_path / "job_started").write_text("2026-12-04T12:28:30Z\n")
+    r = subprocess.run(["bash", "-c", f"W={tmp_path}\n{line}"], capture_output=True, text=True, check=True)
+    assert r.stdout.strip() == "Setup:    10 min before the job started (boot, image, data, model cache)"
+    (tmp_path / "job_started").unlink()
+    assert subprocess.run(["bash", "-c", f"W={tmp_path}\n{line}"], capture_output=True, text=True).stdout == ""

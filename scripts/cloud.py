@@ -68,6 +68,7 @@ CONF = os.environ.get("WORLDKIT_CONFIG", os.path.expanduser("~/.config/worldkit"
 STATE = os.environ.get("WORLDKIT_CLOUD_STATE", os.path.join(REPO, "out", "cloud"))
 R2_KEYS = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_BUCKET")
 DATA_PREFIX = "engine-data"
+MODEL_CACHE = "model-cache"     # AI model files and realism_bench.json, shared by the machines (cloud_boot.sh)
 DEFAULT_DATA_EXCLUDE = ["hf/**"]
 SYNC_EXCLUDE = ["**/__pycache__/**", "*.blend1", "*.pyc", "*.part"]
 MODES = {"preview": ["--preview"], "look": ["--look"], "final": [], "probe": ["--probe"]}
@@ -317,9 +318,50 @@ def estimate(offer, hours, down_gb, up_gb, disk_gb, interruptible=False):
     return float(dph or 0) * hours + bw + storage
 
 
-def rank(offers, hours, down_gb, up_gb, disk_gb, interruptible=False):
-    return sorted(offers, key=lambda o: (estimate(o, hours, down_gb, up_gb, disk_gb, interruptible),
+def rank(offers, hours, down_gb, up_gb, disk_gb, interruptible=False, speed=None):
+    """Offers by estimated $ (then reliability). speed: offer -> relative speed of the work (1 = the reference card):
+    the hours on a card scale by 1/speed, so a dearer but faster card can cost less in all."""
+    def hrs(o):
+        return hours / max(0.05, speed(o)) if speed else hours
+    return sorted(offers, key=lambda o: (estimate(o, hrs(o), down_gb, up_gb, disk_gb, interruptible),
                                          -float(o.get("reliability2") or o.get("reliability") or 0)))
+
+
+OFFLOAD_UNDER_GB = 32     # the 14B realism model streams its weights from RAM on smaller cards (realism.py offload)
+
+
+def realism_speed(bench, gpu_name, vram_gb=None):
+    """(relative realism throughput, "measured" | "table") of a card for the 14B model: its speed from the shared
+    bench (realism_bench.json, kept in the model cache by the machines that ran a chunk) or post/realism.py's
+    GPU_SPEED table, divided by realism.OFFLOAD_PENALTY when the card is too small to hold the model."""
+    sys.path.insert(0, os.path.join(REPO, "post"))
+    import realism
+    name = str(gpu_name or "").upper()
+    hit = next((v for k, v in (bench or {}).items() if name and name in k.upper() and v.get("speed")), None)
+    if hit:                                   # calibrate() stores the card's own speed, offload taken out
+        sp, src = float(hit["speed"]), "measured"
+    else:
+        sp, src = next((v for k, v in realism.GPU_SPEED if k.upper() in name), 0.2), "table"
+    if vram_gb is not None and vram_gb < OFFLOAD_UNDER_GB:
+        sp /= realism.OFFLOAD_PENALTY
+    return sp, src
+
+
+def realism_ranker(st, offers):
+    """speed function for rank(): realism throughput relative to the best offer's card, from the shared bench."""
+    try:
+        bench = json.loads(st.cat(MODEL_CACHE, "realism_bench.json") or "{}")
+    except (CloudError, ValueError):
+        bench = {}
+    sp = {id(o): realism_speed(bench, o.get("gpu_name"), float(o.get("gpu_ram") or 0) / 1024 or None)
+          for o in offers}
+    top = max((v[0] for v in sp.values()), default=1.0) or 1.0
+    names = {}
+    for o in offers:
+        names.setdefault(o.get("gpu_name"), sp[id(o)])
+    print("== realism speed per card (ranked by $ per chunk): " +
+          ", ".join(f"{n} {v[0]:.2f} ({v[1]})" for n, v in names.items()))
+    return lambda o: sp[id(o)][0] / top
 
 
 def _ts(x):
@@ -765,6 +807,18 @@ def cmd_sync(a):
     return 0
 
 
+def default_target(m, mode, job_args=()):
+    """The image for a launch without --target. A final whose "after" step is the realism pass runs on the ai image
+    (it holds Blender too: docker/Dockerfile ai FROM gen3d FROM render): one machine renders then redraws, instead of
+    a render machine and an ai machine that boots, pulls and gets the frames again (2026-12-04: ~$0.25 of overhead a
+    machine). --no-after (render now, realism elsewhere) keeps the small render image."""
+    after = "realism.py" in str(m.get("after") or "")
+    if mode == "final" and after and "--no-after" not in job_args:
+        print("   target  ai (default): this final's after step is the realism pass, on the same machine")
+        return "ai"
+    return "render"
+
+
 def skip_tasks(m, job_path, job_args=()):
     """["--skip-task", id, ...] for the manifest's gpu_tasks whose "creates" outputs are already in the local
     project (fetched from an earlier run): the machine does not have them, and would make them again (2026-12-04:
@@ -812,6 +866,7 @@ def cmd_launch(a):
         mode = "look" if a.look else "final" if a.final else "probe" if a.probe else "preview"
         run = run_id(m["name"], mode)
         job_args = MODES[mode] + ["--pack"] + a.job_args + skip_tasks(m, job_path, a.job_args)
+        a.target = a.target or default_target(m, mode, a.job_args)
         image = a.image or image_tag(a.target, reg)
         if not docker and not image_public(image):
             die(f"image {image} is not public on the registry: docker/build.sh {a.target} --registry {reg} --push, "
@@ -863,6 +918,8 @@ def cmd_launch(a):
                                   "none (python3 scripts/cloud.py keys mail to get one)"))
     if docker:
         return launch_docker(a, run, spec, image, env, conf, job_local)
+    if a.disk is None:     # the ai image is 47 GB unpacked, its models ~40 GB more (model cache): 120; else 80
+        a.disk = 120.0 if ":ai-" in image else 80.0
     hours = a.hours or 1.0
     query = vast_query(a.gpu, a.min_vram, a.disk, a.datacenter, a.query or "", min_ram=a.min_ram,
                        min_cpus=a.min_cpus)
@@ -875,12 +932,14 @@ def cmd_launch(a):
                                                               f"({_bad_file()})")
     if skipped:
         print(f"== {len(skipped)} offer(s) skipped: hosts that failed a run before ({_bad_file()})")
-    ranked = rank(offers, hours, down_gb, a.up_gb, a.disk, a.interruptible)
+    # the ai image runs the realism pass: with several card types allowed, the cheapest per chunk wins
+    speed = realism_ranker(st, offers) if ":ai-" in image and len({o.get("gpu_name") for o in offers}) > 1 else None
+    ranked = rank(offers, hours, down_gb, a.up_gb, a.disk, a.interruptible, speed)
     print(f"== offers for: {query}   (estimate for {hours:g} h, {down_gb:.1f} GB in, {a.up_gb:g} GB out)")
     print("   id          gpu              $/h     est $   rel    down Mb/s  $/GB in  where")
     for o in ranked[:8]:
         print(f"   {o.get('id'):<11} {str(o.get('gpu_name'))[:16]:<16} {float(o.get('dph_total') or 0):<7.3f} "
-              f"{estimate(o, hours, down_gb, a.up_gb, a.disk, a.interruptible):<7.2f} "
+              f"{estimate(o, hours / max(0.05, speed(o)) if speed else hours, down_gb, a.up_gb, a.disk, a.interruptible):<7.2f} "
               f"{float(o.get('reliability2') or o.get('reliability') or 0):<6.3f} {float(o.get('inet_down') or 0):<10.0f} "
               f"{float(o.get('inet_down_cost') or 0):<8.4f} {o.get('geolocation', '')}")
     best = ranked[0]
@@ -1225,14 +1284,16 @@ def main(argv=None):
                          "skipped; with -- --after-only, only the manifest's after step runs on them")
     la.add_argument("--provider", default="vast", choices=("vast", "docker"),
                     help="vast (rent a GPU) or docker (this machine, same image and boot)")
-    la.add_argument("--target", default="render", choices=("render", "gen3d", "ai"), help="image target")
+    la.add_argument("--target", choices=("render", "gen3d", "ai"),
+                    help="image target (default: ai for a final whose after step is the realism pass, so one machine "
+                         "renders and then redraws; else render)")
     la.add_argument("--image", help="explicit image tag (default: the target's tag for the current setup)")
     la.add_argument("--registry")
     la.add_argument("--gpu", default="RTX_4090", help="GPU name(s), comma-separated (Vast names: RTX_4090,L40S)")
     la.add_argument("--min-vram", type=float, help="GB of GPU memory")
     la.add_argument("--min-ram", type=float, default=64.0, help="GB of host RAM (64; 0 = any)")
     la.add_argument("--min-cpus", type=float, default=16.0, help="CPU cores for the instance (16; 0 = any)")
-    la.add_argument("--disk", type=float, default=80.0, help="GB of disk (default 80)")
+    la.add_argument("--disk", type=float, help="GB of disk (default 120 on the ai image, 80 on the others)")
     la.add_argument("--datacenter", action="store_true", help="datacenter hosts only (safer for keys, pricier)")
     la.add_argument("--query", help="extra Vast search filters, e.g. 'geolocation in [FR,DE,NL]'")
     la.add_argument("--hours", type=float, help="expected run time, for the cost estimate (default 1)")

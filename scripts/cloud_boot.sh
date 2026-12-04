@@ -16,6 +16,13 @@
 set -uo pipefail
 W="${WK_WORKDIR:-/workspace}"
 R="wk:${WK_BUCKET:?}/runs/${WK_RUN:?}"
+# AI model files (ComfyUI's models/, the ai image only) come from and go to this cache in the bucket: not under the
+# engine data prefix, which every machine copies whole at boot. 2026-12-04: every realism machine spent 15-25 paid
+# minutes downloading Wan from Hugging Face (the 14B fp16 alone is ~32 GB); from the bucket it takes minutes.
+WK_MODEL_CACHE="${WK_MODEL_CACHE:-wk:$WK_BUCKET/model-cache}"
+COMFY_MODELS="${WORLDKIT_TOOLS:-/opt/worldkit/tools}/ComfyUI/models"
+MODEL_FILES=(--include "*.safetensors" --include "*.pth" --include "*.ckpt" --include "*.pt" --include "*.bin"
+             --include "*.onnx" --include "*.gguf")
 LOG="$W/boot.log"
 mkdir -p "$W" && cd "$W" || exit 1
 exec > >(tee -a "$LOG") 2>&1
@@ -69,6 +76,7 @@ send_mail() {   # exit code: the run-end email, from this machine (WK_MAIL set b
     echo "Result:   $result: $why (exit $code)"
     echo "Machine:  $(hostname)${gpu:+, $gpu}${CONTAINER_ID:+, Vast instance $CONTAINER_ID}: $([[ "${WK_KEEP:-0}" == 1 ]] && echo "kept (WK_KEEP=1), destroy it yourself" || echo "destroying itself now")"
     echo "Time:     $(cat "$W/started") -> $(cat "$W/ended")${dur:+, $dur}"
+    [[ -s "$W/job_started" ]] && echo "Setup:    $(python3 -c 'import sys,datetime as d; f=lambda x: d.datetime.fromisoformat(x.replace("Z","+00:00")); print(f"{(f(sys.argv[2])-f(sys.argv[1])).total_seconds()/60:.0f} min before the job started (boot, image, data, model cache)")' "$(cat "$W/started")" "$(cat "$W/job_started")" 2>/dev/null)"
     echo "Frames:   $(frames)"
     echo "Outputs:  bucket $WK_BUCKET, runs/$WK_RUN/out (logs: boot.log, job.log)"
     echo "Fetch:    python3 scripts/cloud.py fetch $WK_RUN"
@@ -89,6 +97,36 @@ self_destroy() {   # the log is uploaded once more first: nothing after the DELE
          -d '{"state": "stopped"}' "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" \
     || log "self-destroy refused: cloud.py status/fetch destroys finished runs from the laptop"
 }
+models_in() {    # the cached model files into ComfyUI before the job: its setup then finds them ("have ...")
+  [[ -d "$COMFY_MODELS" ]] || return 0
+  "${RCLONE[@]}" copy "$WK_MODEL_CACHE" "$COMFY_MODELS" "${MODEL_FILES[@]}" \
+    && log "model cache: ComfyUI models now $(du -sh "$COMFY_MODELS" 2>/dev/null | cut -f1)" \
+    || log "model cache: not reachable (the setup downloads what it needs)"
+  # the realism pass's measured speed per card, shared: a known card skips calibrating, launch ranks cards by it
+  "${RCLONE[@]}" copyto "$WK_MODEL_CACHE/realism_bench.json" "$W/realism_bench.json" 2>/dev/null || true
+  export WORLDKIT_REALISM_BENCH="$W/realism_bench.json"
+}
+models_out() {   # model files this machine downloaded and the cache lacks: put there for the next machine
+  [[ -d "$COMFY_MODELS" ]] || return 0
+  "${RCLONE[@]}" copy "$COMFY_MODELS" "$WK_MODEL_CACHE" --ignore-existing --min-size 1M "${MODEL_FILES[@]}" \
+    || log "model cache: upload failed (the next machine downloads those again)"
+  [[ -s "$W/realism_bench.json" ]] || return 0
+  # merged into the shared one (another machine may have added a card meanwhile): this machine's entries win
+  "${RCLONE[@]}" copyto "$WK_MODEL_CACHE/realism_bench.json" "$W/realism_bench.shared.json" 2>/dev/null || true
+  python3 - "$W/realism_bench.shared.json" "$W/realism_bench.json" <<'PY' || return 0
+import json, sys
+def load(p):
+    try:
+        return json.load(open(p))
+    except (OSError, ValueError):
+        return {}
+shared, mine = load(sys.argv[1]), load(sys.argv[2])
+shared.update(mine)
+json.dump(shared, open(sys.argv[1], "w"), indent=1)
+PY
+  "${RCLONE[@]}" copyto "$W/realism_bench.shared.json" "$WK_MODEL_CACHE/realism_bench.json" \
+    || log "model cache: realism_bench.json not uploaded"
+}
 finish() {   # exit code
   local code="$1"
   FINISHING=1
@@ -96,6 +134,7 @@ finish() {   # exit code
   now > "$W/ended"
   status "$([[ $code == 0 ]] && echo done || echo failed)" "exit $code; pushing the outputs"
   push_out             # the heartbeat beats on meanwhile: a long final upload is not a dead machine to the guard
+  models_out
   [[ -n "${BEAT_PID:-}" ]] && kill "$BEAT_PID" 2>/dev/null
   echo "$code" > "$W/EXIT"
   "${RCLONE[@]}" copyto "$W/EXIT" "$R/$([[ $code == 0 ]] && echo DONE || echo FAILED)"
@@ -169,6 +208,7 @@ mkdir -p "${WORLDKIT_DATA:?}" "$PROJECT/$INPUTS_ROOT"
 "${RCLONE[@]}" copy "wk:$WK_BUCKET/$DATA_PREFIX" "$WORLDKIT_DATA" || finish 4
 "${RCLONE[@]}" copy "wk:$WK_BUCKET/$INPUTS_PREFIX" "$PROJECT/$INPUTS_ROOT" || finish 4
 log "data in $WORLDKIT_DATA ($(du -sh "$WORLDKIT_DATA" | cut -f1)), inputs in $PROJECT/$INPUTS_ROOT"
+models_in
 
 # ---- resume: whatever an earlier start of this run already pushed
 mkdir -p "$W/out"
@@ -194,6 +234,7 @@ budget_check() {
   done ) &
 SYNC_PID=$!
 status running "job.py $JOB_REL ${JOB_ARGS[*]}"
+now > "$W/job_started"   # the run-end email: the setup before it (boot, image, data) is paid time with no work
 cd "$PROJECT" || finish 5
 WORLDKIT_OUT_ROOT="$W/out" timeout --signal=INT --kill-after=300 "${MAX_HOURS}h" \
   python3 "$ENGINE/scripts/job.py" "$JOB" "${JOB_ARGS[@]}" > >(tee -a "$W/job.log") 2>&1

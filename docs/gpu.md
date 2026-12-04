@@ -91,7 +91,7 @@ python3 scripts/cloud.py fetch                                # results.py impor
 
 **Bucket layout:** `engine-data/` (`$WORLDKIT_DATA` minus `hf/`, the laptop's voice models), `projects/<job name>/inputs/` (the manifest's `bundle` items git does not carry: assets, caches, private Mixamo files), `runs/<run>/` (`code/*.bundle`, `run.json`, `boot.sh`, `out/`, `status.json`, `boot.log`, `job.log`, `DONE`/`FAILED`; removed by `fetch`). Uploads copy changed files only.
 
-**What `launch` does:** refuses tracked uncommitted changes (`--allow-dirty` runs the last commit); writes git bundles of the engine and project at their commits (pushed or not; the machine needs no GitHub access); syncs data and inputs (`--no-sync` skips it); checks the image is public; lists the matching Vast offers ranked by **estimated cost of the run** (price × `--hours` + the host's bandwidth prices × GB moved + its storage price); asks before renting (`--yes`). Filters: `--gpu RTX_4090,L40S`, `--min-vram`, `--disk` (80 GB), `--datacenter`, `--query '<vast filters>'`. `--max-hours` (12) caps the machine.
+**What `launch` does:** refuses tracked uncommitted changes (`--allow-dirty` runs the last commit); writes git bundles of the engine and project at their commits (pushed or not; the machine needs no GitHub access); syncs data and inputs (`--no-sync` skips it); checks the image is public; lists the matching Vast offers ranked by **estimated cost of the run** (price × `--hours` + the host's bandwidth prices × GB moved + its storage price); asks before renting (`--yes`). Filters: `--gpu RTX_4090,L40S`, `--min-vram`, `--disk` (120 GB on the ai image, else 80), `--datacenter`, `--query '<vast filters>'`. `--max-hours` (12) caps the machine.
 
 **On the machine** (`scripts/cloud_boot.sh`): clones the bundles, pulls data and inputs, pulls `runs/<run>/out` (resume), runs `job.py <job> --<mode> --pack`, pushes `out/` every 2 min and at the end, writes `DONE`/`FAILED`, destroys itself (`--keep` keeps it for debugging). Every way out of the script destroys it: the job's end, a failure, the time cap, and a crash of the script itself (exit trap). SIGTERM is the exception: the host stopping the container (an outbid interruptible), which restarts and resumes, so it only pushes the outputs. A machine whose boot never starts (image pull stuck, broken host) cannot destroy itself: the guard below covers that case, so it needs this computer on.
 
@@ -101,7 +101,24 @@ python3 scripts/cloud.py fetch                                # results.py impor
 
 **Bill:** the rental records the host's prices ($/h, $/GB in and out, $/GB-month of disk); the run is billed from its real times (rented → the machine's end): compute + bandwidth + disk. `status` shows it so far, `list` per run and in total (`[reason]` when the guard or you stopped it). An estimate: Vast's invoice is the reference.
 
-**Interruptible** (`--interruptible`, `--bid-margin`): much cheaper; if the host pauses it, the boot runs again when it restarts and job.py skips the frames already pushed. `launch --resume RUN` starts the same run (same commits) on a new machine.
+**Interruptible by default** (bid machines since 2026-12-04; `--on-demand` opts out, `--bid-margin`): 30–50 % cheaper; if the host pauses it, the boot runs again when it restarts and job.py skips the frames already pushed (the realism pass reuses its cached chunks). `launch --resume RUN` starts the same run (same commits) on a new machine.
+
+### What a video costs, and the guards (2026-12-04)
+
+The pyramid reel (72 s) cost ~$9–10 for ~$2.5 of useful work: a gpu_final night ($3.49) of frames the realism pass redrew, probe machines, restarts after scheduler bugs, and a Wan download from Hugging Face on every AI machine. The guards:
+
+| Guard | Where | What it does |
+|---|---|---|
+| **Budget** | `launch --budget USD` or job.json `"budget"` → run.json; `scripts/budget.py` on the machine every 5 min | projected cost = price × (active hours + hours left; render frames left per shot at their measured time over the renders running at once, plus the realism pass's own chunk plan). At 80 % and 100 %: an email from the machine, a line in its log, and `budget` in status.json (`cloud.py watch` shows it). It warns only: `cloud.py stop RUN` stops (frames stay; `--resume`). Paused bid time is not counted. |
+| **Guide quality before realism** | job.py, spec compile | a final whose `after` is the realism pass renders at `gpu_guide`; job.py refuses `gpu_final`/`gpu_max` there unless the manifest says `"final_without_realism": true` (a spec's render section compiles to gpu_guide). |
+| **One machine per video** | `launch` without `--target` | a final whose `after` is the realism pass takes the ai image (it holds Blender: ai ← gen3d ← render), so the same machine renders then redraws; `--no-after` keeps the render image. Disk default 120 GB on the ai image (80 elsewhere). Parallel machines stay possible (`--only` + `{only}` in `after`) when time matters more than money. |
+| **Model cache** | `cloud_boot.sh` (`models_in` / `models_out`) | ComfyUI's model files come from `wk:<bucket>/model-cache` before the job and the ones the bucket lacks go there after it: Hugging Face only once (~$0.6/month of storage for ~40 GB). Not under `engine-data`, which every machine copies whole. |
+| **Card by $ per chunk** | `launch` on the ai image with several `--gpu` names | offers ranked by price ÷ realism speed (the shared `model-cache/realism_bench.json`, measured by each machine's calibration, else post/realism.py's table; ÷ the offload penalty on cards under 32 GB). |
+| **No duplicate side tasks** | job.py, launch | no gpu_tasks under `--after-only`; `--skip-task ID`; a task whose `"creates"` outputs exist (`{"for_each": glob, "path": "...{stem}..."}` or globs) counts as done; launch passes `--skip-task` when they are in the local project. |
+
+The run-end email shows the setup time (boot, image, data, model cache) before the job started: paid time with no work, per machine.
+
+Expected for a 72 s reel with these: render ~1 h at gpu_guide (~$0.3 on a bid), realism ~22 chunks (~$0.7–1.2), about **$1.5–2** in all.
 
 **Try it locally first:** `--provider docker` runs the same image and boot on this machine (`--gpus all` when there is an NVIDIA GPU); `WORLDKIT_CLOUD_STORE_DIR=/dir` uses a folder instead of R2. E.g. `WORLDKIT_CLOUD_STORE_DIR=/tmp/wk python3 scripts/cloud.py launch JOB --provider docker --image worldkit-env:render-<hash> -- --plan`.
 
