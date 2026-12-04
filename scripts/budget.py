@@ -13,8 +13,9 @@ projected = price x (active hours so far + hours left)
                 frames on disk), each at the shot's measured seconds per frame (scripts/costplan.py per_frame; a shot
                 not measured yet takes the mean of those measured), divided by the renders running at once (frame
                 time finished in the last 20 min / 20 min, at least 1);
-                realism (the job's "after" step, post/realism.py): its own estimate ("model choice for N chunk(s) ...
-                ~X h <- chosen", the last one in the log) for the chunks not submitted yet.
+                the AI passes of the job's "after" step (post/realism.py, post/upscale.py): each one's own estimate
+                ("[realism|upscale] model choice for N chunk(s) ... ~X h <- chosen", its last one in the log) for
+                the chunks not submitted yet.
 At 80 % and at 100 % of the budget it warns once each: a line in the log, the "budget" field of status.json (the
 laptop's `cloud.py watch` shows it), and an email from this machine (--mail, the run-end email's sender). It never
 stops the run: `cloud.py stop RUN` does, and the frames stay in storage (`launch --resume`).
@@ -70,14 +71,15 @@ def render_left(out_dir, manifest, every=None, only=None, now=None):
 
 CHOICE_RE = re.compile(r"model choice for (\d+) chunk")
 CHOSEN_RE = re.compile(r"~([\d.]+) h\s+<- chosen")
-CHUNK_RE = re.compile(r"\[realism\].* chunk \d+/\d+: frames .* queued as")
+PASSES = ("realism", "upscale")   # the "after" passes that plan in the log (post/realism.py, post/upscale.py)
 
 
-def realism_left(log_text):
-    """Hours the realism pass still needs from its own plan in the log, or None before it planned (or without it).
-    The last "model choice" counts (it plans again after calibrating on this card); the chunks submitted after it
-    are done but the last one, which is still running."""
-    lines = log_text.splitlines()
+def realism_left(log_text, tag="realism"):
+    """Hours an AI pass ([realism], [upscale]) still needs from its own plan in the log, or None before it planned
+    (or without it). The last "model choice" counts (it plans again after measuring this card); the chunks submitted
+    after it are done but the last one, which is still running."""
+    lines = [ln for ln in log_text.splitlines() if ln.startswith(f"[{tag}]")]
+    chunk_re = re.compile(rf"\[{tag}\].* chunk \d+/\d+: frames .* queued as")
     at = max((i for i, ln in enumerate(lines) if CHOICE_RE.search(ln)), default=None)
     if at is None:
         return None
@@ -85,7 +87,7 @@ def realism_left(log_text):
     est = next((float(CHOSEN_RE.search(ln).group(1)) for ln in lines[at + 1:at + 6] if CHOSEN_RE.search(ln)), None)
     if est is None or n <= 0:
         return None
-    sent = sum(1 for ln in lines[at + 1:] if CHUNK_RE.search(ln))
+    sent = sum(1 for ln in lines[at + 1:] if chunk_re.search(ln))
     return est * max(0, n - max(0, sent - 1)) / n
 
 
@@ -109,11 +111,11 @@ def check(out_dir, manifest, price, budget, state, now=None, every=None, only=No
     # an --after-only run renders nothing (2026-12-04: the realism-only F/G run, without --every, counted 214 frames
     # of the step-2 render as still to do)
     r_h, n_left, unknown = render_left(out_dir, manifest, every, only, now) if render else (0.0, 0, [])
-    z_h = realism_left(log_text)
-    left = r_h + (z_h or 0)
+    passes = {t: realism_left(log_text, t) for t in PASSES}
+    left = r_h + sum(h for h in passes.values() if h)
     proj = price * (act + left)
     text = (f"${proj:.2f} of ${budget:g} projected (${price * act:.2f} spent, {left:.1f} h left: "
-            f"{n_left} frame(s){', realism %.1f h' % z_h if z_h is not None else ''})")
+            f"{n_left} frame(s){''.join(f', {t} {h:.1f} h' for t, h in passes.items() if h is not None)})")
     if unknown:
         text += f"; not measured yet: {', '.join(unknown)}"
     warn = []

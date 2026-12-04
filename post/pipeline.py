@@ -4,7 +4,10 @@
     pipeline.py FRAMES_ROOT [--spec reel.json] [--step N] [--from STEP] [--only a,b] [--skip a,b] [--force a,b|all]
                 [--jobs 4] [--list] [--dry-run]
 
-FRAMES_ROOT holds the GPU output, one folder per segment: FRAMES_ROOT/<seg>/frames/f_####.png (+ <seg>/tracks.json).
+FRAMES_ROOT holds the GPU output, one folder per segment: FRAMES_ROOT/<seg>/frames/f_####.png (+ <seg>/tracks.json),
+and the AI passes' frames when there: <seg>/realism/frames (post/realism.py), <seg>/upscale/frames (post/upscale.py).
+Each segment is graded from the best complete one (upscale > realism > render; WORLDKIT_FRAMES_SOURCE=render or
+realism opts out), through OUT/frames_view/<seg>/frames.
 Steps, in order (OUT is the spec's out_dir, or $REEL_OUT):
   timeline  reelcut.py timeline                       -> OUT/timeline.json
   voice     reelcut.py voice   (Kokoro)               -> OUT/voice_track.wav, OUT/voice_lines.json
@@ -114,14 +117,42 @@ class Pipeline:
         self.run([self.py, os.path.join(HERE, "reelpost.py"), *args])
 
     def seg_frames(self, seg):
-        """The frames the grade will read: the realism pass's when complete (reelpost.pick_frames), else the render's
-        (spec "frames" layout)."""
+        """The frames the grade will read, best first: the AI upscale's (post/upscale.py, <seg>/upscale/frames) when
+        it covers the frames it was made from, the realism pass's when complete (reelpost.pick_frames), else the
+        render's (spec "frames" layout)."""
         render = sorted(glob.glob(os.path.join(self.frames, self.S.frames.format(seg=seg))))
         d = reelpost.pick_frames(os.path.join(self.frames, seg))
         if render and os.path.dirname(render[0]) == os.path.abspath(d):
-            return render
-        used = [os.path.join(d, n) for n in reelpost.frames_in(d)] if os.path.isdir(d) else []
-        return used or render
+            used = render
+        else:
+            used = [os.path.join(d, n) for n in reelpost.frames_in(d)] if os.path.isdir(d) else []
+            used = used or render
+        up = os.path.join(self.frames, seg, "upscale", "frames")
+        if used and os.path.isdir(up) and os.environ.get("WORLDKIT_FRAMES_SOURCE", "auto") == "auto":
+            names = reelpost.frames_in(up)
+            if names and {os.path.basename(f) for f in used} <= set(names):
+                return [os.path.join(up, n) for n in names]
+            if names:
+                print(f"  {seg}: upscale frames incomplete ({len(names)}/{len(used)}): not used")
+        return used
+
+    def frames_view(self):
+        """OUT/frames_view/<seg>/frames -> each segment's chosen frames folder (seg_frames): reelpost measure and
+        render read this root, so the choice made here (upscale > realism > render) is the one they grade."""
+        root = self.S.o("frames_view")
+        for seg in self.segs():
+            f = self.seg_frames(seg)
+            if not f:
+                continue
+            link = os.path.join(root, seg, "frames")
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            target = os.path.dirname(os.path.abspath(f[0]))
+            if os.path.islink(link) and os.readlink(link) == target:
+                continue
+            if os.path.lexists(link):
+                os.remove(link)
+            os.symlink(target, link)
+        return root
 
     def seg_fp(self, seg):
         f = self.seg_frames(seg)
@@ -175,7 +206,7 @@ class Pipeline:
         # once grade.json exists it is kept (it holds hand edits): re-measure with --force measure
         # re-measured when the segment list changes (measure keeps hand edits); otherwise kept
         return (("measured:" + ",".join(self.segs())) if os.path.exists(g) else "missing", [g],
-                lambda: (self.check_frames(), self.reelpost("measure", self.frames, "--json", g, "--shots", ",".join(self.segs()),
+                lambda: (self.check_frames(), self.reelpost("measure", self.frames_view(), "--json", g, "--shots", ",".join(self.segs()),
                                                             *(["--continuity", json.dumps(self.S.d["continuity"])]
                                                               if self.S.d.get("continuity") else []),
                                                             *self.G.get("measure", []))))
@@ -200,7 +231,7 @@ class Pipeline:
             if not todo:
                 return
             for step, segs in by_step({s: self.seg_step(s) for s in todo}):     # one reelpost call per frame step
-                self.reelpost("render", self.frames, self.S.o("graded"), "--json", self.S.o("grade.json"),
+                self.reelpost("render", self.frames_view(), self.S.o("graded"), "--json", self.S.o("grade.json"),
                               "--shots", ",".join(segs), "--step", str(step), "--fps", str(self.S.fps),
                               "--size", "x".join(map(str, self.S.size)), *self.G.get("render", []))
             if not self.a.dry_run:

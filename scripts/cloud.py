@@ -814,6 +814,23 @@ def cmd_sync(a):
     return 0
 
 
+ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+ENV_RESERVED = ("WK_", "RCLONE_", "CONTAINER_", "VAST_", "PATH", "HOME")
+
+
+def job_env(pairs):
+    """--env K=V values -> {K: V}; refuses names the boot script or the provider own (WK_*, RCLONE_*, ...)."""
+    out = {}
+    for p in pairs or ():
+        k, sep, v = p.partition("=")
+        if not sep or not ENV_NAME.match(k):
+            die(f"--env {p!r}: NAME=value with an upper-case name")
+        if k.startswith(ENV_RESERVED):
+            die(f"--env {k}: reserved for the boot script or the provider")
+        out[k] = v
+    return out
+
+
 def default_target(m, mode, job_args=()):
     """The image for a launch without --target. A final whose "after" step is the realism pass runs on the ai image
     (it holds Blender too: docker/Dockerfile ai FROM gen3d FROM render): one machine renders then redraws, instead of
@@ -894,6 +911,10 @@ def cmd_launch(a):
                 "project": {k: proj[k] for k in ("dir", "branch", "commit")},
                 "data_prefix": DATA_PREFIX, "inputs_prefix": f"projects/{m['name']}/inputs", "inputs_root": root_rel,
                 "max_hours": a.max_hours, "down_gb": round(down_gb, 2)}
+        env = job_env(a.env)
+        if env:
+            spec["env"] = env
+            print(f"   env     {' '.join(f'{k}={v}' for k, v in env.items())}")
         budget = a.budget if a.budget is not None else m.get("budget", DEFAULT_BUDGET)
         if budget:
             spec["budget"] = float(budget)
@@ -1303,6 +1324,9 @@ def main(argv=None):
     la.add_argument("--seed", metavar="RUN", action="append",
                     help="start from this earlier run's outputs (repeatable, later wins): frames on disk are "
                          "skipped; with -- --after-only, only the manifest's after step runs on them")
+    la.add_argument("--env", metavar="K=V", action="append", default=[],
+                    help="an environment variable for the job on the machine (repeatable), e.g. "
+                         "WORLDKIT_UPSCALE_BENCH=3b,7b: stored in run.json in the bucket, so never a key or password")
     la.add_argument("--provider", default="vast", choices=("vast", "docker"),
                     help="vast (rent a GPU) or docker (this machine, same image and boot)")
     la.add_argument("--target", choices=("render", "gen3d", "ai"),

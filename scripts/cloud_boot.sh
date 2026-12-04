@@ -186,7 +186,7 @@ BEAT_PID=$!
 "${RCLONE[@]}" copyto "$R/run.json" "$W/run.json" || { log "no run.json at $R"; finish 2; }
 "${RCLONE[@]}" copy "$R/code" "$W/code" || finish 2
 eval "$(python3 - "$W/run.json" <<'PY'
-import json, shlex, sys
+import json, re, shlex, sys
 d = json.load(open(sys.argv[1]))
 v = {"ENGINE": d["engine"]["dir"], "ENGINE_BRANCH": d["engine"]["branch"], "ENGINE_SHA": d["engine"]["commit"],
      "PROJECT": d["project"]["dir"], "PROJECT_BRANCH": d["project"]["branch"], "PROJECT_SHA": d["project"]["commit"],
@@ -199,6 +199,9 @@ for k, flag in (("EVERY", "--every"), ("ONLY", "--only")):     # the budget chec
 v["NO_RENDER"] = "1" if "--after-only" in args else ""        # ... and none when the job only runs its after step
 for k, x in v.items():
     print(f"{k}={shlex.quote(str(x))}")
+for k, x in (d.get("env") or {}).items():                        # cloud.py launch --env K=V: for the job
+    if re.match(r"^[A-Z_][A-Z0-9_]*$", k) and not k.startswith(("WK_", "RCLONE_", "CONTAINER_", "VAST_", "PATH", "HOME")):
+        print(f"export {k}={shlex.quote(str(x))}")
 print("JOB_ARGS=(" + " ".join(shlex.quote(a) for a in d["job_args"]) + ")")
 PY
 )" || finish 2

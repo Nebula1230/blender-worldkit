@@ -697,7 +697,7 @@ def _boot_part(start, end):
 
 
 def test_boot_reads_the_budget_and_the_frames_the_job_wants(tmp_path):
-    py = _boot_part("import json, shlex, sys", "print(\"JOB_ARGS=(")
+    py = _boot_part("import json, re, shlex, sys", "print(\"JOB_ARGS=(")
     py = py[:py.rindex("\n")]                                    # up to the JOB_ARGS line (bash quoting follows)
     run = tmp_path / "run.json"
     d = {"engine": {"dir": "e", "branch": "b", "commit": "c"}, "project": {"dir": "p", "branch": "b", "commit": "c"},
@@ -715,6 +715,18 @@ def test_boot_reads_the_budget_and_the_frames_the_job_wants(tmp_path):
     run.write_text(json.dumps(d))
     out = subprocess.run([sys.executable, "-c", py, str(run)], capture_output=True, text=True, check=True).stdout
     assert "NO_RENDER=1" in out
+    d["env"] = {"WORLDKIT_UPSCALE_BENCH": "3b,7b", "WK_RUN": "other", "lower": "x", "A": "it's"}
+    run.write_text(json.dumps(d))
+    out = subprocess.run([sys.executable, "-c", py, str(run)], capture_output=True, text=True, check=True).stdout
+    assert "export WORLDKIT_UPSCALE_BENCH=3b,7b" in out and "export A='it'\"'\"'s'" in out
+    assert "WK_RUN" not in out and "lower" not in out                 # the boot's own names, bad names: dropped
+
+
+def test_launch_env_values_are_checked():
+    assert C.job_env(["WORLDKIT_UPSCALE_BENCH=3b,7b", "X=a=b"]) == {"WORLDKIT_UPSCALE_BENCH": "3b,7b", "X": "a=b"}
+    for bad in (["lower=1"], ["NOEQUALS"], ["WK_RUN=x"], ["RCLONE_CONFIG=/x"], ["PATH=/x"]):
+        with pytest.raises(SystemExit):
+            C.job_env(bad)
 
 
 def test_boot_budget_check_calls_budget_py_with_the_run(tmp_path):
