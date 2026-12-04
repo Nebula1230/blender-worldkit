@@ -38,7 +38,7 @@ status() {   # [phase [detail]]: no argument = heartbeat (same phase and detail,
   printf '{"run": "%s", "phase": "%s", "detail": "%s", "frames": %s, "time": "%s", "started": "%s", "ended": "%s", "host": "%s", "budget": "%s"}\n' \
     "$WK_RUN" "$(cat "$W/phase" 2>/dev/null)" "$(cat "$W/detail" 2>/dev/null)" "$(frames)" "$(now)" \
     "$(cat "$W/started")" "$(cat "$W/ended" 2>/dev/null)" "$(hostname)" \
-    "$(tr -d '\n"\\' < "$W/budget" 2>/dev/null | cut -c1-200)" > "$W/status.json"
+    "$(tr -d '\n"\\' 2>/dev/null < "$W/budget" | cut -c1-200)" > "$W/status.json"
   "${RCLONE[@]}" copyto "$W/status.json" "$R/status.json" || true
 }
 push_out() {   # [live]: while the job runs, files still being written (logs, a frame mid-save) change under the

@@ -35,6 +35,8 @@
                                                 # (cloud.py launch --seed brings them from earlier runs): no build,
                                                 # no render (a fresh build would drop frames older than it), no
                                                 # GPU side tasks; with --only A,B the after step gets {only}
+    python3 scripts/job.py --after "CMD"        # this run's after step instead of the manifest's ({out}, {only}...;
+                                                # e.g. only the upscale pass on frames the realism pass already made)
     python3 scripts/job.py --skip-task gen3d    # a GPU side task not to run (cloud.py launch passes it when the
                                                 # task's "creates" outputs are already in the local project)
 
@@ -573,7 +575,7 @@ def main():
     if (probe or after_only) and mode != "final":
         sys.exit(f"{'--probe' if probe else '--after-only'} works on the final: not with --look or --preview")
     plan_only = "--plan" in args
-    valued = ("--only", "--every", "--quality", "--jobs", "--parallel-shots", "--queue", "--skip-task")
+    valued = ("--only", "--every", "--quality", "--jobs", "--parallel-shots", "--queue", "--skip-task", "--after")
 
     def opt(name):
         return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
@@ -605,6 +607,8 @@ def main():
                   flush=True)
             sys.exit(3)
     m = json.load(open(path))
+    if opt("--after") is not None:          # this run's after step instead of the manifest's (same placeholders)
+        m["after"] = opt("--after")
     base = os.path.dirname(path)
     out_root = os.environ.get("WORLDKIT_OUT_ROOT", os.getcwd())
     out = m.get("out", os.path.join("out", m.get("name", "job")))

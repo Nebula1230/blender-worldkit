@@ -232,6 +232,28 @@ def test_after_only_passes_the_shots_chosen(tmp_path, monkeypatch):
         assert ex.value.code == 0 and (tmp_path / "AFTER").read_text().strip() == want
 
 
+def test_after_option_replaces_the_manifests_after_step(tmp_path, monkeypatch):
+    """2026-12-04: the upscale bench ran the manifest's whole after chain (realism first: 1.2 h and a 33 GB model
+    download for frames already made); --after runs this command instead, with the same placeholders."""
+    repo = tmp_path / "engine"
+    (repo / "scripts").mkdir(parents=True)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    man = proj / "job.json"
+    man.write_text(json.dumps({
+        "name": "t", "out": str(tmp_path / "out"), "quality": {"final": "gpu_final"},
+        "shots": [{"id": s, "scene": "scene.py", "frames": "0-20"} for s in "AB"],
+        "after": f"echo manifest > {tmp_path}/AFTER"}))
+    monkeypatch.setattr(job, "REPO", str(repo))
+    monkeypatch.setenv("WORLDKIT_CODECHECK", "0")
+    monkeypatch.setenv("WORLDKIT_HW_PROFILE", "L4")
+    monkeypatch.setattr(sys, "argv", ["job.py", str(man), "--after-only", "--only", "B",
+                                      "--after", f"echo 'mine {{only}}' > {tmp_path}/AFTER"])
+    with pytest.raises(SystemExit) as ex:
+        job.main()
+    assert ex.value.code == 0 and (tmp_path / "AFTER").read_text().strip() == "mine B"
+
+
 def test_side_tasks_skip_when_their_outputs_exist(tmp_path):
     """2026-12-04: the 3D-model task ran on both realism machines of the same video."""
     (tmp_path / "photos").mkdir()
