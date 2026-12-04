@@ -68,6 +68,7 @@ CONF = os.environ.get("WORLDKIT_CONFIG", os.path.expanduser("~/.config/worldkit"
 STATE = os.environ.get("WORLDKIT_CLOUD_STATE", os.path.join(REPO, "out", "cloud"))
 R2_KEYS = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_BUCKET")
 DATA_PREFIX = "engine-data"
+DEFAULT_BUDGET = 2.0           # $ per video when neither --budget nor job.json "budget" says (2026-12-04 target)
 MODEL_CACHE = "model-cache"     # AI model files and realism_bench.json, shared by the machines (cloud_boot.sh)
 DEFAULT_DATA_EXCLUDE = ["hf/**"]
 SYNC_EXCLUDE = ["**/__pycache__/**", "*.blend1", "*.pyc", "*.part"]
@@ -893,7 +894,7 @@ def cmd_launch(a):
                 "project": {k: proj[k] for k in ("dir", "branch", "commit")},
                 "data_prefix": DATA_PREFIX, "inputs_prefix": f"projects/{m['name']}/inputs", "inputs_root": root_rel,
                 "max_hours": a.max_hours, "down_gb": round(down_gb, 2)}
-        budget = a.budget if a.budget is not None else m.get("budget")
+        budget = a.budget if a.budget is not None else m.get("budget", DEFAULT_BUDGET)
         if budget:
             spec["budget"] = float(budget)
             print(f"   budget  ${float(budget):g}: the machine warns by email at 80 % and 100 % of the projected cost "
@@ -1308,8 +1309,8 @@ def main(argv=None):
     la.add_argument("--interruptible", dest="interruptible", action="store_true", default=True,
                     help="bid instance (the default since 2026-12-04): 30-50 %% cheaper, may pause and resume; frames "
                          "and realism chunks already done are kept")
-    la.add_argument("--budget", type=float, help="$ this run may cost (default: job.json \"budget\"): the machine "
-                    "emails a warning at 80 %% and 100 %% of its projected cost")
+    la.add_argument("--budget", type=float, help="$ this run may cost (default: job.json \"budget\", else $2; 0 = "
+                    "none): the machine emails a warning at 80 %% and 100 %% of its projected cost")
     la.add_argument("--on-demand", dest="interruptible", action="store_false",
                     help="on-demand instance: never paused, dearer (a deadline)")
     la.add_argument("--bid-margin", type=float, default=0.1, help="bid above the minimum (default +10%%)")

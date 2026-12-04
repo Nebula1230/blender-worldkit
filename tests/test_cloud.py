@@ -784,3 +784,10 @@ def test_watch_names_an_outbid_bid_machine_and_does_not_blame_the_host():
     assert a == "wait"                                            # still within the boot time
     a, why, host = C.watch_decision(_rec(), None, None, "created", T0 + 25 * 60, msg=msg, grace_min=0)
     assert a == "destroy" and "outbid" not in why                 # on-demand: the old reading
+
+
+def test_default_budget_is_two_dollars_a_video():
+    """2026-12-04: the target per video is $2; launch warns against it unless --budget or job.json says otherwise."""
+    assert C.DEFAULT_BUDGET == 2.0
+    src = open(os.path.join(ROOT, "scripts", "cloud.py")).read()
+    assert 'm.get("budget", DEFAULT_BUDGET)' in src
