@@ -46,7 +46,7 @@ def ffmpeg():
 
 
 def search(topic, rows=20):
-    q = urllib.parse.quote(f"collection:librivoxaudio AND title:({topic}) AND language:English")
+    q = urllib.parse.quote(f"collection:librivoxaudio AND title:({topic}) AND language:(English OR eng)")    # archive.org mostly stores "eng"
     d = json.loads(_get(f"https://archive.org/advancedsearch.php?q={q}&fl[]=identifier&fl[]=title&rows={rows}&output=json"))
     return [(x["identifier"], x.get("title", "")) for x in d["response"]["docs"]]
 
