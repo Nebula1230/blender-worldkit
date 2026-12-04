@@ -7,7 +7,7 @@
 #   engine-data/, projects/<job>/inputs/ -> $WORLDKIT_DATA and the project's untracked inputs (assets, caches)
 #   runs/<run>/out/                      <-> outputs: pulled first (a restarted interruptible instance resumes,
 #                                            job.py skips the frames on disk), pushed every WK_SYNC_EVERY seconds
-#   runs/<run>/status.json, boot.log, job.log, DONE | FAILED
+#   runs/<run>/status.json, boot.log, job.log, PUSHED (the outputs are final), DONE | FAILED
 # status.json is a heartbeat: rewritten every WK_HEARTBEAT seconds (60) with the phase, the frame count, when this
 # machine started and (at the end) when it ended. scripts/cloud.py watch destroys a machine whose heartbeat stops,
 # and bills the run from those times.
@@ -108,8 +108,9 @@ models_in() {    # the cached model files into ComfyUI before the job: its setup
 }
 models_out() {   # model files this machine downloaded and the cache lacks: put there for the next machine
   [[ -d "$COMFY_MODELS" ]] || return 0
-  "${RCLONE[@]}" copy "$COMFY_MODELS" "$WK_MODEL_CACHE" --ignore-existing --min-size 1M "${MODEL_FILES[@]}" \
-    || log "model cache: upload failed (the next machine downloads those again)"
+  # capped (WK_MODEL_UPLOAD_S, 15 min): the outputs are already pushed, a slow upload must not keep the machine paid
+  timeout "${WK_MODEL_UPLOAD_S:-900}" "${RCLONE[@]}" copy "$COMFY_MODELS" "$WK_MODEL_CACHE" --ignore-existing \
+    --min-size 1M "${MODEL_FILES[@]}" || log "model cache: upload failed or cut (the next machine downloads those again)"
   [[ -s "$W/realism_bench.json" ]] || return 0
   # merged into the shared one (another machine may have added a card meanwhile): this machine's entries win
   "${RCLONE[@]}" copyto "$WK_MODEL_CACHE/realism_bench.json" "$W/realism_bench.shared.json" 2>/dev/null || true
@@ -134,6 +135,12 @@ finish() {   # exit code
   now > "$W/ended"
   status "$([[ $code == 0 ]] && echo done || echo failed)" "exit $code; pushing the outputs"
   push_out             # the heartbeat beats on meanwhile: a long final upload is not a dead machine to the guard
+  # the outputs are complete in storage from here: PUSHED lets `cloud.py fetch` import them even when the machine
+  # dies before DONE (2026-12-04: a run was killed during the model-cache upload, 17 min after its job ended, and
+  # its finished frames looked unfinished)
+  echo "$code" > "$W/EXIT"
+  "${RCLONE[@]}" copyto "$W/EXIT" "$R/PUSHED" || true
+  status "$([[ $code == 0 ]] && echo done || echo failed)" "exit $code; outputs pushed, caching the models"
   models_out
   [[ -n "${BEAT_PID:-}" ]] && kill "$BEAT_PID" 2>/dev/null
   echo "$code" > "$W/EXIT"
@@ -170,6 +177,9 @@ trap 'exit 130' INT HUP
 "${RCLONE[@]}" copyto "$R/mail.py" "$W/mail.py" 2>/dev/null || rm -f "$W/mail.py"   # the run-end email's sender
 log "boot $WK_RUN on $(hostname): $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | head -1)"
 rm -f "$W/ended"
+# a resumed run is running again: the markers an earlier machine of it left no longer hold
+"${RCLONE[@]}" deletefile "$R/PUSHED" 2>/dev/null || true
+"${RCLONE[@]}" deletefile "$R/FAILED" 2>/dev/null || true
 status boot "fetching the run"
 ( while sleep "${WK_HEARTBEAT:-60}"; do status; done ) &
 BEAT_PID=$!

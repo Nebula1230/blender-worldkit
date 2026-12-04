@@ -459,6 +459,57 @@ def test_boot_crash_still_destroys(tmp_path):
     assert quiet                                                          # the heartbeat died with it
 
 
+def test_boot_marks_pushed_and_clears_an_earlier_machines_markers(tmp_path):
+    # 2026-12-04: a run died in the model-cache upload after its final push: PUSHED says its outputs are final
+    run = tmp_path / "store" / "b" / "runs" / "r1"
+    run.mkdir(parents=True)
+    (run / "PUSHED").write_text("0")                                     # left by an earlier machine of the run
+    (run / "FAILED").write_text("1")
+    marks = tmp_path / "marks.txt"
+    p, calls, run, quiet = _boot(tmp_path, on_run_json=f"ls {run} > {marks}")
+    assert "PUSHED" not in marks.read_text() and "FAILED" not in marks.read_text()   # cleared before the run starts
+    assert (run / "PUSHED").exists() and (run / "FAILED").exists()       # this machine's own, at its end
+
+
+def _fetch_store(markers, monkeypatch, tmp_path, gone):
+    class Fake:
+        def __init__(self, conf):
+            self.ran = []
+
+        def exists(self, *p):
+            return p[-1] in markers or p[-1] == "out"
+
+        def cat(self, *p):
+            return json.dumps({"mode": "final"}) if p[-1] == "run.json" else None
+
+        def path(self, *p):
+            return "wk:" + "/".join(p)
+
+        def run(self, *a, **k):
+            self.ran.append(a)
+    monkeypatch.setattr(C, "Store", Fake)
+    monkeypatch.setattr(C, "store_conf", lambda: {})
+    monkeypatch.setattr(C, "STATE", str(tmp_path))
+    monkeypatch.setattr(C, "machine_state", lambda rec: (None if gone else "exited", ""))
+    C.save_run("r1", {"instance": 7, "job": str(tmp_path / "job.json")})
+
+
+def test_fetch_imports_a_pushed_run_once_its_machine_is_gone(monkeypatch, tmp_path, capsys):
+    _fetch_store({"PUSHED"}, monkeypatch, tmp_path, gone=True)
+    assert C.main(["fetch", "r1"]) == 1                                  # past the gate: looks for the archive
+    out = capsys.readouterr().out
+    assert "(no DONE marker): importing them" in out and "no results archive yet" in out
+
+
+def test_fetch_waits_while_a_pushed_runs_machine_still_exists(monkeypatch, tmp_path):
+    _fetch_store({"PUSHED"}, monkeypatch, tmp_path, gone=False)           # still uploading the model cache
+    with pytest.raises(SystemExit):
+        C.main(["fetch", "r1"])
+    _fetch_store(set(), monkeypatch, tmp_path, gone=True)                 # no PUSHED: the outputs may be partial
+    with pytest.raises(SystemExit):
+        C.main(["fetch", "r1"])
+
+
 def test_boot_sigterm_pushes_but_keeps_the_machine(tmp_path):
     p, calls, run, quiet = _boot(tmp_path, on_run_json="kill -TERM $PPID")  # host stops the container: it resumes
     assert p.returncode == 143, p.stdout

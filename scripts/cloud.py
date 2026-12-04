@@ -29,7 +29,7 @@ Layers (docs/gpu.md "Container image" and "Cloud runs"):
   tools  the image worldkit-env:<target>-<hash> (docker/build.sh), public on the registry
   data   $WORLDKIT_DATA -> engine-data/ (minus --data-exclude, default hf/: laptop-only voice models);
          the manifest's "bundle" inputs that git does not carry -> projects/<job name>/inputs/
-  output runs/<run>/out/ (streamed while it runs), status.json, boot.log, job.log, DONE | FAILED
+  output runs/<run>/out/ (streamed while it runs), status.json, boot.log, job.log, PUSHED, DONE | FAILED
   keys   ~/.config/worldkit/r2 (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT, R2_BUCKET; KEY=value lines)
          ~/.config/worldkit/vast_key (one line). The storage keys go to the machine as environment variables (scope
          the R2 token to the bucket); the Vast account key never leaves this machine: an instance destroys itself
@@ -1041,6 +1041,16 @@ def machine_state(rec):
     return inst.get("actual_status") or inst.get("cur_state") or "unknown", inst.get("status_msg") or ""
 
 
+def machine_gone(rec):
+    """True when the run's machine no longer exists (or it never had one); False when it does or Vast cannot say."""
+    if not rec.get("instance"):
+        return True
+    try:
+        return machine_state(rec)[0] is None
+    except CloudError:
+        return False
+
+
 def vast_state_in(instances, iid):
     """State of instance `iid` in a successful `show instances` answer; None = not on the account any more."""
     for i in instances or []:
@@ -1191,7 +1201,11 @@ def cmd_fetch(a):
     st = Store(store_conf())
     run = a.run or last_run() or die("no run: give RUN")
     if not (st.exists("runs", run, "DONE") or st.exists("runs", run, "FAILED")) and not a.partial:
-        die(f"{run} is still running (cloud.py status {run}); --partial fetches what is there now")
+        # PUSHED: the job ended and its outputs are complete in storage, then the machine died before DONE (killed
+        # during the model-cache upload, 2026-12-04): final once the machine is gone
+        if not (st.exists("runs", run, "PUSHED") and machine_gone(load_runs().get(run, {}))):
+            die(f"{run} is still running (cloud.py status {run}); --partial fetches what is there now")
+        print(f"{run}: the machine ended after pushing its outputs (no DONE marker): importing them")
     spec = json.loads(st.cat("runs", run, "run.json") or "null") or die(f"no run {run} in storage")
     job = a.job or load_runs().get(run, {}).get("job") or die("which local manifest? --job JOB.json")
     dest = os.path.join(STATE, run)
