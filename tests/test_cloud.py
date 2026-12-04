@@ -70,9 +70,36 @@ def test_run_id_and_env_arg():
         C.env_arg({"WK_RUN": "x;rm -rf /"})
 
 
-def test_onstart_fetches_this_runs_boot():
-    cmd = C.onstart_cmd()
-    assert "$WK_BUCKET/runs/$WK_RUN/boot.sh" in cmd and "nohup bash /root/wk_boot.sh" in cmd
+def test_boot_cmd_fetches_this_runs_boot_and_becomes_it(tmp_path):
+    """Vast's args mode runs `bash -c boot_cmd()` as the container: the boot script must replace that shell (exec),
+    in the foreground, so the container lives as long as it does and a stop's SIGTERM reaches its trap."""
+    cmd = C.boot_cmd()
+    assert "$WK_BUCKET/runs/$WK_RUN/boot.sh" in cmd and "exec bash" in cmd and "nohup" not in cmd
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "rclone").write_text('#!/usr/bin/env bash\n[[ "$1" == copyto ]] && echo "$2" > "$TMPD/src" && '
+                                   'printf \'echo "pid $$"; echo "args $*"\\n\' > "$3"\n')
+    (bindir / "rclone").chmod(0o755)
+    env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", TMPD=str(tmp_path), WK_BUCKET="bk", WK_RUN="r1",
+               WK_BOOT=str(tmp_path / "boot.sh"))
+    out = subprocess.run(["bash", "-c", cmd + '\necho "never: exec replaced this shell"', ], env=env,
+                         capture_output=True, text=True)
+    assert out.returncode == 0 and (tmp_path / "src").read_text().strip() == "wk:bk/runs/r1/boot.sh"
+    assert out.stdout.startswith("pid ") and "never" not in out.stdout
+
+
+def test_vast_rents_in_args_mode(monkeypatch):
+    """No --ssh: Vast's ssh mode rebuilt the image on every rental (apt-get from the host's mirror: 30 min stuck on
+    2026-12-04). The global options go first: --args takes every token after it."""
+    calls = []
+    monkeypatch.setattr(C, "vastai_bin", lambda: "vastai")
+    monkeypatch.setattr(C.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or
+                        subprocess.CompletedProcess(cmd, 0, stdout='{"success": true, "new_contract": 7}', stderr=""))
+    C.Vast("KEY").create(123, "img:tag", 80, "-e A=1", "the boot", "run1", bid=0.3)
+    argv = calls[0]
+    assert argv[:4] == ["vastai", "--api-key", "KEY", "--raw"] and "--ssh" not in argv and "--onstart-cmd" not in argv
+    assert argv[-5:] == ["--entrypoint", "bash", "--args", "-c", "the boot"]
+    assert argv.index("--bid_price") < argv.index("--args") and "--cancel-unavail" in argv
 
 
 def _git(cwd, *a):

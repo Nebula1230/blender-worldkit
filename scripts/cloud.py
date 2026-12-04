@@ -240,7 +240,8 @@ class Vast:
         self.key, self.bin = key, vastai_bin()
 
     def run(self, *args, raw=True):
-        cmd = [self.bin, *args, "--api-key", self.key] + (["--raw"] if raw else [])
+        # the options first: create's --args takes every token after it
+        cmd = [self.bin, "--api-key", self.key] + (["--raw"] if raw else []) + list(args)
         r = subprocess.run(cmd, text=True, capture_output=True)
         if r.returncode != 0:
             raise CloudError(f"vastai {' '.join(args[:2])} failed: {(r.stderr or r.stdout).strip()[-400:]}")
@@ -254,12 +255,15 @@ class Vast:
     def offers(self, query, interruptible=False):
         return self.run("search", "offers", query, "-o", "dph", *(["--type", "bid"] if interruptible else []))
 
-    def create(self, offer_id, image, disk_gb, env_arg, onstart, label, bid=None):
-        args = ["create", "instance", str(offer_id), "--image", image, "--disk", str(int(disk_gb)), "--ssh",
-                "--direct", "--env", env_arg, "--onstart-cmd", onstart, "--label", label, "--cancel-unavail"]
+    def create(self, offer_id, image, disk_gb, env_arg, command, label, bid=None):
+        """Rent the offer in Vast's args mode: the image runs as it is, `bash -c COMMAND` in the foreground. The ssh
+        mode rebuilt the image on every rental to add an ssh server (apt-get update + install from the host's
+        mirror): 2026-12-04, 30 min stuck on a slow mirror before our boot could start; nothing here uses ssh."""
+        args = ["create", "instance", str(offer_id), "--image", image, "--disk", str(int(disk_gb)),
+                "--env", env_arg, "--label", label, "--cancel-unavail"]
         if bid:
             args += ["--bid_price", f"{bid:.4f}"]
-        return self.run(*args)
+        return self.run(*args, "--entrypoint", "bash", "--args", "-c", command)      # --args must come last
 
     def show(self, iid):
         r = self.run("show", "instance", str(iid))
@@ -414,11 +418,12 @@ def env_arg(env):
     return " ".join(parts)
 
 
-def onstart_cmd():
-    """The instance's onstart: fetch this run's boot script from storage and start it in the background (the
-    storage remote, WK_RUN and WK_BUCKET come in the environment)."""
-    return ('bash -c \'rclone copyto "wk:$WK_BUCKET/runs/$WK_RUN/boot.sh" /root/wk_boot.sh '
-            '&& nohup bash /root/wk_boot.sh > /root/wk_boot.out 2>&1 &\'')
+def boot_cmd():
+    """The container's command (bash -c): fetch this run's boot script from storage and become it, in the
+    foreground as PID 1 (the container lives as long as the boot script, and a stop's SIGTERM reaches its trap).
+    The storage remote, WK_RUN and WK_BUCKET come in the environment."""
+    return ('B="${WK_BOOT:-/root/wk_boot.sh}"; rclone copyto "wk:$WK_BUCKET/runs/$WK_RUN/boot.sh" "$B" '
+            '&& exec bash "$B"')
 
 
 def git(repo, *args, check=True):
@@ -847,7 +852,7 @@ def cmd_launch(a):
         print("not rented (the run's code and spec stay in storage: launch --resume " + run + ")")
         return 1
     env["WK_PRICE"] = f"{bid or float(best.get('dph_total') or 0):.4f}"      # the email's compute cost line
-    res = vast.create(best["id"], image, a.disk, env_arg(env), onstart_cmd(), run, bid)
+    res = vast.create(best["id"], image, a.disk, env_arg(env), boot_cmd(), run, bid)
     iid = res.get("new_contract") if isinstance(res, dict) else None
     if not iid:
         die(f"Vast did not create the instance: {res}", 1)
@@ -879,7 +884,7 @@ def spawn_watch(run):
 
 def launch_docker(a, run, spec, image, env, conf, job_local):
     """The boot in a local container: same image, same storage layout; the boot runs in the foreground of the
-    container (no onstart service), which is removed when it ends."""
+    container running boot_cmd() like a Vast instance, which is removed when it ends."""
     name = "wk-" + run
     cmd = ["docker", "run", "-d", "--rm", "--name", name]
     if shutil.which("nvidia-smi") and subprocess.run(["nvidia-smi"], capture_output=True).returncode == 0:
@@ -888,8 +893,7 @@ def launch_docker(a, run, spec, image, env, conf, job_local):
         cmd += ["-v", f"{conf['LOCAL_DIR']}:{conf['LOCAL_DIR']}"]
     for k, v in env.items():
         cmd += ["-e", f"{k}={v}"]
-    cmd += [image, "bash", "-c", 'rclone copyto "wk:$WK_BUCKET/runs/$WK_RUN/boot.sh" /root/wk_boot.sh '
-                                 '&& bash /root/wk_boot.sh']
+    cmd += [image, "bash", "-c", boot_cmd()]
     print(f"== docker run {image} as {name}" + (" (dry run)" if a.dry_run else ""))
     if a.dry_run:
         return 0

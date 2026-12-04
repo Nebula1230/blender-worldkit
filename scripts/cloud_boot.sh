@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs ON the rented GPU machine (scripts/cloud.py launch uploads it with the run; the instance's onstart command
-# fetches and starts it). Everything it needs comes from storage, everything it makes goes back there:
+# Runs ON the rented GPU machine (scripts/cloud.py launch uploads it with the run; the container's command,
+# cloud.py boot_cmd, fetches it and becomes it: PID 1, in the foreground, so the container lives as long as this
+# script). Everything it needs comes from storage, everything it makes goes back there:
 #
 #   runs/<run>/run.json, code/*.bundle   -> the engine and project checkouts at the launched commits
 #   engine-data/, projects/<job>/inputs/ -> $WORLDKIT_DATA and the project's untracked inputs (assets, caches)
