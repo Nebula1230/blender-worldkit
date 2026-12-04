@@ -322,15 +322,32 @@ def shot_has_unclaimed(r):
     return bool(st and (st.get("unclaimed") or 0) > 0)
 
 
-def render_work_waiting(queue, pending, cmds, running):
+MEMORY_HELD = ("does not fit yet", "waits for RAM")
+
+
+def render_work_waiting(queue, pending, cmds, running, held=None, free_mb=None):
     """Could one more render slot be used now? Yes when a queued shot is built (scene.json, its build not running)
     or a running shot has frames nobody claimed. No while every queued shot is still building: the GPU waits for
-    the CPU then, and growing render slots only inflates the plan (2026-12-03: 35 slots for an idle GPU)."""
+    the CPU then, and growing render slots only inflates the plan (2026-12-03: 35 slots for an idle GPU).
+    No either when memory, not slots, is what holds the work back (2026-12-04: 92 slots while E, F and G waited
+    with "does not fit yet" on a full 24 GB card): a built shot the last admission pass held for memory (`held`:
+    shot -> why it waits) does not count, nor a running shot with free frames whose render needs more than any
+    card has free (`free_mb`: card -> MiB free for renders)."""
+    held = held or {}
     for i in queue:
         sid, _, cmd = cmds[i]
-        if sid not in pending and os.path.exists(os.path.join(cmd[cmd.index("--out") + 1], "scene.json")):
+        if sid not in pending and held.get(sid) not in MEMORY_HELD and \
+                os.path.exists(os.path.join(cmd[cmd.index("--out") + 1], "scene.json")):
             return True
-    return any(shot_has_unclaimed(r) for r in running)
+    for r in running:
+        if not shot_has_unclaimed(r):
+            continue
+        if free_mb is None:
+            return True
+        _, per = shot_load(r)
+        if not per or max(free_mb.values(), default=0) >= per:
+            return True
+    return False
 
 
 def shot_load(r):
@@ -726,6 +743,7 @@ def main():
         gov = gpuplan.Governor()                             # workers of running shots, frame by frame
         queue, running, built_skip, hot_seen, done_builds = list(range(len(cmds))), [], set(), set(), set()
         print(f"\n   up to {lanes} shots at once ({gplan['lanes_why']})", flush=True)
+        held = {}                                            # last admission pass: shot ahead -> why it waits
         while queue or running:
             now = time.time()
             live = gpuplan.live_used(hw) if hw["gpus"] else {}
@@ -765,7 +783,9 @@ def main():
                 # more render slots only when a render can use them: a built shot waiting, or a running shot with
                 # frames nobody has claimed; while every queued shot is still building, the GPU waits for the CPU
                 # and extra slots are noise (2026-12-03: 35 slots, "up to 11 shots", GPU idle 2 h)
-                d = elastic.step(now, can_grow=render_work_waiting(queue, pending, cmds, running))
+                free = {g["index"]: gpuplan.budget_mb(g) - max(0, live.get(g["index"], 0) -
+                                                                baseline.get(g["index"], 0)) for g in hw["gpus"]}
+                d = elastic.step(now, can_grow=render_work_waiting(queue, pending, cmds, running, held, free))
                 if d > 0:
                     if queue and lanes < gpuplan.lanes_cap(len(cmds)):
                         lanes += 1

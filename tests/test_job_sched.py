@@ -121,3 +121,19 @@ def test_renders_first_build_watchdog():
     assert job.build_to_stop(pending, low=False, starved=True, now=30.0, last_stop=0.0) is None     # once a minute
     assert job.build_to_stop(pending, low=False, starved=False, now=100.0, last_stop=0.0) is None
     assert job.build_to_stop([], low=True, starved=True, now=100.0, last_stop=0.0) is None
+
+
+def test_no_render_slot_growth_while_memory_holds_the_work(tmp_path):
+    """2026-12-04: E, F and G built and waiting with "does not fit yet" on a full card; the slot count climbed to 92."""
+    cmds = [_shot(tmp_path, "E", {"frame_start": 0}), _shot(tmp_path, "F", {"frame_start": 0})]
+    held = {"E": "does not fit yet", "F": "waits for RAM"}
+    assert not job.render_work_waiting([0, 1], {}, cmds, [], held)
+    assert job.render_work_waiting([0, 1], {}, cmds, [], {"E": "does not fit yet"})      # F fits: a slot helps
+    sid, _, cmd = _shot(tmp_path, "C")
+    out = cmd[cmd.index("--out") + 1]
+    os.makedirs(os.path.join(out, "queue"))
+    r = {"out": out, "t": 100.0, "slots": [0], "need": 9000}
+    with open(os.path.join(out, "queue", "status.json"), "w") as fh:
+        json.dump({"t": 200.0, "unclaimed": 40, "peak_mb": 7000, "workers": [{"card": 0}]}, fh)
+    assert not job.render_work_waiting([], {}, [], [r], {}, {0: 3000})        # its render needs 7 GB, 3 GB free
+    assert job.render_work_waiting([], {}, [], [r], {}, {0: 8000})

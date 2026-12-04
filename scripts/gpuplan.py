@@ -696,27 +696,59 @@ def live_sample(hw):
     return used, util
 
 
-def worker_mb(workers, apps, live, baseline, slack_mb=512):
-    """Device memory per worker pid (MiB), from the per-process numbers, checked against the card. 2026-12-04, Vast
+CYCLES_MEM_RE = re.compile(r"\| Mem:([\d.]+)M, Peak:([\d.]+)M")
+
+
+def log_gpu_mb(path, tail=65536):
+    """GPU memory of a render from its own Blender log: Cycles prints the device memory it holds in every status line
+    ('... | Time:00:09.34 | Mem:7776.52M, Peak:7788.39M | ...'); the last one is the frame in progress. Plus the CUDA
+    context [WORLDKIT_CUDA_CONTEXT_MB=600], which Cycles does not count. None before the first status line."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - tail))
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    m = None
+    for m in CYCLES_MEM_RE.finditer(text):
+        pass
+    return round(float(m.group(2)) + _env_f("WORLDKIT_CUDA_CONTEXT_MB", 600)) if m else None
+
+
+def oom_floor_mb(vram_mb, others_mb, n):
+    """What one render of a shot needs at least, after n of its renders ran out of memory on a card where other shots
+    held others_mb: more than the room left to them, shared."""
+    return round((vram_mb - max(0, others_mb or 0)) / max(1, n)) + 1
+
+
+def worker_mb(workers, apps, live, baseline, log_mb=None, slack_mb=512):
+    """Device memory per worker pid (MiB), from the per-process numbers, checked against the cards. 2026-12-04, Vast
     container: nvidia-smi gave each of two renders 11702 MiB while the whole card used 11809: every process reads as
-    the card's total, so admission saw 11.7 GB a render and let no third one in with 12 GB free. When the renders of a
-    card add up to more than the card uses, each gets the card's rise over its baseline shared between them; the
-    cards fixed that way are listed under "inflated"."""
-    out, inflated = {}, []
-    cards = {}
+    the card's total. Admission then saw 11.7 GB a render (no third render in 12 GB free), and a shot alone next to
+    other shots looked like it held the whole card (its out-of-memory floor became 24 GB). The numbers are taken as
+    inflated when the processes add up to more than the cards use (the renders of one card, or every process
+    nvidia-smi lists, other shots' included); a worker then gets the memory its own Blender log reports (`log_mb`:
+    worker -> MiB or None), else the card's rise shared between the processes on it. Cards fixed that way are listed
+    under "inflated"."""
+    out, inflated, cards = {}, [], {}
     for w in workers:
         mb = apps.get(w["p"].pid)
         if mb:
             out[w["p"].pid] = mb
-            cards.setdefault(w["card"], []).append(w["p"].pid)
-    for c, pids in cards.items():
-        if len(pids) < 2 or c not in live:
+            cards.setdefault(w["card"], []).append(w)
+    everywhere = len(apps) >= 2 and bool(live) and sum(apps.values()) > sum(live.values()) + slack_mb
+    for c, ws in cards.items():
+        if c not in live:
             continue
-        if sum(out[p] for p in pids) > live[c] + slack_mb:
-            share = round(max(0, live[c] - baseline.get(c, 0)) / len(pids))
-            for p in pids:
-                out[p] = share
-            inflated.append(c)
+        if not everywhere and not (len(ws) >= 2 and sum(out[w["p"].pid] for w in ws) > live[c] + slack_mb):
+            continue
+        procs = max(len(ws), len(apps) if len(live) == 1 else 0)
+        share = round(max(0, live[c] - baseline.get(c, 0)) / procs)
+        for w in ws:
+            own = log_mb(w) if log_mb else None
+            out[w["p"].pid] = own or share
+        inflated.append(c)
     if inflated:
         out["inflated"] = inflated
     return out
@@ -1564,10 +1596,6 @@ class ShotRunner:
                                                            # worker has claimed or finished since.
         if w["peak"] and (not self.need or w["peak"] > self.need):
             self.need, self.need_src = w["peak"], "observed peak at an out-of-memory"
-        g = self.gpus.get(c)
-        if g and self.meta:
-            save_history(self.out, history_key(self.out, self.meta, self.look),
-                         {"oom_floor_mb": round(g["vram_mb"] / n) + 1, "oom_when": time.strftime("%Y-%m-%d %H:%M")})
         arch = os.path.join(self.out, "logs", "oom")
         os.makedirs(arch, exist_ok=True)
         try:
@@ -1576,10 +1604,18 @@ class ShotRunner:
             pass
         fr = " ".join(map(str, frames)) or "?"
         others = 0
-        if n == 1 and os.environ.get("WORLDKIT_SHARED_GPU") == "1" and self.gpus:
+        if os.environ.get("WORLDKIT_SHARED_GPU") == "1" and self.gpus:
             used = live_sample(self.hw)[0].get(c, 0)            # what other shots hold on this card right now
             others = used - sum(w2["cur"] or 0 for w2 in self.on_card(c))
-        if others > 1024:
+        g = self.gpus.get(c)
+        if g and self.meta:
+            # n renders of this shot did not fit in what the card had left for them: each needs more than (VRAM -
+            # the other shots' memory) / n. 2026-12-04: F ran out with 1 render next to C and G, and a floor of
+            # VRAM / 1 (24 GB) then ran it alone, one render on a card it used a third of
+            save_history(self.out, history_key(self.out, self.meta, self.look),
+                         {"oom_floor_mb": oom_floor_mb(g["vram_mb"], others, n),
+                          "oom_when": time.strftime("%Y-%m-%d %H:%M")})
+        if n == 1 and others > 1024:
             self.shared_oom = True
             for w2 in self.active():                         # every worker ends after its current frame
                 w2["stopping"] = True
@@ -1626,12 +1662,12 @@ class ShotRunner:
         busy = self.cpu.sample()
         self.gov.feed(now, self.util, busy)
         rows = []
-        per = worker_mb(self.workers, self.apps, self.live, self.baseline)
+        per = worker_mb(self.workers, self.apps, self.live, self.baseline, lambda w: log_gpu_mb(w["log"]))
         for c in per.pop("inflated", []):
             if c not in self.inflated:
                 self.inflated.add(c)
                 self.event(f"card {c}: nvidia-smi gives each render the card's total (a container): memory per "
-                           f"render = the card's rise / renders on it")
+                           f"render read from its Blender log (else the card's rise shared between the renders)")
         for w in self.workers:
             mb = per.get(w["p"].pid)
             if mb:

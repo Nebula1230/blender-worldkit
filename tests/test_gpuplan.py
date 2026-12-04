@@ -1283,3 +1283,24 @@ def test_worker_memory_kept_when_the_numbers_add_up():
     assert per == {1: 5000, 2: 6000, 3: 9000}
     assert G.worker_mb([_w(1)], {1: 11702}, {0: 11809}, {}) == {1: 11702}       # one render: its number is right
     assert G.worker_mb([_w(1), _w(2)], {1: 11702, 2: 11702}, {}, {}) == {1: 11702, 2: 11702}   # no card reading
+
+
+def test_worker_memory_from_the_blender_log_when_a_lone_render_reads_as_the_card(tmp_path):
+    """F alone in its shot next to C and G: nvidia-smi gave it the card's 23 GB; its log says what Cycles holds."""
+    log = tmp_path / "job_0.log"
+    log.write_text("Fra:30 Mem:9225.88M (Peak 9416.96M) | Time:00:09.34 | Mem:7176.52M, Peak:7188.39M | Scene\n"
+                   "Fra:31 Mem:9225.88M (Peak 9416.96M) | Time:00:02.10 | Mem:7576.52M, Peak:7788.39M | Scene\n")
+    assert G.log_gpu_mb(str(log)) == 7788 + 600
+    assert G.log_gpu_mb(str(tmp_path / "none.log")) is None
+    f = _w(7)
+    f["log"] = str(log)
+    apps = {7: 23400, 8: 23400, 9: 23400}                                        # F, and two renders of other shots
+    per = G.worker_mb([f], apps, {0: 23400}, {0: 0}, lambda w: G.log_gpu_mb(w["log"]))
+    assert per == {7: 8388, "inflated": [0]}
+    assert G.worker_mb([f], apps, {0: 23400}, {0: 0})[7] == 7800                 # no log yet: a third of the rise
+
+
+def test_oom_floor_counts_only_the_room_the_shot_had():
+    """2026-12-04: F ran out with 1 render next to C and G (16 GB of theirs): a floor of 24 GB then ran F alone."""
+    assert G.oom_floor_mb(24564, 16000, 1) == 8565
+    assert G.oom_floor_mb(23034, 0, 3) == 23034 // 3 + 1
