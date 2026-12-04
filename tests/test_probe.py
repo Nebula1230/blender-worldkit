@@ -94,6 +94,17 @@ def test_costplan_adds_up_the_runs_and_the_frames_on_disk(tmp_path):
     assert p["rows"][0]["done"] == 5 and p["rows"][0]["left"] == 6 and p["rows"][0]["sec"] == 400
 
 
+def test_costplan_times_the_frames_left_with_the_newest_run(tmp_path):
+    """2026-12-04: C rendered 50 frames at gpu_final (418 s each), then a guide probe measured 30 s: the frames left
+    are guide frames, so they cost 30 s, and the night's frames still count as done."""
+    night, probe = tmp_path / "night", tmp_path / "probe"
+    _shot_dir(night, "C", [{"frame": f, "first": f == 0, "total_s": 418, "noise_rung": 1} for f in (0, 2, 4)])
+    _shot_dir(probe, "C", [{"frame": 10, "first": True, "total_s": 55, "noise_rung": 0},
+                           {"frame": 12, "first": False, "total_s": 30, "noise_rung": 0}])
+    r = costplan.plan({"shots": [{"id": "C", "frames": "0-20"}]}, [str(night), str(probe)], every=2)["rows"][0]
+    assert (r["done"], r["left"], r["sec"]) == (5, 6, 30)
+
+
 FAKE_RENDER = r"""#!/usr/bin/env bash
 # stands in for render_scene.sh: records its arguments, "renders" the probe's frames
 OUT=""; PROBE=0; BUILD=0

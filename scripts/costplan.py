@@ -5,7 +5,8 @@
 
 For each shot of the manifest: the frames the final wants (its range on the --every grid), the frames already done
 (the frame records in OUT/<shot>/queue/frames.jsonl and the frame files on disk, across every folder given: a
-probe run and an earlier stopped run add up), the seconds per frame measured (median of the steady frames; the
+probe run and an earlier stopped run add up; give the newest last, its timing is the one used), the seconds per
+frame measured (median of the steady frames; the
 first frame of a worker carries the scene load and the noise ladder's extra passes, so it is used only when nothing
 else is known), the noise rung the shot settled on, the GPU memory per render, and the hours the frames left take on
 one card rendering one frame at a time (heavy shots keep the GPU at 100 % with one render: a second one adds
@@ -100,11 +101,12 @@ def plan(manifest, dirs, every=None, price=None):
         rng = shot_range(s, dirs)
         step = int(every or s.get("final_every") or m.get("final_every") or 1)
         recs, done = {}, set()
-        for d in dirs:                                          # later folders win for the same frame
-            sd = os.path.join(d, sid)
-            recs.update(records(sd))
-            done |= frames_on_disk(sd)
-        done |= set(recs)
+        for d in dirs:                  # frames done add up; the timing is the LAST folder's with records (the
+            sd = os.path.join(d, sid)   # quality the frames left will use: a guide probe after a stopped final)
+            got = records(sd)
+            done |= set(got) | frames_on_disk(sd)
+            if got:
+                recs = got
         want = set(range(rng[0], rng[1] + 1, step)) if rng else set()
         left = len(want - done)
         sec, basis = per_frame(recs)
