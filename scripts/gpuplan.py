@@ -1350,6 +1350,10 @@ class Governor:
             c = g["index"]
             thr = g["vram_mb"] - margin_mb(g["vram_mb"]) / 2
             if live.get(c, 0) > thr:
+                if any(w.get("state") == "stopping" and w["card"] == c for s in shots for w in s["workers"]):
+                    continue      # a worker there already ends after its frame: its memory is not freed yet.
+                    #               2026-12-04, shot G: 3 renders filled 24 GB, the 1st stop was followed by a 2nd
+                    #               6 s later (the 1st still held its memory), and G went on with 1 render of 3
                 cand = [s for s in auto if len(self._active(s)) > 1 and any(w["card"] == c for w in self._active(s))]
                 if cand:
                     s = max(cand, key=lambda s: sum(1 for w in self._active(s) if w["card"] == c))

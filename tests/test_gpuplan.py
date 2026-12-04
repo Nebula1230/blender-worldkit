@@ -1304,3 +1304,14 @@ def test_oom_floor_counts_only_the_room_the_shot_had():
     """2026-12-04: F ran out with 1 render next to C and G (16 GB of theirs): a floor of 24 GB then ran F alone."""
     assert G.oom_floor_mb(24564, 16000, 1) == 8565
     assert G.oom_floor_mb(23034, 0, 3) == 23034 // 3 + 1
+
+
+def test_governor_waits_for_a_stopping_worker_before_stopping_another():
+    """2026-12-04, shot G: 3 renders filled the 24 GB card; a 2nd stop came 6 s after the 1st, while the 1st still
+    held its memory, and G went on with 1 render where 2 fitted."""
+    h = hw("L4")
+    s = _shot("G", n=2)
+    s["workers"].append({"card": 0, "state": "stopping", "mb": 8000})
+    assert _gov(40).decide(10, [s], h, {0: 22500}, 29000) is None
+    a = _gov(40).decide(10, [_shot("G", n=2)], h, {0: 22500}, 29000)   # once it is gone, still tight: one less
+    assert a["action"] == "stop"
