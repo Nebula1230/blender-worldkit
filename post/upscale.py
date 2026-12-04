@@ -16,7 +16,8 @@ to the input (lab), in windows of --window frames (4n+1, 121) overlapping by --o
 The model weights (Comfy-Org/SeedVR2 on Hugging Face, Apache-2.0, pinned revision) are fetched when missing; on a
 cloud machine the model cache (cloud_boot.sh) keeps them for the next one.
 
-Spec section "upscale" (all optional): {"model": "7b-sharp", "height": 1920, "window": 121, "overlap": 8,
+A spec without an "upscale" section skips the pass (job.json can chain it after realism for every video: the
+spec opts in). Section (every key optional): {"model": "7b-sharp", "height": 1920, "window": 121, "overlap": 8,
 "color": "lab", "shots": ["A", ...] (default: every shot), "seed": 42}.
 --bench (or WORLDKIT_UPSCALE_BENCH=3b,7b,7b-sharp, e.g. from `cloud.py launch --env`): the first window of the
 first shot with each model (--models), timed, and a side-by-side crop
@@ -335,6 +336,10 @@ def ensure_ready(url, serve_ns, comfy, model, no_install):
 
 
 def cmd_auto(a):
+    bench_env = os.environ.get("WORLDKIT_UPSCALE_BENCH")
+    if a.spec and "upscale" not in json.load(open(a.spec)) and not (a.bench or bench_env):
+        log(f"no \"upscale\" section in {a.spec}: skipped (the spec opts in)")
+        return 0
     s = settings(a.spec, model=a.model, height=a.height, window=a.window, overlap=a.overlap, color=a.color)
     only = [x for x in (a.shots or "").split(",") if x]
     shots = shot_list(a.path, only, s)

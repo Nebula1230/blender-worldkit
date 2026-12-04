@@ -166,3 +166,12 @@ def test_pipeline_grades_the_upscale_when_it_covers_the_frames(tmp_path):
         assert "realism" in p.seg_frames("F")[0]
     finally:
         del os.environ["WORLDKIT_FRAMES_SOURCE"]
+
+
+def test_a_spec_without_an_upscale_section_skips(tmp_path, monkeypatch):
+    spec = tmp_path / "reel.json"
+    spec.write_text(json.dumps({"name": "x"}))
+    monkeypatch.delenv("WORLDKIT_UPSCALE_BENCH", raising=False)
+    monkeypatch.setattr(U.R, "ensure_comfy", lambda **k: (_ for _ in ()).throw(AssertionError("no server")))
+    _shot(tmp_path, "F", list(range(0, 10)))
+    assert U.main(["auto", str(tmp_path), "--spec", str(spec)]) == 0
