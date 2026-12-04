@@ -12,7 +12,8 @@
                  transition, args}]
     pipeline:  {stages: [...], skip: [...]}                       carried in the project object (PIPELINE)
     post:      reel.json sections (narrator, voice, overlay, music, sound, mix, edit, grade, tools, frames, out_dir)
-    render:    {quality: {preview, final, look}, preview_every, look_every, final_every, jobs, env, after}
+    render:    {quality: {preview, final, look}, preview_every, look_every, final_every, jobs, env, after,
+                budget, final_without_realism}
     bundle:    make_bundle.py's section (files, dirs, map, licensed, private, exclude; defaults fill the rest)
 
 A step (in worlds.*.steps and shots[*].steps) is one of:
@@ -95,7 +96,10 @@ PIPELINE = {"stages": P("list", list(STAGES), items="str"), "skip": P("list", []
 RENDER = {"quality": P("dict", {"preview": "gpu_preview", "final": "gpu_final"}),
           "preview_every": P("int", None, range=(1, None)), "look_every": P("int", None, range=(1, None)),
           "final_every": P("int", None, range=(1, None)), "jobs": P("any", None), "look_jobs": P("int", None),
-          "env": P("dict", {}), "after": P("str", None), "type": P("str", None)}
+          "env": P("dict", {}), "after": P("str", None), "type": P("str", None),
+          "budget": P("float", None, range=(0, None), doc="$ a cloud run may cost before cloud.py warns"),
+          "final_without_realism": P("bool", False, doc="keep a full-resolution final although the after step "
+                                     "is the realism pass (job.py otherwise requires gpu_guide)")}
 
 BUNDLE = {"root": P("str", "."), "prefix": P("str", None), "out": P("str", None), "files": P("list", None),
           "dirs": P("list", []), "map": P("dict", {}), "licensed": P("dict", {}), "private": P("list", []),

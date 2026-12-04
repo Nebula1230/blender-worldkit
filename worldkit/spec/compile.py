@@ -67,9 +67,18 @@ def job(data, scene="video_scene.py", source="video.yaml", extra_files=()):
          "out": meta["out"], "quality": dict(render.get("quality") or {}),
          "preview_every": render.get("preview_every") or max(1, (sum(per) // max(1, len(per))) // 3), "shots": shots,
          "env": env}
-    for k in ("look_every", "final_every", "jobs", "look_jobs", "after"):
+    for k in ("look_every", "final_every", "jobs", "look_jobs", "after", "budget"):
         if render.get(k) is not None:
             m[k] = render[k]
+    if render.get("final_without_realism"):
+        m["final_without_realism"] = True
+    elif "realism.py" in str(render.get("after") or ""):
+        # the realism pass redraws the final at 720x1280: its guide renders at gpu_guide (job.py refuses heavier)
+        if m["quality"].get("final", "gpu_final") in ("gpu_final", "gpu_max"):
+            m["quality"]["final"] = "gpu_guide"
+        for sh in shots:
+            if (sh.get("quality") or {}).get("final") in ("gpu_final", "gpu_max"):
+                sh["quality"] = dict(sh["quality"], final="gpu_guide")
     b = dict(data.get("bundle") or {})
     files = [source, "video.resolved.json", "job.json", "reel.json", scene, "CREDITS.spec.md"] + \
         [f"reel.{f['id']}.json" for f in meta["formats"][1:]] + list(data.get("plugins") or []) + list(extra_files)

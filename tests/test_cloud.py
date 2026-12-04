@@ -616,3 +616,66 @@ def test_seed_copies_earlier_outputs_in_order(tmp_path, monkeypatch):
     assert (out / "C" / "f_0600.png").read_text() == "guide"              # the later seed wins
     with pytest.raises(SystemExit):
         C.seed_outputs(st, "real", ["nope"])
+
+
+def test_launch_skips_side_tasks_whose_outputs_are_local(tmp_path):
+    (tmp_path / "photos").mkdir()
+    (tmp_path / "photos" / "jar.jpg").write_bytes(b"jpg")
+    m = {"gpu_tasks": [{"id": "gen3d", "cmd": "x", "creates": {"for_each": "photos/*.jpg",
+                                                                "path": "models/{stem}/model.glb"}},
+                       {"id": "other", "cmd": "y"}]}
+    job_path = str(tmp_path / "job.json")
+    assert C.skip_tasks(m, job_path) == []
+    (tmp_path / "models" / "jar").mkdir(parents=True)
+    (tmp_path / "models" / "jar" / "model.glb").write_bytes(b"glb")
+    assert C.skip_tasks(m, job_path) == ["--skip-task", "gen3d"]
+    assert C.skip_tasks(m, job_path, ["--skip-task", "gen3d"]) == []
+
+
+@pytest.mark.parametrize("flags, bid", [([], True), (["--interruptible"], True), (["--on-demand"], False)])
+def test_launch_rents_bid_machines_by_default(monkeypatch, flags, bid):
+    seen = {}
+    monkeypatch.setattr(C, "cmd_launch", lambda a: seen.update(vars(a)) or 0)
+    C.main(["launch", "job.json", "--final", *flags])
+    assert seen["interruptible"] is bid
+
+
+def _boot_part(start, end):
+    text = open(os.path.join(ROOT, "scripts", "cloud_boot.sh")).read()
+    return text[text.index(start):text.index(end, text.index(start)) + len(end)]
+
+
+def test_boot_reads_the_budget_and_the_frames_the_job_wants(tmp_path):
+    py = _boot_part("import json, shlex, sys", "print(\"JOB_ARGS=(")
+    py = py[:py.rindex("\n")]                                    # up to the JOB_ARGS line (bash quoting follows)
+    run = tmp_path / "run.json"
+    d = {"engine": {"dir": "e", "branch": "b", "commit": "c"}, "project": {"dir": "p", "branch": "b", "commit": "c"},
+         "job": "j.json", "data_prefix": "d", "inputs_prefix": "i", "inputs_root": ".", "max_hours": 2,
+         "mode": "final", "budget": 2.5, "job_args": ["--final", "--every", "2", "--only", "F,G", "--no-after"]}
+    run.write_text(json.dumps(d))
+    out = subprocess.run([sys.executable, "-c", py, str(run)], capture_output=True, text=True, check=True).stdout
+    assert "BUDGET=2.5" in out and "EVERY=2" in out and "ONLY=F,G" in out and "MODE=final" in out
+    d.pop("budget")
+    d["job_args"] = ["--final"]
+    run.write_text(json.dumps(d))
+    out = subprocess.run([sys.executable, "-c", py, str(run)], capture_output=True, text=True, check=True).stdout
+    assert "BUDGET=''" in out and "EVERY=''" in out
+
+
+def test_boot_budget_check_calls_budget_py_with_the_run(tmp_path):
+    fn = _boot_part("budget_check() {", "\n}")
+    seen = tmp_path / "args.txt"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "python3").write_text(f'#!/bin/bash\necho "$@" > {seen}\ncp {seen} {seen}.first 2>/dev/null\n'
+                                    f'echo "\\$1.20 of \\$2.5 projected"\n')
+    (bindir / "python3").chmod(0o755)
+    script = (f'log() {{ echo "LOG $*"; }}\n{fn}\nW={tmp_path}; ENGINE=/eng; JOB=/p/job.json; MODE=final; BUDGET=2.5\n'
+              f'EVERY=2; ONLY=F,G; WK_PRICE=0.45; WK_MAIL=x\nbudget_check\ncat "$W/budget"\n'
+              f'BUDGET=""; rm -f {seen}; budget_check; test ! -e {seen} && echo NO-BUDGET-NO-CALL\n')
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=dict(os.environ, PATH=f"{bindir}:/usr/bin:/bin"))
+    assert "$1.20 of $2.5 projected" in r.stdout and "NO-BUDGET-NO-CALL" in r.stdout, r.stdout + r.stderr
+    args = (tmp_path / "args.txt.first").read_text()
+    for part in ("/eng/scripts/budget.py check", "--price 0.45", "--budget 2.5", "--every 2", "--only F,G",
+                 f"--mail {tmp_path}/mail.py", "--mode final", "--job /p/job.json"):
+        assert part in args, (part, args)

@@ -8,7 +8,8 @@ data and results each have their own home, so a machine is destroyed after every
     python3 scripts/cloud.py sync JOB.json                  # upload engine data + the job's inputs (changed files only)
     python3 scripts/cloud.py launch JOB.json --preview      # rent a GPU, run job.py there, stream results to storage
     python3 scripts/cloud.py launch JOB.json --look --only E,F --gpu RTX_4090 --hours 2
-    python3 scripts/cloud.py launch JOB.json --final --interruptible           # cheaper; resumes when restarted
+    python3 scripts/cloud.py launch JOB.json --final --on-demand   # not a bid machine (bid is the default:
+                                                                    # cheaper, may pause, resumes by itself)
     python3 scripts/cloud.py launch --resume RUN            # same run (same commits) on a new machine: skips done frames
     python3 scripts/cloud.py status [RUN]                   # phase, frames, last log line, machine state, cost so far
     python3 scripts/cloud.py logs RUN [--job]               # the boot log (or job.py's log)
@@ -250,7 +251,8 @@ class Vast:
         try:
             return json.loads(r.stdout)
         except json.JSONDecodeError:
-            raise CloudError(f"vastai {' '.join(args[:2])}: unexpected output {r.stdout.strip()[:300]!r}")
+            raise CloudError(f"vastai {' '.join(args[:2])}: unexpected output {r.stdout.strip()[:300]!r}"
+                             + (f" (stderr: {r.stderr.strip()[-400:]})" if r.stderr.strip() else ""))
 
     def offers(self, query, interruptible=False):
         return self.run("search", "offers", query, "-o", "dph", *(["--type", "bid"] if interruptible else []))
@@ -399,7 +401,8 @@ a large image outlasts boot_min while every layer still completes)."""
         return "error", f"{err}: destroyed in {grace_min - (now - t) / 60:.0f} min unless it clears", host
     if not status:
         return "wait", "starting" + (f" ({msg.strip()[:80]})" if msg else ""), False
-    return "wait", f"{status.get('phase')}, {status.get('frames')} frame(s)", False
+    return "wait", f"{status.get('phase')}, {status.get('frames')} frame(s)" + \
+        (f"; budget: {status['budget']}" if status.get("budget") else ""), False
 
 
 def run_id(name, mode, now=None):
@@ -762,6 +765,22 @@ def cmd_sync(a):
     return 0
 
 
+def skip_tasks(m, job_path, job_args=()):
+    """["--skip-task", id, ...] for the manifest's gpu_tasks whose "creates" outputs are already in the local
+    project (fetched from an earlier run): the machine does not have them, and would make them again (2026-12-04:
+    the 3D-model task ran on two realism machines). Not when the job already names it."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import job as jobmod
+    named = {job_args[i + 1] for i, x in enumerate(job_args[:-1]) if x == "--skip-task"}
+    out = []
+    for i, t in enumerate(m.get("gpu_tasks") or []):
+        tid = t.get("id") or f"task{i + 1}"
+        if tid not in named and jobmod.task_outputs_ready(t, os.path.dirname(job_path)):
+            print(f"   GPU task {tid}: its outputs are in the project already: --skip-task {tid}")
+            out += ["--skip-task", tid]
+    return out
+
+
 def cmd_launch(a):
     conf = store_conf()
     st = Store(conf)
@@ -792,7 +811,7 @@ def cmd_launch(a):
             proj = {**proj, "dir": proj["dir"] + "-project"}
         mode = "look" if a.look else "final" if a.final else "probe" if a.probe else "preview"
         run = run_id(m["name"], mode)
-        job_args = MODES[mode] + ["--pack"] + a.job_args
+        job_args = MODES[mode] + ["--pack"] + a.job_args + skip_tasks(m, job_path, a.job_args)
         image = a.image or image_tag(a.target, reg)
         if not docker and not image_public(image):
             die(f"image {image} is not public on the registry: docker/build.sh {a.target} --registry {reg} --push, "
@@ -813,6 +832,11 @@ def cmd_launch(a):
                 "project": {k: proj[k] for k in ("dir", "branch", "commit")},
                 "data_prefix": DATA_PREFIX, "inputs_prefix": f"projects/{m['name']}/inputs", "inputs_root": root_rel,
                 "max_hours": a.max_hours, "down_gb": round(down_gb, 2)}
+        budget = a.budget if a.budget is not None else m.get("budget")
+        if budget:
+            spec["budget"] = float(budget)
+            print(f"   budget  ${float(budget):g}: the machine warns by email at 80 % and 100 % of the projected cost "
+                  f"(scripts/budget.py; the run is not stopped)")
         job_local = job_path
         if not a.dry_run:
             with tempfile.TemporaryDirectory() as tmp:
@@ -1214,7 +1238,13 @@ def main(argv=None):
     la.add_argument("--hours", type=float, help="expected run time, for the cost estimate (default 1)")
     la.add_argument("--max-hours", type=float, default=12.0, help="time cap on the machine (default 12)")
     la.add_argument("--up-gb", type=float, default=3.0, help="GB of results, for the cost estimate")
-    la.add_argument("--interruptible", action="store_true", help="bid instance: cheaper, may pause; resumes")
+    la.add_argument("--interruptible", dest="interruptible", action="store_true", default=True,
+                    help="bid instance (the default since 2026-12-04): 30-50 %% cheaper, may pause and resume; frames "
+                         "and realism chunks already done are kept")
+    la.add_argument("--budget", type=float, help="$ this run may cost (default: job.json \"budget\"): the machine "
+                    "emails a warning at 80 %% and 100 %% of its projected cost")
+    la.add_argument("--on-demand", dest="interruptible", action="store_false",
+                    help="on-demand instance: never paused, dearer (a deadline)")
     la.add_argument("--bid-margin", type=float, default=0.1, help="bid above the minimum (default +10%%)")
     la.add_argument("--data-exclude", action="append")
     la.add_argument("--no-sync", action="store_true", help="skip the data/inputs upload (nothing changed)")

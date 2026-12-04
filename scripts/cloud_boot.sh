@@ -28,9 +28,10 @@ frames() { find "$W/out" -type f \( -name '*.png' -o -name '*.exr' -o -name '*.j
 status() {   # [phase [detail]]: no argument = heartbeat (same phase and detail, fresh time)
   [[ $# -ge 1 ]] && echo "$1" > "$W/phase"
   [[ $# -ge 2 ]] && printf '%s' "${2//\"/\'}" | tr -d '\n\\' | cut -c1-200 > "$W/detail"
-  printf '{"run": "%s", "phase": "%s", "detail": "%s", "frames": %s, "time": "%s", "started": "%s", "ended": "%s", "host": "%s"}\n' \
+  printf '{"run": "%s", "phase": "%s", "detail": "%s", "frames": %s, "time": "%s", "started": "%s", "ended": "%s", "host": "%s", "budget": "%s"}\n' \
     "$WK_RUN" "$(cat "$W/phase" 2>/dev/null)" "$(cat "$W/detail" 2>/dev/null)" "$(frames)" "$(now)" \
-    "$(cat "$W/started")" "$(cat "$W/ended" 2>/dev/null)" "$(hostname)" > "$W/status.json"
+    "$(cat "$W/started")" "$(cat "$W/ended" 2>/dev/null)" "$(hostname)" \
+    "$(tr -d '\n"\\' < "$W/budget" 2>/dev/null | cut -c1-200)" > "$W/status.json"
   "${RCLONE[@]}" copyto "$W/status.json" "$R/status.json" || true
 }
 push_out() {   # [live]: while the job runs, files still being written (logs, a frame mid-save) change under the
@@ -141,7 +142,11 @@ d = json.load(open(sys.argv[1]))
 v = {"ENGINE": d["engine"]["dir"], "ENGINE_BRANCH": d["engine"]["branch"], "ENGINE_SHA": d["engine"]["commit"],
      "PROJECT": d["project"]["dir"], "PROJECT_BRANCH": d["project"]["branch"], "PROJECT_SHA": d["project"]["commit"],
      "JOB_REL": d["job"], "DATA_PREFIX": d["data_prefix"], "INPUTS_PREFIX": d["inputs_prefix"],
-     "INPUTS_ROOT": d["inputs_root"], "MAX_HOURS": d["max_hours"]}
+     "INPUTS_ROOT": d["inputs_root"], "MAX_HOURS": d["max_hours"], "MODE": d.get("mode", "final"),
+     "BUDGET": d.get("budget") or ""}
+args = d["job_args"]
+for k, flag in (("EVERY", "--every"), ("ONLY", "--only")):     # the budget check counts the frames this job wants
+    v[k] = args[args.index(flag) + 1] if flag in args[:-1] else ""
 for k, x in v.items():
     print(f"{k}={shlex.quote(str(x))}")
 print("JOB_ARGS=(" + " ".join(shlex.quote(a) for a in d["job_args"]) + ")")
@@ -172,8 +177,21 @@ if [[ -n "$(rclone lsf "$R/out" --max-depth 1 2>/dev/null | head -1)" ]]; then
 fi
 log "resume: $(frames) frame(s) already done"
 
-# ---- the job, with outputs streamed out while it runs
-( while sleep "${WK_SYNC_EVERY:-120}"; do push_out live; status running "$(tail -n 1 "$W/job.log" 2>/dev/null)"; done ) &
+# ---- the job, with outputs streamed out while it runs; every WK_BUDGET_EVERY s (300) the run's projected cost
+# against its budget (scripts/budget.py: warns at 80 % and 100 % by email from here, never stops the run)
+budget_check() {
+  [[ -n "$BUDGET" && -n "${WK_PRICE:-}" ]] || return 0
+  python3 "$ENGINE/scripts/budget.py" check --out-root "$W/out" --mode "$MODE" --job "$JOB" --price "$WK_PRICE" \
+    --budget "$BUDGET" --state "$W/budget_state.json" --log "$W/job.log" --tick "${WK_BUDGET_EVERY:-300}" \
+    ${EVERY:+--every "$EVERY"} ${ONLY:+--only "$ONLY"} ${WK_MAIL:+--mail "$W/mail.py"} \
+    > "$W/budget.tmp" 2> >(while read -r l; do log "$l"; done) && mv "$W/budget.tmp" "$W/budget"
+}
+( last_b=0
+  while sleep "${WK_SYNC_EVERY:-120}"; do
+    push_out live
+    if (( $(date +%s) - last_b >= ${WK_BUDGET_EVERY:-300} )); then budget_check || true; last_b=$(date +%s); fi
+    status running "$(tail -n 1 "$W/job.log" 2>/dev/null)"
+  done ) &
 SYNC_PID=$!
 status running "job.py $JOB_REL ${JOB_ARGS[*]}"
 cd "$PROJECT" || finish 5

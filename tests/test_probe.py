@@ -230,3 +230,83 @@ def test_after_only_passes_the_shots_chosen(tmp_path, monkeypatch):
         with pytest.raises(SystemExit) as ex:
             job.main()
         assert ex.value.code == 0 and (tmp_path / "AFTER").read_text().strip() == want
+
+
+def test_side_tasks_skip_when_their_outputs_exist(tmp_path):
+    """2026-12-04: the 3D-model task ran on both realism machines of the same video."""
+    (tmp_path / "photos").mkdir()
+    for n in ("jar", "bowl"):
+        (tmp_path / "photos" / f"{n}.jpg").write_bytes(b"jpg")
+    each = {"creates": {"for_each": "photos/*.jpg", "path": "models/{stem}/model.glb"}}
+    assert not job.task_outputs_ready(each, str(tmp_path))
+    (tmp_path / "models" / "jar").mkdir(parents=True)
+    (tmp_path / "models" / "jar" / "model.glb").write_bytes(b"glb")
+    assert not job.task_outputs_ready(each, str(tmp_path))                     # one model of two
+    (tmp_path / "models" / "bowl").mkdir()
+    (tmp_path / "models" / "bowl" / "model.glb").write_bytes(b"glb")
+    assert job.task_outputs_ready(each, str(tmp_path))
+    assert job.task_outputs_ready({"creates": ["models/*/model.glb"]}, str(tmp_path))
+    assert not job.task_outputs_ready({"creates": "none/*.glb"}, str(tmp_path))
+    assert not job.task_outputs_ready({}, str(tmp_path))                        # no "creates": it runs
+    (tmp_path / "models" / "bowl" / "model.glb").write_bytes(b"")
+    assert not job.task_outputs_ready(each, str(tmp_path))                     # an empty file is not an output
+
+
+def test_after_only_and_skip_task_start_no_side_task(tmp_path, monkeypatch):
+    code, _ = _job_tasks(tmp_path, monkeypatch)
+    assert code == 0 and (tmp_path / "TASK_RAN").exists()                    # a plain final runs it
+    code, _ = _job_tasks(tmp_path, monkeypatch, "--after-only")
+    assert code == 0 and not (tmp_path / "TASK_RAN").exists() and (tmp_path / "AFTER_RAN").exists()
+    code, _ = _job_tasks(tmp_path, monkeypatch, "--skip-task", "side")
+    assert code == 0 and not (tmp_path / "TASK_RAN").exists()
+
+
+def _job_tasks(tmp_path, monkeypatch, *flags):
+    for f in ("TASK_RAN", "AFTER_RAN"):
+        (tmp_path / f).unlink(missing_ok=True)
+    repo = tmp_path / "engine"
+    (repo / "scripts").mkdir(parents=True, exist_ok=True)
+    fake = repo / "scripts" / "render_scene.sh"
+    fake.write_text(FAKE_RENDER)
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    proj = tmp_path / "proj"
+    proj.mkdir(exist_ok=True)
+    (proj / "scene.py").write_text("")
+    man = proj / "job.json"
+    man.write_text(json.dumps({
+        "name": "t", "out": str(tmp_path / "out"), "quality": {"final": "gpu_final"},
+        "shots": [{"id": "A", "scene": "scene.py", "frames": "0-20"}],
+        "gpu_tasks": [{"id": "side", "cmd": f"touch {tmp_path}/TASK_RAN", "vram_gb": 1}],
+        "after": f"touch {tmp_path}/AFTER_RAN"}))
+    monkeypatch.setattr(job, "REPO", str(repo))
+    monkeypatch.setenv("WORLDKIT_CODECHECK", "0")
+    monkeypatch.setenv("WORLDKIT_HW_PROFILE", "L4")
+    monkeypatch.setattr(sys, "argv", ["job.py", str(man), *flags])
+    with pytest.raises(SystemExit) as ex:
+        job.main()
+    return ex.value.code, tmp_path / "out"
+
+
+def test_final_quality_follows_the_realism_pass():
+    """2026-12-04: the night final rendered gpu_final (1080, 4k, 256-512 spp) frames the realism pass redraws at 720."""
+    m = {"quality": {"final": "gpu_guide"}, "after": "python3 {repo}/post/realism.py auto {out}"}
+    shots = [{"id": "A", "quality": {"final": "gpu_max"}}, {"id": "B"}]
+    assert job.realism_quality_errors(m, shots, "final") == ["A: gpu_max"]
+    assert job.realism_quality_errors(m, shots, "final", "gpu_guide") == []         # --quality wins
+    assert job.realism_quality_errors(m, shots, "preview") == []
+    assert job.realism_quality_errors(dict(m, final_without_realism=True), shots, "final") == []
+    assert job.realism_quality_errors({"after": "reelpost.py"}, shots, "final") == []  # no realism: any quality
+    assert job.realism_quality_errors({"after": m["after"]}, [{"id": "C"}], "final") == ["C: gpu_final"]
+
+
+def test_job_refuses_a_heavy_final_before_realism(tmp_path, monkeypatch):
+    code, out = _job(tmp_path, monkeypatch)                          # _job's manifest: gpu_final, after = touch
+    assert code == 0
+    man = tmp_path / "proj" / "job.json"
+    m = json.loads(man.read_text())
+    m["after"] = "python3 {repo}/post/realism.py auto {out}"
+    man.write_text(json.dumps(m))
+    monkeypatch.setattr(sys, "argv", ["job.py", str(man)])
+    with pytest.raises(SystemExit) as ex:
+        job.main()
+    assert "A: gpu_final" in str(ex.value.code) and "gpu_guide" in str(ex.value.code)

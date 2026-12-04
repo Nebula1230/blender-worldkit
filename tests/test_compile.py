@@ -179,3 +179,27 @@ def test_build_credits_label_noncommercial_and_ai(monkeypatch):
     P._credits(None)
     assert lines == ["NON-COMMERCIAL (personal use only): plug-in a.b (non-commercial: SMPL)",
                      "AI-generated: plug-in gen3d.model (MIT)"]
+
+
+def _with_render(tmp_path, extra):
+    text = open(DEMO).read().replace("  quality: {preview: gpu_preview, final: gpu_final}",
+                                     "  quality: {preview: gpu_preview, final: gpu_final}\n" + extra)
+    p = tmp_path / "video.yaml"
+    p.write_text(text)
+    res, paths = C.compile_spec(str(p))
+    assert res.ok, res.report()
+    return json.load(open(paths["job.json"]))
+
+
+def test_realism_after_renders_the_final_as_its_guide(tmp_path, registry):
+    """The realism pass redraws the final at 720x1280: its frames render at gpu_guide (2026-12-04: a gpu_final night
+    cost $3.49 for frames it redrew); the budget goes to cloud.py."""
+    job = _with_render(tmp_path, '  after: "python3 {repo}/post/realism.py auto {out}"\n  budget: 2.5\n')
+    assert job["quality"]["final"] == "gpu_guide" and job["budget"] == 2.5
+    assert "final_without_realism" not in job
+
+
+def test_final_without_realism_keeps_the_heavy_final(tmp_path, registry):
+    job = _with_render(tmp_path, '  after: "python3 {repo}/post/realism.py auto {out}"\n'
+                                 '  final_without_realism: true\n')
+    assert job["quality"]["final"] == "gpu_final" and job["final_without_realism"] is True

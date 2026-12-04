@@ -33,7 +33,10 @@
                                                 # pass on a machine without its tools: it runs later, elsewhere)
     python3 scripts/job.py --after-only         # only the "after" step, on the frames already in the output
                                                 # (cloud.py launch --seed brings them from earlier runs): no build,
-                                                # no render (a fresh build would drop frames older than it)
+                                                # no render (a fresh build would drop frames older than it), no
+                                                # GPU side tasks; with --only A,B the after step gets {only}
+    python3 scripts/job.py --skip-task gen3d    # a GPU side task not to run (cloud.py launch passes it when the
+                                                # task's "creates" outputs are already in the local project)
 
 Automatic plan (scripts/gpuplan.py, printed at the start and in JOB_REPORT.md): without --jobs/--parallel-shots
 the job reads the machine (GPU model, count, VRAM; CPU cores; RAM; disk) and each shot's memory per render
@@ -154,20 +157,66 @@ def expand(cmd, project, out_dir, only=None):
     return cmd
 
 
+HEAVY_FINALS = ("gpu_final", "gpu_max")
+
+
+def realism_follows(m):
+    """The manifest's "after" step is the AI realism pass (post/realism.py): the final frames are its guide."""
+    return "realism.py" in str(m.get("after") or "")
+
+
+def realism_quality_errors(m, shots, mode, quality_cli=None):
+    """Shots whose final quality is a full-resolution one (gpu_final, gpu_max) while the realism pass redraws them:
+    ["A: gpu_max", ...]; [] when fine or when the manifest says "final_without_realism": true."""
+    if mode != "final" or not realism_follows(m) or m.get("final_without_realism"):
+        return []
+    out = []
+    for s in shots:
+        q = quality_cli or (s.get("quality") or {}).get("final") or m.get("quality", {}).get("final") or "gpu_final"
+        if q in HEAVY_FINALS:
+            out.append(f"{s['id']}: {q}")
+    return out
+
+
+def task_outputs_ready(t, base):
+    """A gpu_task's "creates" is satisfied: its outputs are already there, so the task need not run (2026-12-04: the
+    3D-model task ran on two realism machines of the same video). "creates": a glob or a list of globs relative to
+    the job.json folder, each matching at least one non-empty file; or {"for_each": "<glob of inputs>",
+    "path": "<output path with {stem}>"}: one output per input (e.g. a model.glb per photo). No "creates": False."""
+    c = t.get("creates")
+    if not c:
+        return False
+
+    def full(p):
+        return p if os.path.isabs(p) else os.path.join(base, p)
+
+    def present(p):
+        return any(os.path.isfile(f) and os.path.getsize(f) > 0 for f in glob.glob(full(p)))
+    if isinstance(c, dict):
+        ins = sorted(glob.glob(full(c["for_each"])))
+        return bool(ins) and all(present(c["path"].replace("{stem}", os.path.splitext(os.path.basename(i))[0]))
+                                 for i in ins)
+    return all(present(p) for p in ([c] if isinstance(c, str) else c))
+
+
 class GpuTasks:
     """Non-render GPU work (TRELLIS models, foley, autorig, voices...) that fills idle GPU time.
 
-    Sources: the manifest's "gpu_tasks" [{"id", "cmd", "vram_gb", "priority", "env", "after"}], `--queue "<cmd>"`
+    Sources: the manifest's "gpu_tasks" [{"id", "cmd", "vram_gb", "priority", "env", "after", "creates"}],
+    `--queue "<cmd>"`
     (repeatable) and task files in <manifest dir>/queue.d/ (*.json with the same keys, or *.sh with optional
     "# vram_gb: N" / "# priority: N" lines), re-read while the job runs. A task starts when its card has been under
     WORLDKIT_TASK_IDLE_PCT (30 %) for WORLDKIT_TASK_IDLE_S (20 s) and fits by estimate and live free VRAM without
     stopping the next shot's planned renders from fitting (gpuplan.task_card). Tasks run to completion, log to
     OUT/<mode>/tasks/<id>.log, are retried once after an out-of-memory error, and are listed in JOB_REPORT.md.
+    A task whose "creates" outputs already exist (task_outputs_ready), or named by --skip-task, counts as done
+    without running.
     Commands may use {repo} (engine root), {project} / {manifest_dir} (the job.json folder) and {out} (this mode's
     output folder); environment variables work through the shell as usual."""
 
-    def __init__(self, m, base, env, log_dir, cli_cmds, hw, enabled=True):
+    def __init__(self, m, base, env, log_dir, cli_cmds, hw, enabled=True, skip=()):
         self.base, self.env, self.log_dir, self.hw = base, env, log_dir, hw
+        self.skip = set(skip)
         self.todo, self.running, self.done, self.files = [], [], [], set()
         self.meter = gpuplan.IdleMeter()
         self.enabled = enabled
@@ -187,6 +236,11 @@ class GpuTasks:
         t["src"], t["tries"], t["n"] = src, 0, len(self.todo) + len(self.done) + len(self.running)
         if t.get("cmd"):                                     # {repo} {project} {manifest_dir} {out}
             t["cmd"] = expand(str(t["cmd"]), self.base, os.path.dirname(self.log_dir))
+        if t["id"] in self.skip or task_outputs_ready(t, self.base):
+            why = "skipped: " + ("--skip-task" if t["id"] in self.skip else "its outputs are already there")
+            self.done.append(dict(t, rc=0, dt=0.0, why=why))
+            print(f"   GPU task {t['id']} {why}", flush=True)
+            return
         self.todo.append(t)
 
     def scan(self):
@@ -519,7 +573,7 @@ def main():
     if (probe or after_only) and mode != "final":
         sys.exit(f"{'--probe' if probe else '--after-only'} works on the final: not with --look or --preview")
     plan_only = "--plan" in args
-    valued = ("--only", "--every", "--quality", "--jobs", "--parallel-shots", "--queue")
+    valued = ("--only", "--every", "--quality", "--jobs", "--parallel-shots", "--queue", "--skip-task")
 
     def opt(name):
         return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
@@ -569,6 +623,11 @@ def main():
     print(f"   mode {mode}, {len(shots)} shot(s), output {out}"
           + (f", every {every_cli} frames" if every_cli else "") + (f", quality {quality_cli}" if quality_cli else "")
           + (f", {jobs_cli} parallel render(s)" if jobs_cli else ""))
+    bad = realism_quality_errors(m, shots, mode, quality_cli)
+    if bad:
+        sys.exit("final quality: the realism pass redraws these frames at 720x1280, so they render at gpu_guide "
+                 "(2026-12-04: a gpu_final night cost $3.49 for frames it redrew):\n  " + "\n  ".join(bad) +
+                 "\n  set the final quality to gpu_guide, or \"final_without_realism\": true in the manifest")
     cmds = []
     explicit_jobs = {}
     for s in shots:
@@ -616,8 +675,11 @@ def main():
     gplan = gpuplan.plan(m, dirs, mode, hw, explicit_jobs, explicit_lanes, {s["id"] for s in shots})
     plan_text = gpuplan.text(gplan)
     print(plan_text, flush=True)
-    tasks = GpuTasks(m, base, env, os.path.join(out, mode, "tasks"),     # a probe measures renders alone: no tasks
-                     [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--queue"], hw, enabled=not probe)
+    # a probe measures renders alone, and --after-only runs the after step only: no side tasks there
+    tasks = GpuTasks(m, base, env, os.path.join(out, mode, "tasks"),
+                     [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--queue"], hw,
+                     enabled=not probe and not after_only,
+                     skip=[args[i + 1] for i, a in enumerate(args[:-1]) if a == "--skip-task"])
     if tasks.todo:
         print(f"   GPU side tasks: {', '.join(t['id'] for t in tasks.todo)} (start when the GPU idles and they fit)",
               flush=True)
