@@ -10,7 +10,8 @@ Steps, in order (OUT is the spec's out_dir, or $REEL_OUT):
   voice     reelcut.py voice   (Kokoro)               -> OUT/voice_track.wav, OUT/voice_lines.json
   music     music.py           (spec "music")         -> OUT/music_pad.wav
   measure   reelpost.py measure (shot match)          -> OUT/grade.json   (kept once it exists: it holds hand edits)
-  render    reelpost.py render --step N (RIFE if N=2) -> OUT/graded/<seg>.mp4   (only segments whose input changed)
+  render    reelpost.py render --step N (RIFE if N=2) -> OUT/graded/<seg>.mp4   (only segments whose input changed;
+            N per segment from its frames' numbering: realism frames are every frame, a step-2 render every 2nd)
   tracks    reelcut.py tracks                         -> OUT/tracks/<seg>.json
   overlay   node overlay/overlay.mjs                  -> OUT/overlay/o_####.png
   edit      reelcut.py edit --clips OUT/graded        -> OUT/film.mp4
@@ -20,7 +21,8 @@ Steps, in order (OUT is the spec's out_dir, or $REEL_OUT):
 
 Resumable: every step records a fingerprint of its inputs in OUT/pipeline.json and is skipped when the fingerprint
 and its outputs are unchanged. --force re-runs steps anyway; --from STEP forces that step and every later one;
---only / --skip select steps. --step (else spec grade.step, else 1) is the frame step the GPU rendered with.
+--only / --skip select steps. --step forces the frame step of every segment; without it each segment's step comes
+from its frames' numbering (f_0000, f_0002, ... = 2), else spec grade.step, else 1.
 Spec "grade": {"step": 2, "measure": [extra reelpost measure args], "render": [extra reelpost render args]}.
 """
 import argparse
@@ -35,6 +37,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from reelspec import Spec  # noqa: E402
+import reelpost  # noqa: E402  (pick_frames: the frames the grade reads, realism ones when complete)
 
 STEPS = ["timeline", "voice", "music", "measure", "render", "tracks", "overlay", "edit", "foley", "sfx", "final"]
 
@@ -58,6 +61,23 @@ def file_fp(*paths):
     return out
 
 
+def frame_step(paths):
+    """The frame step of a sequence from its numbering (f_0000, f_0002, ... -> 2): the most common gap, None for
+    fewer than 2 frames. 2026-12-04: the spec's grade.step 2 (the GPU rendered every 2nd frame) was applied to the
+    realism frames too, which the realism pass writes at every frame: RIFE would have doubled those shots' length."""
+    nums = sorted(reelpost.frame_no(os.path.basename(p), i) for i, p in enumerate(paths))
+    gaps = [b - a for a, b in zip(nums, nums[1:]) if b > a]
+    return max(set(gaps), key=gaps.count) if gaps else None
+
+
+def by_step(steps):
+    """{seg: step} -> [(step, [segs])], in segment order within each step."""
+    out = {}
+    for seg, st in steps.items():
+        out.setdefault(st, []).append(seg)
+    return sorted(out.items())
+
+
 def jload(p, default=None):
     try:
         return json.load(open(p))
@@ -72,10 +92,11 @@ class Pipeline:
         S = self.S
         self.frames = os.path.abspath(a.frames_root)
         self.G = S.d.get("grade", {})
-        self.step = a.step or self.G.get("step", 1)
+        self.step = a.step                    # forces every segment; else each one's own (seg_step)
         self.state_path = S.o("pipeline.json")
         os.makedirs(S.out, exist_ok=True)
         self.state = jload(self.state_path, {})
+        self._step_noted = set()
         self.env = S.env()
         self.py = sys.executable
         self.node = os.environ.get("REEL_NODE", "node")
@@ -93,11 +114,30 @@ class Pipeline:
         self.run([self.py, os.path.join(HERE, "reelpost.py"), *args])
 
     def seg_frames(self, seg):
-        return sorted(glob.glob(os.path.join(self.frames, self.S.frames.format(seg=seg))))
+        """The frames the grade will read: the realism pass's when complete (reelpost.pick_frames), else the render's
+        (spec "frames" layout)."""
+        render = sorted(glob.glob(os.path.join(self.frames, self.S.frames.format(seg=seg))))
+        d = reelpost.pick_frames(os.path.join(self.frames, seg))
+        if render and os.path.dirname(render[0]) == os.path.abspath(d):
+            return render
+        used = [os.path.join(d, n) for n in reelpost.frames_in(d)] if os.path.isdir(d) else []
+        return used or render
 
     def seg_fp(self, seg):
         f = self.seg_frames(seg)
-        return [len(f), file_fp(f[0], f[-1]) if f else None, int(max(os.path.getmtime(x) for x in f)) if f else None]
+        return [len(f), file_fp(f[0], f[-1]) if f else None, int(max(os.path.getmtime(x) for x in f)) if f else None,
+                os.path.basename(os.path.dirname(os.path.dirname(f[0]))) if f else None]
+
+    def seg_step(self, seg):
+        """--step when given, else the step the segment's frames are numbered with, else the spec's grade.step."""
+        if self.step:
+            return self.step
+        got = frame_step(self.seg_frames(seg))
+        spec = self.G.get("step", 1)
+        if got and got != spec and seg not in self._step_noted:
+            self._step_noted.add(seg)
+            print(f"  {seg}: frames numbered every {got} (spec grade.step {spec}): step {got}")
+        return got or spec
 
     def sec(self, key):
         return self.S.d.get(key, {})
@@ -144,7 +184,8 @@ class Pipeline:
         """Per segment: its frames, its own grade entry + the shared look/finish, step, size, extra args."""
         g = jload(self.S.o("grade.json"), {}) or {}
         shared = {k: g.get(k) for k in ("look", "finish", "target", "match", "limits")}
-        return {s: fp(self.seg_fp(s), (g.get("shots") or {}).get(s), shared, self.step, self.S.size, self.G.get("render", []))
+        return {s: fp(self.seg_fp(s), (g.get("shots") or {}).get(s), shared, self.seg_step(s), self.S.size,
+                      self.G.get("render", []))
                 for s in self.segs()}
 
     def plan_render(self):
@@ -158,9 +199,10 @@ class Pipeline:
             self.check_frames()
             if not todo:
                 return
-            self.reelpost("render", self.frames, self.S.o("graded"), "--json", self.S.o("grade.json"), "--shots", ",".join(todo),
-                          "--step", str(self.step), "--fps", str(self.S.fps), "--size", "x".join(map(str, self.S.size)),
-                          *self.G.get("render", []))
+            for step, segs in by_step({s: self.seg_step(s) for s in todo}):     # one reelpost call per frame step
+                self.reelpost("render", self.frames, self.S.o("graded"), "--json", self.S.o("grade.json"),
+                              "--shots", ",".join(segs), "--step", str(step), "--fps", str(self.S.fps),
+                              "--size", "x".join(map(str, self.S.size)), *self.G.get("render", []))
             if not self.a.dry_run:
                 self.state["render_segs"] = {**done, **{s: want[s] for s in todo}}
         return (fp(want), outs, act)
@@ -278,7 +320,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("frames_root", help="GPU output: <root>/<seg>/frames/f_####.png (layout = spec 'frames')")
     ap.add_argument("--spec", help="reel.json (default: $REEL_SPEC)")
-    ap.add_argument("--step", type=int, help="frame step of the GPU render (2 = every 2nd frame, RIFE fills in)")
+    ap.add_argument("--step", type=int, help="force the frame step of every segment (default: read from each "
+                    "segment's frame numbering; 2 = every 2nd frame, RIFE fills in)")
     ap.add_argument("--from", dest="from_", choices=STEPS, help="re-run this step and every later one")
     ap.add_argument("--only", type=lambda s: s.split(","), help=f"comma list of steps ({','.join(STEPS)})")
     ap.add_argument("--skip", type=lambda s: s.split(","), help="comma list of steps to leave out")
