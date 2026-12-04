@@ -65,6 +65,27 @@ def merged(base, over):
 
 
 
+def voice_reference(S, ref):
+    """A Chatterbox reference voice -> (wav path, library item or None): a library unit ("voice/narr_bonaparte",
+    "@2" for a version, as scripts/voice_ref.py stores them) or a file path relative to the spec."""
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from worldkit import library
+    if re.match(r"^voice/[\w.-]+(@\d+)?$", ref):
+        try:
+            it = library.get(ref)
+        except KeyError:
+            sys.exit(f"voice.reference: {ref} is not in the asset library (scripts/voice_ref.py fetch ... --name "
+                     f"{ref.split('/')[1].split('@')[0]})")
+        wavs = [f for f in it.get("files", []) if f.lower().endswith((".wav", ".flac", ".mp3"))]
+        if not wavs:
+            sys.exit(f"voice.reference: {ref} has no audio file")
+        return it.path(wavs[0]), it
+    p = S.rel(ref)
+    if not os.path.exists(p):
+        sys.exit(f"voice.reference: {p} not found")
+    return p, None
+
+
 QUESTION_RISE = {"semitones": 5.0, "dur": 0.32}
 _RISE_WARNED = []
 
@@ -263,6 +284,13 @@ class Cut:
         graph = ";".join(chains + [body]) + f";[pre]loudnorm=I={L['I']}:TP={L['TP']}:LRA={L['LRA']},apad,atrim=0:{total}[out]"
         self.run([*inputs, "-filter_complex", graph, "-map", "[out]", "-ar", "48000", S.o("voice_track.wav")])
         cred = [{"sound": "narration", **TTS_CREDITS.get(V["engine"], {"title": V["engine"]}), "voice": V["voice"]}]
+        if V["engine"] == "chatterbox" and V.get("reference"):
+            _, item = voice_reference(S, V["reference"])
+            src = (item or {}).get("source") or {}
+            cred[0]["voice"] = f"cloned from {V['reference']}"
+            cred.append({"sound": "narration voice reference", "title": src.get("title") or V["reference"],
+                         "reader": src.get("reader"), "license": (item or {}).get("licence", "unknown (local file)"),
+                         "source": src.get("url") or V["reference"]})
         if B:
             cred.append({"sound": "breaths", "title": "procedural 'breath'", "license": "generated (CC0)", "source": "post/sfxgen.py"})
         json.dump(cred, open(S.o("credits_voice.json"), "w"), indent=1)
@@ -281,7 +309,7 @@ class Cut:
                          "(CPU works but is slow and needs ~6 GB RAM; best on the GPU machine)")
             # GPU when there is one (the Studio); on a laptop CPU it is slow (~1-2 min of compute per second of speech)
             model = ChatterboxTTS.from_pretrained(device=V.get("device") or ("cuda" if torch.cuda.is_available() else "cpu"))
-            ref = self.S.rel(V.get("reference")) if V.get("reference") else None
+            ref = voice_reference(self.S, V.get("reference"))[0] if V.get("reference") else None
             torch.manual_seed(V.get("seed", 0))
 
             def cb(text, speed, o):

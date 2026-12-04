@@ -8,6 +8,7 @@ import types
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.join(REPO, "post"))
 import reelcut  # noqa: E402
 import sfx  # noqa: E402
@@ -110,3 +111,21 @@ def test_question_rise_is_applied_to_questions_only_and_can_be_off(monkeypatch, 
     assert seen == []
     _kokoro_calls(monkeypatch, tmp_path, "The trick? Wet it.", {"question_rise": {"semitones": 3}})
     assert seen == [{"semitones": 3, "dur": 0.32}]
+
+
+def test_a_chatterbox_reference_can_be_a_library_voice(tmp_path, monkeypatch):
+    import pytest
+    from worldkit import library
+    monkeypatch.setattr(library, "ROOT", str(tmp_path / "lib"))
+    wav = tmp_path / "clip.wav"
+    wav.write_bytes(b"RIFF")
+    library.add("voice", "narr_x", files=[str(wav)], licence="public domain (LibriVox)",
+                source={"reader": "A. Reader", "url": "https://example.org/x.mp3"})
+    S = types.SimpleNamespace(rel=lambda p: str(tmp_path / p))
+    path, item = reelcut.voice_reference(S, "voice/narr_x")
+    assert path.endswith("clip.wav") and os.path.exists(path) and item["source"]["reader"] == "A. Reader"
+    assert reelcut.voice_reference(S, "clip.wav") == (str(wav), None)        # a plain file next to the spec
+    with pytest.raises(SystemExit):
+        reelcut.voice_reference(S, "voice/missing")
+    with pytest.raises(SystemExit):
+        reelcut.voice_reference(S, "nope.wav")
