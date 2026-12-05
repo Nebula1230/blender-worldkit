@@ -1111,7 +1111,9 @@ def conclude(run, st, reason=None):
     """Record the end of a run's machine and its bill (once)."""
     rec = load_runs().get(run, {})
     status = json.loads(st.cat("runs", run, "status.json") or "null")
-    upd = {"ended": rec.get("ended") or (status or {}).get("ended") or _now_iso()}
+    # the machine's own end, else its last heartbeat (a laptop offline for hours then found the machine gone: "now"
+    # billed 3.35 h for a 22-minute run, 2026-12-05), else now
+    upd = {"ended": rec.get("ended") or (status or {}).get("ended") or (status or {}).get("time") or _now_iso()}
     if reason:
         upd["end_reason"] = reason
     upd["bill"] = bill({**rec, **upd}, status)

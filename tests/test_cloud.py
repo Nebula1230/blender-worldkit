@@ -860,3 +860,18 @@ def test_default_budget_is_two_dollars_a_video():
     assert C.DEFAULT_BUDGET == 2.0
     src = open(os.path.join(ROOT, "scripts", "cloud.py")).read()
     assert 'm.get("budget", DEFAULT_BUDGET)' in src
+
+
+def test_conclude_bills_to_the_last_heartbeat_when_the_end_was_not_recorded(monkeypatch):
+    """2026-12-05: the laptop was offline for 3 h; when it found the machine gone, "now" billed 3.35 h for a
+    22-minute run. The last heartbeat is the end when the machine did not record one."""
+    saved = {}
+    rec = {"rented": "2026-12-05T17:06:00Z", "pricing": {"price": 0.4, "disk": 80, "storage_cost": 0.1}}
+    monkeypatch.setattr(C, "load_runs", lambda: {"r": dict(rec)})
+    monkeypatch.setattr(C, "save_run", lambda run, upd: saved.update(upd))
+
+    class St:
+        def cat(self, *a):
+            return json.dumps({"ended": "", "time": "2026-12-05T17:28:05Z"})
+    C.conclude("r", St())
+    assert saved["ended"] == "2026-12-05T17:28:05Z" and saved["bill"]["hours"] < 0.4
