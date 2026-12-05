@@ -18,13 +18,16 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
     import bmesh
     import bpy
     from mathutils import Vector
-    from mathutils.bvhtree import BVHTree
     rnd = random.Random(seed)
     me = obj.data
     bm0 = bmesh.new()
     bm0.from_mesh(me)
     bm0.normal_update()
-    tree = BVHTree.FromBMesh(bm0)
+    from . import groundbvh
+    import numpy as np
+    bm0.verts.index_update()
+    tris = np.array([[lp.vert.index for lp in t] for t in bm0.calc_loop_triangles()], np.int64)
+    tree = groundbvh.tree(np.array([tuple(v.co) for v in bm0.verts], np.float64), tris)
     lo = Vector([min(v.co[i] for v in bm0.verts) for i in range(3)])
     hi = Vector([max(v.co[i] for v in bm0.verts) for i in range(3)])
 
