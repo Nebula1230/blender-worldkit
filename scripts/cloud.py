@@ -72,6 +72,7 @@ DEFAULT_BUDGET = 2.0           # $ per video when neither --budget nor job.json 
 MODEL_CACHE = "model-cache"     # AI model files and realism_bench.json, shared by the machines (cloud_boot.sh)
 DEFAULT_DATA_EXCLUDE = ["hf/**"]
 SYNC_EXCLUDE = ["**/__pycache__/**", "*.blend1", "*.pyc", "*.part"]
+RENT_TRIES = 5            # offers tried in rank order when the chosen one is gone (Vast 410 no_such_ask)
 MODES = {"preview": ["--preview"], "look": ["--look"], "final": [], "probe": ["--probe"], "assets": ["--assets"]}
 DEFAULT_QUERY = "num_gpus=1 verified=true rentable=true reliability>0.99 inet_down>=500 cuda_max_good>=12.6"   # the ai image's PyTorch: a CUDA 12.6 build
 
@@ -983,8 +984,22 @@ def cmd_launch(a):
     if not a.yes and input("   rent it? [y/N] ").strip().lower() not in ("y", "yes"):
         print("not rented (the run's code and spec stay in storage: launch --resume " + run + ")")
         return 1
-    env["WK_PRICE"] = f"{bid or float(best.get('dph_total') or 0):.4f}"      # the email's compute cost line
-    res = vast.create(best["id"], image, a.disk, env_arg(env), boot_cmd(), run, bid)
+    res = None
+    for k, best in enumerate(ranked[:RENT_TRIES]):         # offers vanish between listing and renting (410)
+        if k:
+            bid = round(float(best.get("min_bid") or best.get("dph_total") or 0) * (1 + a.bid_margin), 4) \
+                if a.interruptible else None
+            print(f"== offer gone; rent {best.get('id')} ({best.get('gpu_name')}, "
+                  f"{'bid $%.3f/h' % bid if bid else '$%.3f/h' % float(best.get('dph_total') or 0)}) instead")
+        env["WK_PRICE"] = f"{bid or float(best.get('dph_total') or 0):.4f}"      # the email's compute cost line
+        try:
+            res = vast.create(best["id"], image, a.disk, env_arg(env), boot_cmd(), run, bid)
+            break
+        except (CloudError, SystemExit) as e:
+            if "no_such_ask" not in str(e) and "no longer available" not in str(e):
+                raise
+    if res is None:
+        die(f"the {RENT_TRIES} best offers were all gone: launch again (--resume {run})", 1)
     iid = res.get("new_contract") if isinstance(res, dict) else None
     if not iid:
         die(f"Vast did not create the instance: {res}", 1)
