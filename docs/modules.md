@@ -263,6 +263,12 @@ animation, props and hook targets, with the skinned meshes decimated (vertex gro
 `LOD_TIERS` = full ≥ 220 px, 25 % ≥ 70 px, else 8 % (pixels of a 1920-high frame; never in frame = 8 %).
 `WORLDKIT_AGENT_LOD=0` turns it off. `crowd_field`'s far pools grew to 24 / 8 distinct agents (fewer twins).
 
+**Idle twins (`person(..., frames=(f0, f1), idle=role)`):** a walker whose path does not cover the shot (a crew
+whose sledge starts after 2 s) used to walk in place. With `idle`, the same body in that role (e.g. a braced pull) is
+shown before `f0` (at the path's start) and after `f1` (at its end), the walker only in between (constant
+visibility keys); `hand_anchor` adds a keyed second constraint so hooked ropes stay in the hands of whoever shows.
+No twin when the walk covers the whole shot.
+
 ## garments: parametric clothes for any body, baked sway, cloth materials
 
 ```python

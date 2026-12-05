@@ -833,6 +833,21 @@ def hand_anchor(inst, side, name=None):
     c = e.constraints.new("COPY_TRANSFORMS")
     c.target, c.subtarget = rig, hb
     c.target_space, c.owner_space = "POSE", "LOCAL"
+    twin = bpy.data.objects.get(inst.get("idle_twin", "") or "")
+    if twin is not None and twin.instance_collection is not None:   # person(idle=...): the hand of whoever shows
+        trig = rig_of(twin.instance_collection)
+        if trig is not None and hb in trig.pose.bones:
+            c2 = e.constraints.new("COPY_TRANSFORMS")
+            c2.name = "idle_twin"
+            c2.target, c2.subtarget = trig, hb
+            c2.target_space, c2.owner_space = "POSE", "LOCAL"
+            f0, f1 = inst["idle_frames"]
+            for f, v in ((f0 - 1, 1.0), (f0, 0.0), (f1, 0.0), (f1 + 1, 1.0)):
+                c2.influence = v
+                c2.keyframe_insert("influence", frame=f)
+            for fc in e.animation_data.action.fcurves:
+                for kp in fc.keyframe_points:
+                    kp.interpolation = "CONSTANT"
     return e, off
 
 
@@ -1814,7 +1829,7 @@ def _clear_lane(loc, vel, f0, f1, facing, tries=(0.0, 0.5, -0.5, 1.0, -1.0, 1.5,
 
 
 def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=None, body=None, head=None,
-           cast=None, look_at=None, speed=None, travel=True, ground=None, ground_step=6):
+           cast=None, look_at=None, speed=None, travel=True, ground=None, ground_step=6, idle=None):
     """An animated person of `role`, facing like people poses (0 = +Y). Walkers move forward over `frames`
     (default: the whole library span); rope roles turn by their table "yaw".
     cast: a name in the cast table (pinned body and head; cast bodies are kept out of every other pick);
@@ -1824,8 +1839,12 @@ def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=
     parent carries the instance (a sledge crew): no own motion, the clip is only matched to `speed`.
     ground: callable(x, y) -> z | None, or ground objects (worldkit.locomotion.ground_z): the person stands on it
     (world z, no parent) and a walker follows it along its path (keyed every `ground_step` frames), instead of
-    keeping the height of `loc` over slopes and steps."""
+    keeping the height of `loc` over slopes and steps.
+    idle: a role the same person plays outside `frames` (a crew braced on its ropes before the sledge moves, a
+    walker standing after arriving) instead of walking in place: a second instance of that role with the same body,
+    shown before frames[0] and after frames[1] (constant visibility keys; at the start and end of the path)."""
     role = CONFIG["aliases"].get(role, role)
+    loc_in = loc
     if cast is not None:
         c = CONFIG["cast"][cast]
         body = c.get("body", body)
@@ -1872,7 +1891,54 @@ def person(role, loc, facing, seed=0, scale=1.0, parent=None, frames=None, pool=
         for fc in (e.animation_data.action.fcurves if e.animation_data and e.animation_data.action else []):
             for kp in fc.keyframe_points:
                 kp.interpolation = "LINEAR"
+    if idle and frames and col.get("walk_speed"):
+        _idle_twin(e, col, role, idle, loc_in, facing, seed, scale, parent, frames)
     return e
+
+
+def _show_between(ob, f0, f1, inside=True):
+    """Key `ob` visible only inside [f0, f1] (inside=True) or only outside it (CONSTANT keys: no fade)."""
+    for f, vis in ((f0 - 1, not inside), (f0, inside), (f1, inside), (f1 + 1, not inside)):
+        ob.hide_render = ob.hide_viewport = not vis
+        ob.keyframe_insert("hide_render", frame=f)
+        ob.keyframe_insert("hide_viewport", frame=f)
+    for fc in ob.animation_data.action.fcurves:
+        if fc.data_path in ("hide_render", "hide_viewport"):
+            for kp in fc.keyframe_points:
+                kp.interpolation = "CONSTANT"
+
+
+def _idle_twin(walker, col, role, idle, loc, facing, seed, scale, parent, frames):
+    """person(idle=...): the same body in role `idle`, shown outside the walking frames, at the path's start before
+    them and at its end after them; the walker is shown only while it walks."""
+    idle = CONFIG["aliases"].get(idle, idle)
+    sc = bpy.context.scene
+    if frames[0] <= sc.frame_start and frames[1] >= sc.frame_end:   # walks the whole shot: no twin to evaluate
+        return None
+    if idle not in LIB:
+        log(f"idle role {idle} not in the library: {role} walks in place outside its frames")
+        return None
+    try:
+        icol = pick(idle, seed, loc, parent, None, body=col.get("body"))
+    except KeyError:
+        log(f"idle role {idle} has no body {col.get('body')}: {role} walks in place outside its frames")
+        return None
+    f0, f1 = frames
+    ie = _instance(icol, walker.location.copy(), facing + CONFIG["roles"].get(idle, {}).get("yaw", math.pi), scale,
+                   parent)
+    fc = walker.animation_data.action.fcurves if walker.animation_data and walker.animation_data.action else []
+    for f in (f0 - 1, f1 + 1):                          # where the walker is when the idle twin shows
+        ie.location = Vector([next((c.evaluate(min(max(f, f0), f1)) for c in fc if c.data_path == "location"
+                                    and c.array_index == i), walker.location[i]) for i in range(3)])
+        ie.keyframe_insert("location", frame=f)
+    for c in ie.animation_data.action.fcurves:
+        for kp in c.keyframe_points:
+            kp.interpolation = "CONSTANT"
+    _show_between(walker, f0, f1, inside=True)
+    _show_between(ie, f0, f1, inside=False)
+    ie["idle_of"] = walker.name
+    walker["idle_twin"], walker["idle_frames"] = ie.name, [f0, f1]   # hand_anchor: hooked ropes follow the twin
+    return ie
 
 
 _STATIC = {}

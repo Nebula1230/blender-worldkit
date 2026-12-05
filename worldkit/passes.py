@@ -625,6 +625,18 @@ POSE_JOINTS = {2: "RightArm", 3: "RightForeArm", 4: "RightHand", 5: "LeftArm", 6
 POSE_MIN_PX = 40.0          # people smaller than this (px of a 1920-high frame) get no skeleton
 
 
+def _hidden_at(ob, f):
+    """hide_render of `ob` (or a parent) at frame f, keyed or not."""
+    from . import track
+    while ob is not None:
+        fcs = track.fcurves(ob)
+        fc = fcs.find("hide_render") if fcs is not None else None
+        if (fc.evaluate(f) > 0.5) if fc is not None else ob.hide_render:
+            return True
+        ob = ob.parent
+    return False
+
+
 def _bone(rig, name):
     for n in (name, "mixamorig:" + name):
         if n in rig.data.bones:
@@ -669,7 +681,7 @@ def write_pose(pass_dir, scene=None, min_px=POSE_MIN_PX, frames=None):
     insts = []
     for o in sc.objects:
         col = o.instance_collection if o.instance_type == "COLLECTION" else None
-        if col is None or o.hide_render:
+        if col is None:
             continue
         rig = next((x for x in col.all_objects if x.type == "ARMATURE"), None)
         if rig is not None and _bone(rig, "Head") and _bone(rig, "LeftArm"):
@@ -689,6 +701,8 @@ def write_pose(pass_dir, scene=None, min_px=POSE_MIN_PX, frames=None):
     for f in frames:
         people = []
         for e, col, rig in insts:
+            if _hidden_at(e, f):                          # keyed visibility (agents.person idle twins)
+                continue
             E = track.matrix_at(e, f) @ Matrix.Translation(-col.instance_offset) @ rig.matrix_world
             feet = E.translation
             a, b = track.project(sc, cam, f, feet), track.project(sc, cam, f, E @ Vector((0.0, 0.0, 1.75)))

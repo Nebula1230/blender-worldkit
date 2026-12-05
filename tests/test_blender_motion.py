@@ -212,3 +212,43 @@ def test_pose_pass_matches_the_evaluated_rig(tmp_path):
     assert res["counts"] == [1, 1, 1]                                 # the far walker is too small
     assert res["err_px"] < 3.0, res
     assert res["neck_above_hip"] and res["nose_above_neck"]
+
+
+def test_idle_twin_instead_of_walking_in_place(tmp_path):
+    """Shot D (audit 2026-12-05): a crew whose sledge starts after 2 s walked in place for 60 frames. person(idle=)
+    shows the same body in an idle role outside the walking frames, and hooked rope hands follow whoever shows."""
+    if not os.path.exists(os.path.join(CMU, "18_08.bvh")):
+        pytest.skip("CMU clips not here")
+    res = run_blender(tmp_path, f"""
+        from worldkit import agents as AG
+        BODY = dict(age=0.46, muscle=0.85, weight=0.40, height=0.45, proportions=0.70)
+        roles = {{"walk": dict(clip="07_01", walker=True, phases=1), "stand": dict(clip="18_08", phases=1)}}
+        try:
+            lib = AG.load_or_build(roles, [BODY], costume=None, cache={str(tmp_path)!r}, version="t", frames=80,
+                                   clips=[{CMU!r}], mocap_cache={str(tmp_path / "mc")!r})
+        except Exception as e:
+            RESULT = {{"skip": f"{{type(e).__name__}}: {{e}}"}}
+        else:
+            sc = bpy.context.scene
+            grp = bpy.data.objects.new("crew", None); sc.collection.objects.link(grp)
+            w = AG.person("walk", (0, 0, 0), 0.0, seed=3, parent=grp, travel=False, frames=(20, 50), idle="stand")
+            tw = bpy.data.objects[w["idle_twin"]]
+            anchor, _ = AG.hand_anchor(w, "Right")
+            out = {{"same_body": w.instance_collection["body"] == tw.instance_collection["body"], "vis": [], "hand": []}}
+            wr, tr = AG.rig_of(w.instance_collection), AG.rig_of(tw.instance_collection)
+            for f in (10, 35, 60):
+                sc.frame_set(f)
+                dg = bpy.context.evaluated_depsgraph_get()
+                out["vis"].append([w.hide_render, tw.hide_render])
+                a = anchor.evaluated_get(dg).matrix_world.translation
+                rig = tr if f != 35 else wr
+                pb = rig.evaluated_get(dg).pose.bones[anchor.constraints[0].subtarget]
+                hand = w.matrix_world @ (pb.matrix.translation)
+                out["hand"].append((a - hand).length)
+            RESULT = out
+    """)
+    if "skip" in res:
+        pytest.skip(res["skip"])
+    assert res["same_body"]
+    assert res["vis"] == [[True, False], [False, True], [True, False]]      # (walker hidden, twin hidden)
+    assert max(res["hand"]) < 0.01, res["hand"]                           # the rope hand is on the visible person
