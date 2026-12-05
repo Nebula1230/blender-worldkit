@@ -850,6 +850,7 @@ def apply_lod(scene=None, px=LOD_PX, samples=6):
 
 # ------------------------------------------------------------------ review sheet (renders: GPU machine)
 VIEWS = ((35, 15), (125, 15), (215, 15), (305, 15), (35, 55))     # azimuth, elevation (deg); + one close-up
+EACH_MIN, EACH_MAX = 8, 24       # an asset of >= 8 separate pieces (a prop library): one view per piece, at most 24
 
 
 def studio(scene=None):
@@ -924,6 +925,27 @@ def render_views(name, out_dir, res=720, samples=64, dry=False):
     lo, hi = bounds(col)
     os.makedirs(os.path.join(out_dir, name), exist_ok=True)
     paths = []
+    roots = [o for o in col.objects if o.parent is None and (o.type == "MESH" or o.children)]
+    if len(roots) >= EACH_MIN:                    # a library of pieces: one framed view per piece
+        from mathutils import Vector
+        for k, ob in enumerate(sorted(roots, key=lambda o: o.name)[:EACH_MAX]):
+            show = {ob} | set(ob.children_recursive)
+            for o in col.objects:
+                o.hide_render = o not in show and o.parent is None
+            pts = [x.matrix_world @ Vector(c) for x in show if x.type == "MESH" for c in x.bound_box]
+            if not pts:
+                continue
+            plo = Vector(map(min, *pts)) if len(pts) > 1 else pts[0]
+            phi = Vector(map(max, *pts)) if len(pts) > 1 else pts[0]
+            frame_view(sc, cam, plo, phi, 35, 20)
+            p = os.path.join(out_dir, name, f"view_{k:02d}.png")
+            paths.append(p)
+            if not dry:
+                r.filepath = p
+                bpy.ops.render.render(write_still=True)
+        for o in col.objects:
+            o.hide_render = False
+        return paths
     for k, (az, el) in enumerate(list(VIEWS) + [(35, 20)]):
         frame_view(sc, cam, lo, hi, az, el, closeup=k == len(VIEWS))
         p = os.path.join(out_dir, name, f"view_{k}.png")

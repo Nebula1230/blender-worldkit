@@ -239,6 +239,13 @@ def measured(archive):
             r["noise_rung"] = max(rungs)
         if r:
             out[sid] = r
+    if man.get("mode") == "assets" and not dry and os.path.exists(os.path.join(run_dir, "views.json")):
+        try:                                      # the asset review sheet, labelled here (the render image has no
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # font for its labels)
+            import assets as _assets
+            print(f"SHEET {_assets.contact(run_dir)}", flush=True)
+        except Exception as e:                    # noqa: BLE001
+            print(f"asset sheet not redone ({type(e).__name__}: {e}): scripts/assets.py contact {run_dir}", flush=True)
     return out, man
 
 

@@ -4,6 +4,7 @@
     python3 scripts/assets.py check  ASSETS_SRC                       # the list: plug-ins, params, roles, sizes
     python3 scripts/assets.py build  ASSETS_SRC OUT [--only a,b]      # model, deepen, QA, store (Blender, CPU)
     python3 scripts/assets.py sheet  OUT [--only a,b] [--dry]          # review views (GPU) + OUT/ASSET_SHEET.png
+    python3 scripts/assets.py contact OUT                             # redo ASSET_SHEET.png from the rendered views
     python3 scripts/assets.py status --job job.json                   # approved / latest / verdict per asset
     python3 scripts/assets.py approve --job job.json a,b | --all-ok    # pin them in <project>/assets.lock.json
 
@@ -76,14 +77,26 @@ def contact(out, views=None):
     """OUT/ASSET_SHEET.png: one row per asset (its review views), labelled with the verdict and size."""
     import reelpost
     views = views or json.load(open(os.path.join(out, "views.json")))
+    # paths written on the GPU machine: found again under this OUT folder (the sheet can be redone anywhere)
+    views = {n: [p if os.path.exists(p) else os.path.join(out, "views", n, os.path.basename(p)) for p in ps]
+             for n, ps in views.items()}
     rep = json.load(open(os.path.join(out, "assets.json")))
     cells, texts = [], []
-    cols = max((len(v) for v in views.values()), default=1)
-    for r, (name, paths) in enumerate(views.items()):
+    cols = 6                                            # rows of six; a library of pieces wraps over several rows
+    row = 0
+    for name, paths in views.items():
         q = rep[name]["qa"]
-        texts.append((r, 0, f"{name}: {q['verdict']}, {q.get('tris', 0):,} tris, {q.get('dims')} m"))
-        for k in range(cols):
-            cells.append(paths[k] if k < len(paths) and os.path.exists(paths[k]) else paths[0])
+        texts.append((row, 0, f"{name}: {q['verdict']}, {q.get('tris', 0):,} tris, {q.get('dims')} m"))
+        n = max(1, (len(paths) + cols - 1) // cols) * cols
+        for k in range(n):
+            cells.append(paths[k] if k < len(paths) else None)
+        row += n // cols
+    blank = os.path.join(out, "views", "_blank.png")
+    if any(c is None for c in cells):
+        first = next(c for c in cells if c)
+        subprocess.run([reelpost.FFMPEG, "-v", "error", "-y", "-i", first, "-vf", "geq=r=24:g=24:b=24",
+                        "-frames:v", "1", blank], check=True)
+        cells = [c or blank for c in cells]
     if not cells or not all(os.path.exists(c) for c in cells):
         print("contact sheet skipped: views not rendered", flush=True)
         return None
@@ -150,6 +163,9 @@ def main(argv=None):
         if rc == 0 and "--dry" not in rest:
             print("SHEET", contact(out), flush=True)
         return rc
+    if cmd == "contact":                                    # redo OUT/ASSET_SHEET.png from rendered views
+        print("SHEET", contact(os.path.abspath(rest[0])))
+        return 0
     if cmd == "status":
         return cmd_status(opt("--job"))
     if cmd == "approve":
