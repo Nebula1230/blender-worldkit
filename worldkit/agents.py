@@ -87,6 +87,7 @@ few people placed (the no-twins rule). POOL caps the distinct agents used per ro
     to_library("egypt_v6"); assemble("crowd_role/egypt_v6_mason", register_as="mason")   asset-library units
 """
 import importlib
+import json
 import math
 import os
 import random
@@ -1982,12 +1983,14 @@ def drop_to_ground(ground, people=None, roots=(), scene=None):
     return n
 
 
-def crowd_field(area, density, roles, camera=None, lod=((40.0, None), (150.0, 8), (1e9, 2)), seed=0, avoid=(),
+def crowd_field(area, density, roles, camera=None, lod=((40.0, None), (150.0, 24), (1e9, 8)), seed=0, avoid=(),
                 z=0.0, facing=None, frames=None, unit=None, parent=None, speed=None, solids=None, ground=None):
     """Fill rectangle `area` (x0, x1, y0, y1) with people (or `unit`s) at `density` per m², GPU-friendly at any
     count: each distinct agent costs one deformed mesh per frame and every instance of it is free, so the tier a
     point falls in (its distance to the camera path, `lod` = [(max distance m, agents per role: None = all)])
-    caps how many distinct agents serve it. Near the camera: the whole library (no twins); far: a few agents.
+    caps how many distinct agents serve it. Near the camera: the whole library (no twins); far: fewer agents
+    (24 / 8: since apply_lod skins far people on decimated meshes, a far agent costs ~8 % of a near one, so the
+    pools that made 61 porters out of 5 agents grew 3-4x).
     roles: {role: weight}. camera: camera object (path sampled over `frames`), (x, y), or [(x, y)].
     avoid: footprints() boxes. solids="auto": also keep out of every solid of the scene (solid_boxes(): blocks,
     sledges, houses, cargo), or a list of boxes. ground: callable / objects: people stand on it (terrain relief)
@@ -2463,3 +2466,128 @@ def assemble(ref, register_as=None):
         register(register_as, [c for c in cols if c.get("look") is None], it["params"].get("yaw", math.pi))
         LOOKS[register_as] = [c for c in cols if c.get("look") is not None]
     return cols
+
+
+# ---------------------------------------------------------------- level of detail (GPU scene sync)
+# Every distinct agent re-skins its meshes each frame and Cycles re-syncs them: scene sync grew ~2.4 s per million
+# deforming vertices (pyramid, 2026-12-04: shot E, 494 agents x 17.2k vertices = 23.7 s a frame for 0.9 s of GPU).
+# People small on screen skin a decimated copy instead: same rig, same animation, same props, a fraction of the
+# vertices. Tiers by the largest on-screen height over the shot (pixels of a 1920-high frame).
+LOD_TIERS = ((220.0, None), (70.0, 0.25), (0.0, 0.08))   # (min height px, decimate ratio: None = full)
+LOD_SAMPLES = 6                                          # frames sampled across the shot
+LOD_MIN_VERTS = 400                                      # smaller skinned parts (props, eyes) stay as they are
+PERSON_H = 1.75
+
+
+def _lod_mesh(me, ratio):
+    """A decimated copy of skinned mesh data (vertex groups, UVs, materials kept), shared by every agent of it."""
+    name = f"{me.name}~lod{int(round(ratio * 100))}"
+    got = bpy.data.meshes.get(name)
+    if got is not None:
+        return got
+    tmp = bpy.data.objects.new("_wk_lod_tmp", me)
+    bpy.context.scene.collection.objects.link(tmp)
+    try:
+        mod = tmp.modifiers.new("lod", "DECIMATE")
+        mod.ratio = ratio
+        dg = bpy.context.evaluated_depsgraph_get()
+        new = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+    finally:
+        bpy.data.objects.remove(tmp, do_unlink=True)
+    new.name = name
+    return new
+
+
+def lod_collection(col, ratio):
+    """The agent `col` with its skinned meshes decimated to `ratio` (cached per collection and ratio). The rig,
+    props and hook targets are the same objects (linked into both collections), so hooks, ropes and props follow."""
+    name = f"{col.name}~L{int(round(ratio * 100))}"
+    got = bpy.data.collections.get(name)
+    if got is not None:
+        return got
+    new = bpy.data.collections.new(name)
+    for k in col.keys():
+        new[k] = col[k]
+    new["lod"] = ratio
+    new["lod_of"] = col.name
+    new.instance_offset = col.instance_offset
+    for ob in col.objects:
+        skinned = ob.type == "MESH" and any(m.type == "ARMATURE" for m in ob.modifiers)
+        if skinned and len(ob.data.vertices) > LOD_MIN_VERTS:
+            lo = ob.copy()
+            lo.data = _lod_mesh(ob.data, ratio)
+            lo.name = f"{ob.name}~L{int(round(ratio * 100))}"
+            new.objects.link(lo)
+        else:
+            new.objects.link(ob)
+    for ch in col.children:
+        new.children.link(ch)
+    return new
+
+
+def screen_heights(scene, instances, camera=None, samples=LOD_SAMPLES):
+    """{instance name: largest on-screen height (px of a 1920-high frame) over `samples` frames of the shot},
+    0 when never in frame (10 % margin)."""
+    from bpy_extras.object_utils import world_to_camera_view
+    cam = camera or scene.camera
+    out = {e.name: 0.0 for e in instances}
+    if cam is None or not instances:
+        return out
+    f0, f1 = scene.frame_start, scene.frame_end
+    n = max(1, samples)
+    frames = sorted({int(round(f0 + (f1 - f0) * k / max(1, n - 1))) for k in range(n)})
+    keep = scene.frame_current
+    for f in frames:
+        scene.frame_set(f)
+        for e in instances:
+            M = e.matrix_world
+            feet = M.translation
+            head = M @ Vector((0.0, 0.0, PERSON_H))
+            a, b = world_to_camera_view(scene, cam, feet), world_to_camera_view(scene, cam, head)
+            if a.z <= 0 and b.z <= 0:
+                continue
+            if not any(-0.1 <= p.x <= 1.1 and -0.1 <= p.y <= 1.1 and p.z > 0 for p in (a, b)):
+                continue
+            h = abs(b.y - a.y) * 1920.0
+            if h > out[e.name]:
+                out[e.name] = h
+    scene.frame_set(keep)
+    return out
+
+
+def apply_lod(scene=None, camera=None, tiers=LOD_TIERS, samples=LOD_SAMPLES, log_=None):
+    """Swap every agent instance (instance empties showing a library collection) to the level of detail its
+    largest on-screen height asks for (tiers: [(min px, ratio)], first match). WORLDKIT_AGENT_LOD=0 skips it.
+    Returns {"instances", "per_tier": [counts], "verts_before", "verts_after"} (deforming vertices of the
+    distinct collections shown)."""
+    say = log_ or log
+    sc = scene or bpy.context.scene
+    if os.environ.get("WORLDKIT_AGENT_LOD", "1") == "0":
+        return {}
+    insts = [o for o in sc.objects if o.instance_type == "COLLECTION" and o.instance_collection is not None
+             and o.instance_collection.get("kind") is not None and o.instance_collection.get("lod") is None]
+    if not insts:
+        return {}
+    hs = screen_heights(sc, insts, camera, samples)
+
+    def deform_verts(cols):
+        return sum(len(o.data.vertices) for c in cols for o in c.objects
+                   if o.type == "MESH" and any(m.type == "ARMATURE" for m in o.modifiers))
+
+    before = {e.instance_collection for e in insts}
+    per = [0] * len(tiers)
+    for e in insts:
+        h = hs.get(e.name, 0.0)
+        t = next((i for i, (px, _) in enumerate(tiers) if h >= px), len(tiers) - 1)
+        per[t] += 1
+        ratio = tiers[t][1]
+        if ratio is not None:
+            e.instance_collection = lod_collection(e.instance_collection, ratio)
+            e["lod_px"] = round(h, 1)
+    after = {e.instance_collection for e in insts}
+    rep = {"instances": len(insts), "per_tier": per, "verts_before": deform_verts(before),
+           "verts_after": deform_verts(after)}
+    say(f"LOD: {len(insts)} people by on-screen height {[t[0] for t in tiers]} px -> {per}; deforming vertices "
+        f"{rep['verts_before'] / 1e6:.2f} M -> {rep['verts_after'] / 1e6:.2f} M")
+    sc["wk_agent_lod"] = json.dumps(rep)
+    return rep

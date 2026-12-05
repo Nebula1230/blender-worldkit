@@ -104,3 +104,58 @@ def test_library_loops_are_seamless_and_feet_planted(tmp_path):
         assert r["seam"]["root"][0] <= max(0.02, 1.5 * r["seam"]["root"][1]), (k, r["seam"])
         if r["slide"]:
             assert r["slide"]["max"] <= 0.03, (k, r["slide"])
+
+
+def test_lod_people_follow_the_rig_with_fewer_vertices(tmp_path):
+    """GPU scene sync grows with deforming vertices: people small on screen skin a decimated copy (same rig)."""
+    if not os.path.exists(os.path.join(CMU, "07_01.bvh")):
+        pytest.skip("CMU clips not here")
+    res = run_blender(tmp_path, f"""
+        import math
+        from mathutils import Vector
+        from worldkit import agents as AG
+        BODY = dict(age=0.46, muscle=0.85, weight=0.40, height=0.45, proportions=0.70)
+        try:
+            lib = AG.build({{"walk": dict(clip="07_01", walker=True, phases=1)}}, [BODY], costume=None, frames=60,
+                           clips=[{CMU!r}], mocap_cache={str(tmp_path / "mc")!r})
+        except Exception as e:
+            RESULT = {{"skip": f"{{type(e).__name__}}: {{e}}"}}
+        else:
+            sc = bpy.context.scene
+            sc.frame_start, sc.frame_end = 1, 40
+            sc.render.resolution_x, sc.render.resolution_y = 1080, 1920
+            cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
+            sc.collection.objects.link(cam); sc.camera = cam
+            cam.location = (0, -6, 1.6); cam.rotation_euler = (math.radians(90), 0, 0)
+            col = lib["walk"][0]
+            insts = [AG._instance(col, (0, d, 0), 0.0) for d in (0.0, 24.0, 80.0, 400.0)]   # 6, 30, 86, 406 m from the camera
+            insts.append(AG._instance(col, (60, -20, 0), 0.0))                   # behind the camera
+            rep = AG.apply_lod(sc)
+            def body(c):
+                return next(o for o in c.objects if o.type == "MESH" and any(m.type == "ARMATURE" for m in o.modifiers)
+                            and len(o.data.vertices) > 0 and "high" not in o.name)
+            full, far = insts[0].instance_collection, insts[3].instance_collection
+            out = {{"cols": [e.instance_collection.name for e in insts], "rep": rep, "ext": []}}
+            sc.collection.children.link(full); sc.collection.children.link(far)
+            for f in (10, 20):
+                sc.frame_set(f)
+                dg = bpy.context.evaluated_depsgraph_get()
+                ext = []
+                for c in (full, far):
+                    ob = body(c).evaluated_get(dg)
+                    zs = [v.co.z for v in ob.data.vertices]; ys = [v.co.y for v in ob.data.vertices]
+                    ext.append([min(zs), max(zs), min(ys), max(ys)])
+                out["ext"].append(ext)
+            out["verts"] = [len(body(full).data.vertices), len(body(far).data.vertices)]
+            RESULT = out
+    """)
+    if "skip" in res:
+        pytest.skip(res["skip"])
+    cols = res["cols"]
+    assert "~L" not in cols[0] and cols[1].endswith("~L25") and cols[2].endswith("~L8") and cols[3].endswith("~L8")
+    assert cols[4].endswith("~L8")                                                  # never in frame
+    assert res["rep"]["verts_after"] < res["rep"]["verts_before"] + 0.4 * res["rep"]["verts_before"]
+    assert res["verts"][1] < 0.15 * res["verts"][0]
+    for full, far in res["ext"]:                                     # the decimated body moves with the rig
+        assert all(abs(a - b) < 0.06 for a, b in zip(full, far)), (full, far)
+    assert res["ext"][0][0] != res["ext"][1][0]                       # and it does move between the two frames

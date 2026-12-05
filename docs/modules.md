@@ -255,6 +255,14 @@ pts += AG.rope_points(hauler, along=d); ...; AG.hook_rope(rope)  # a rope held i
 - **Hand props:** every hand mode tags its prop (`hand_tag`: `wk_hand_prop`, `wk_hand_bone`, `wk_palm`, `wk_grip`) with the grip the costume's `prop_grip(kind, length)` hook gives (z0, z1, radius along the prop's Z; else the mesh's extent), and `peopleqa` checks the palm stays on it. The `staff` mode plants the staff: its foot fixed on the ground beside the hand (`garments.staff_plan`: under the mean palm, 10 cm out, 6 cm ahead; length = the farthest palm + `STAFF_TOP`), its axis aimed at a palm target on the hand bone every frame, so the hand slides along it instead of carrying a pole through the forearm; a listed hand that gestures (lean > `STAFF_LEAN`, 25°) hands it to the calmer hand (`hand="auto"` always picks the calmer one), whose fingers close on it. Library units keep the props' parents (the staff's foot empty), constraints and tags (`to_library` / `assemble`).
 - **Role tags:** `gesture=True` (cheering, waving) or `overhead=True` (maul swings) mark roles whose arms go overhead by design; rope roles are tagged `rope`. At the end of every library build `peopleqa.role_issues` logs working roles whose clip waves, T-poses or stretches the spine (`STATS["pose_issues"]`).
 
+
+**Level of detail (`apply_lod`, GPU builds):** scene sync grows ~2.4 s per million deforming vertices (shot E of the
+pyramid: 494 agents × 17.2k = 23.7 s a frame for 0.9 s of GPU). After the shot is built, `render.py` sizes every
+agent instance on screen at `LOD_SAMPLES` = 6 frames and swaps it to `lod_collection(col, ratio)`: the same rig,
+animation, props and hook targets, with the skinned meshes decimated (vertex groups kept, shared per body).
+`LOD_TIERS` = full ≥ 220 px, 25 % ≥ 70 px, else 8 % (pixels of a 1920-high frame; never in frame = 8 %).
+`WORLDKIT_AGENT_LOD=0` turns it off. `crowd_field`'s far pools grew to 24 / 8 distinct agents (fewer twins).
+
 ## garments: parametric clothes for any body, baked sway, cloth materials
 
 ```python

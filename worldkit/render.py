@@ -477,6 +477,11 @@ def build(scene_path, out, quality, args):
     sc = step("scene", mod.build, quality, args)
     if sc is None:
         sc = bpy.context.scene
+    if quality.startswith("gpu") and "worldkit.agents" in sys.modules:
+        try:                                      # people small on screen skin decimated meshes (scene sync)
+            step("lod", sys.modules["worldkit.agents"].apply_lod, sc)
+        except Exception as e:                    # noqa: BLE001
+            print(f"[render] agent LOD skipped ({type(e).__name__}: {e})", flush=True)
     if quality.startswith("gpu") and os.environ.get("WORLDKIT_FREEZE", "1") != "0":
         from worldkit import gpu                  # no per-frame CPU work that would leave the GPU idle
         step("freeze", gpu.freeze_for_gpu, sc)
