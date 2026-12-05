@@ -66,6 +66,7 @@ def _static_group(src):
     if ng:
         return ng
     ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    ng["wk_static_instancer"] = True                     # fixed points + one source: never changes over time
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
     ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
     N, L = ng.nodes, ng.links
@@ -93,6 +94,124 @@ def _static_group(src):
     return ng
 
 
+# modifiers that change a mesh over time by themselves, and those that follow another object (deforming only when
+# that object moves or deforms); everything else (bevel, solidify, array, weld, ...) is static on a static input
+TIME_MODIFIERS = {"CLOTH", "SOFT_BODY", "OCEAN", "WAVE", "DYNAMIC_PAINT", "FLUID", "EXPLODE", "PARTICLE_SYSTEM",
+                  "MESH_CACHE", "MESH_SEQUENCE_CACHE", "COLLISION"}
+LINKED_MODIFIERS = {"ARMATURE": "object", "HOOK": "object", "LATTICE": "object", "CURVE": "object",
+                    "MESH_DEFORM": "object", "SURFACE_DEFORM": "target", "SHRINKWRAP": "target", "CAST": "object",
+                    "SIMPLE_DEFORM": "origin", "WARP": "object_from", "DISPLACE": "texture_coords_object",
+                    "UV_WARP": "object_from", "VERTEX_WEIGHT_PROXIMITY": "target", "DATA_TRANSFER": "object"}
+# geometry-node inputs that make a tree's output change with time or the camera
+TIME_NODES = {"GeometryNodeInputSceneTime", "GeometryNodeSimulationInput", "GeometryNodeSimulationOutput",
+              "GeometryNodeInputActiveCamera", "GeometryNodeObjectInfo", "GeometryNodeSelfObject",
+              "GeometryNodeCollectionInfo", "GeometryNodeBake"}
+
+
+def _tree_is_timed(ng, seen=None):
+    seen = seen if seen is not None else set()
+    if ng is None or ng.name in seen:
+        return False
+    seen.add(ng.name)
+    if ng.get("wk_static_instancer"):                       # our fixed instancer (freeze_for_gpu): static by design
+        return False
+    for n in ng.nodes:
+        if n.bl_idname in ("GeometryNodeObjectInfo", "GeometryNodeCollectionInfo"):
+            key = "Object" if n.bl_idname == "GeometryNodeObjectInfo" else "Collection"
+            sock = n.inputs.get(key)
+            ref = sock.default_value if sock is not None and not sock.is_linked else None
+            if ref is None:                                  # set from the modifier or a link: unknown
+                return True
+            obs = [ref] if key == "Object" else list(ref.all_objects)
+            if any(moves(o) for o in obs):
+                return True
+            continue
+        if n.bl_idname in TIME_NODES:
+            return True
+        if getattr(n, "node_tree", None) is not None and _tree_is_timed(n.node_tree, seen):
+            return True
+    return False
+
+
+def _animated(idb, prefixes=None):
+    ad = getattr(idb, "animation_data", None)
+    if ad is None:
+        return False
+    if ad.drivers:
+        return True
+    act = ad.action
+    if act is None:
+        return bool(ad.nla_tracks)
+    paths = [fc.data_path for fc in act.fcurves]
+    return any(p.startswith(prefixes) for p in paths) if prefixes else bool(paths)
+
+
+def moves(ob, seen=None):
+    """Does this object move or deform during the shot (transform keys, a parent or constraint target that moves,
+    or deformation)? Conservative: unknown -> True."""
+    seen = seen if seen is not None else set()
+    if ob is None or ob.name in seen:
+        return False
+    seen.add(ob.name)
+    if _animated(ob) or ob.constraints:
+        return True
+    return moves(ob.parent, seen) or deforms_over_time(ob, seen)
+
+
+def deforms_over_time(ob, seen=None):
+    """Does this object's geometry change during the shot? Armature/hook/lattice... deformers whose driver moves,
+    time-dependent modifiers (cloth, wave, caches), animated shape keys, animated or driven modifier/data settings,
+    geometry nodes reading time, the camera or other objects. Conservative: unknown -> True."""
+    seen = seen if seen is not None else set()
+    if ob.type not in ("MESH", "CURVE", "CURVES", "SURFACE", "FONT", "POINTCLOUD", "META"):
+        return False
+    if ob.type == "META":
+        return True
+    data = ob.data
+    sk = getattr(data, "shape_keys", None)
+    if sk is not None and _animated(sk):
+        return True
+    if data is not None and _animated(data):
+        return True
+    if _animated(ob, ("modifiers", "data")):
+        return True
+    for m in getattr(ob, "modifiers", []):
+        if not (m.show_render):
+            continue
+        if m.type in TIME_MODIFIERS:
+            return True
+        if m.type in LINKED_MODIFIERS:
+            tgt = getattr(m, LINKED_MODIFIERS[m.type], None)
+            if m.type == "ARMATURE" and tgt is not None:
+                return True                                  # a rig: its pose is keyed or driven (agents, heroes)
+            if tgt is not None and tgt.name not in seen and moves(tgt, set(seen)):
+                return True
+            if m.type == "DISPLACE" and getattr(m, "texture", None) is not None and _animated(m.texture):
+                return True
+        if m.type == "NODES" and _tree_is_timed(m.node_group):
+            return True
+    return False
+
+
+def static_deform_off(scene, objects=None):
+    """Cycles motion blur samples every object with deformation blur on (the default) at the shutter's open and
+    close times and rebuilds its BVH every frame, static or not: on the pyramid's shot E, 2,925 geometries a frame,
+    half of them static houses, terrain tiles and frozen scatter. Turn deformation blur off where the geometry
+    cannot change (transform blur stays). Returns (turned off, kept)."""
+    import bpy
+    off = kept = 0
+    for ob in (objects if objects is not None else bpy.data.objects):
+        cy = getattr(ob, "cycles", None)
+        if cy is None or not hasattr(cy, "use_deform_motion"):
+            continue
+        if deforms_over_time(ob):
+            kept += 1
+        elif cy.use_deform_motion:
+            cy.use_deform_motion = False
+            off += 1
+    return off, kept
+
+
 def freeze_for_gpu(scene, max_adaptive_extent=400.0):
     """Remove the per-frame CPU work that leaves the GPU idle between frames (measured on the pyramid
     preview, Tesla T4: the GPU sampled ~3 s of a 12-22 s frame).
@@ -101,6 +220,8 @@ def freeze_for_gpu(scene, max_adaptive_extent=400.0):
        re-syncs every instance (4-6 s a frame). Each layer becomes fixed instances, culling off.
     2. Adaptive subdivision re-dices a mesh for the camera every frame (6-7 s for a 3 x 5 km terrain).
        It stays on small close-up patches only; large meshes keep their displacement as bump.
+    3. With Cycles motion blur, deformation blur stays only on objects whose geometry can change
+       (static_deform_off): the rest were re-sampled and their BVH rebuilt every frame.
     Set WORLDKIT_FREEZE=0 to skip.
     """
     import bpy
@@ -153,5 +274,8 @@ def freeze_for_gpu(scene, max_adaptive_extent=400.0):
                 and max(ob.dimensions) > max_adaptive_extent:
             cy.use_adaptive_subdivision = False
             n_sub += 1
+    n_def = n_keep = 0
+    if scene.render.use_motion_blur:                     # 3. deformation blur only where geometry can change
+        n_def, n_keep = static_deform_off(scene)
     print(f"FREEZE scatter: {len(layers)} layer(s) -> {n_inst} fixed instances; adaptive subdivision off on {n_sub} "
-          f"large mesh(es)", flush=True)
+          f"large mesh(es); deformation blur off on {n_def} static object(s) ({n_keep} deforming)", flush=True)

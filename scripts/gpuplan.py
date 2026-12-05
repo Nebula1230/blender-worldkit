@@ -1149,16 +1149,23 @@ def _secs(s):
     return v
 
 
+BVH_RE = re.compile(r"Updating Geometry BVH .* \d+/(\d+)")
+
+
 def frame_phases(text, frame):
     """Scene sync and path tracing of one frame from Blender's status lines ('Fra:N ... | Time:MM:SS.ss | ... |
     status', Time counted from the start of the frame's render): sync = until the first sample, trace = first sample
     to 'Finished' (path tracing + denoiser), engine = until 'Finished'."""
     first = fin = None
+    bvh = 0
     for line in text.splitlines():
         m = STAT_RE.search(line)
         if not m or int(m.group(1)) != frame:
             continue
         st, t = m.group(3).split("|")[-1].strip(), _secs(m.group(2))
+        g = BVH_RE.search(m.group(3))
+        if g:                                              # 'Updating Geometry BVH <name> i/N': N rebuilt this frame
+            bvh = max(bvh, int(g.group(1)))
         if first is None and re.match(r"(Sample|Rendered|Path Tracing|Rendering)\b", st):
             first = t
         if st.startswith("Finished"):
@@ -1170,6 +1177,8 @@ def frame_phases(text, frame):
             out["trace_s"] = round(max(0.0, fin - first), 3)
     if fin is not None:
         out["engine_s"] = round(fin, 3)
+    if bvh:
+        out["bvh_n"] = bvh
     return out
 
 
@@ -2030,6 +2039,10 @@ def write_report(out, fs, fe, every, t_render0, t_render, quality, total, scale=
               "", "| Phase | Seconds |", "|---|---|"]
         L += [f"| {name} | {med[k]:.2f} |" for k, name in ph if med[k] is not None]
         L.append(f"| whole frame | {_median([r['total_s'] for r in st]):.2f} |")
+        nb = _median([r.get("bvh_n") for r in st])
+        if nb:                                             # static geometry should not be rebuilt every frame
+            L.append(f"\nGeometry BVHs rebuilt per frame (median): {nb:.0f} (only deforming or animated geometry "
+                     f"should be; gpu.static_deform_off)")
         cpu_s = sum(med[k] or 0 for k in ("prep_s", "sync_s", "save_s"))
         if med["trace_s"] is not None:
             verdict = "CPU-bound: the GPU waits for scene sync and saving; parallel workers hide it until the CPU " \

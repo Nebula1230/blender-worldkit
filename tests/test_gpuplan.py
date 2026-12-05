@@ -978,6 +978,19 @@ def test_frame_phases_from_blender_status_lines():
     assert G.frame_phases(LOG, 31) == {}
 
 
+def test_frame_phases_count_geometry_bvh_rebuilds():
+    """Shot E, 2026-12-04: static houses and terrain tiles were rebuilt every frame (2925 a frame)."""
+    log = ("Fra:1114 Mem:7362.01M (Peak 7960.93M) | Time:00:10.01 | Mem:1894.13M, Peak:2494.83M | Scene, ViewLayer | "
+           "Updating Geometry BVH house07_beam 31/2925 | Building BVH\n"
+           "Fra:1114 Mem:7362.01M (Peak 7960.93M) | Time:00:12.50 | Mem:1894.13M, Peak:2494.83M | Scene, ViewLayer | "
+           "Updating Geometry BVH valley_E_3_4 1200/2925 | Building BVH\n"
+           "Fra:1114 Mem:7362.01M (Peak 7960.93M) | Time:00:24.00 | Mem:1894.13M, Peak:2494.83M | Scene, ViewLayer | "
+           "Sample 1/48\n"
+           "Fra:1114 Mem:7362.01M (Peak 7960.93M) | Time:00:25.00 | Mem:1894.13M, Peak:2494.83M | Scene, ViewLayer | "
+           "Finished\n")
+    assert G.frame_phases(log, 1114) == {"sync_s": 24.0, "trace_s": 1.0, "engine_s": 25.0, "bvh_n": 2925}
+
+
 def test_telemetry_rows_cpu_ram_and_dots(tmp_path, monkeypatch):
     smi = tmp_path / "smi.json"
     smi.write_text(json.dumps({"used": {"0": 9500}, "util": {"0": 42.0}}))
