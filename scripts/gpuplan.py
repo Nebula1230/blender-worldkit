@@ -737,11 +737,13 @@ def worker_mb(workers, apps, live, baseline, log_mb=None, slack_mb=512):
         if mb:
             out[w["p"].pid] = mb
             cards.setdefault(w["card"], []).append(w)
-    everywhere = len(apps) >= 2 and bool(live) and sum(apps.values()) > sum(live.values()) + slack_mb
+    everywhere = bool(live) and sum(apps.values()) > sum(live.values()) + slack_mb
     for c, ws in cards.items():
         if c not in live:
             continue
-        if not everywhere and not (len(ws) >= 2 and sum(out[w["p"].pid] for w in ws) > live[c] + slack_mb):
+        # one process counts too (2026-12-04, shot E: a lone render read 22,050 MiB for the whole run on a card
+        # using 11,080; the second worker never started and the number was saved as the shot's measure)
+        if not everywhere and not sum(out[w["p"].pid] for w in ws) > live[c] + slack_mb:
             continue
         procs = max(len(ws), len(apps) if len(live) == 1 else 0)
         share = round(max(0, live[c] - baseline.get(c, 0)) / procs)

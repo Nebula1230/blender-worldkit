@@ -1278,6 +1278,15 @@ def test_worker_memory_when_each_process_reads_as_the_card_total():
     assert per == {6434: 5900, 6982: 5900, "inflated": [0]}
 
 
+def test_worker_memory_of_a_lone_render_reading_twice_the_card():
+    """2026-12-04, shot E on a Vast 4090: the only render read 22,050 MiB for the whole run while the card used
+    11,080 (Cycles: 8,014 peak). One process is inflated too: the second worker never started otherwise."""
+    per = G.worker_mb([_w(42742)], {42742: 22050}, {0: 11080}, {0: 437})
+    assert per == {42742: 10643, "inflated": [0]}                                 # the card's rise, no log
+    per = G.worker_mb([_w(42742)], {42742: 22050}, {0: 11080}, {0: 437}, lambda w: 8014 + 600)
+    assert per == {42742: 8614, "inflated": [0]}                                  # its Blender log wins
+
+
 def test_worker_memory_kept_when_the_numbers_add_up():
     per = G.worker_mb([_w(1), _w(2), _w(3, card=1)], {1: 5000, 2: 6000, 3: 9000}, {0: 11200, 1: 9100}, {})
     assert per == {1: 5000, 2: 6000, 3: 9000}
