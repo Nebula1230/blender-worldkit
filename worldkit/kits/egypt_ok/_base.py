@@ -82,6 +82,41 @@ def mat_basic(name, rgb, rough=0.6, sss=0.0, sss_rgb=(0.9, 0.5, 0.35), sheen=0.0
     return m
 
 
+def mat_varied(name, rgb, rough=0.6, var=0.3, scale=6.0, sss=0.0, sss_rgb=(0.9, 0.5, 0.35)):
+    """A colour that varies across the surface (noise in object space, +-var in tone, a little in hue): plants,
+    reed, cloth, anything one flat colour would make read as plastic (asset QA uniform_albedo)."""
+    m = bpy.data.materials.get(name)
+    if m:
+        return m
+    m = mat_basic(name, rgb, rough, sss=sss, sss_rgb=sss_rgb)
+    nt = m.node_tree
+    N, L = nt.nodes, nt.links
+    b = N["Principled BSDF"]
+    tc = N.new("ShaderNodeTexCoord")
+    nz = N.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = scale
+    nz.inputs["Detail"].default_value = 6.0
+    L.new(tc.outputs["Object"], nz.inputs["Vector"])
+    ramp = N.new("ShaderNodeValToRGB")
+    lo = tuple(max(0.0, c * (1 - var)) for c in rgb)
+    hi = tuple(min(1.0, c * (1 + var) + 0.02 * var) for c in rgb)
+    ramp.color_ramp.elements[0].color = (*lo, 1)
+    ramp.color_ramp.elements[1].color = (*hi, 1)
+    L.new(nz.outputs["Fac"], ramp.inputs["Fac"])
+    hsv = N.new("ShaderNodeHueSaturation")
+    hsv.inputs["Hue"].default_value = 0.5
+    L.new(ramp.outputs["Color"], hsv.inputs["Color"])
+    nz2 = N.new("ShaderNodeTexNoise")
+    nz2.inputs["Scale"].default_value = scale * 0.37
+    L.new(tc.outputs["Object"], nz2.inputs["Vector"])
+    hue = N.new("ShaderNodeMapRange")
+    hue.inputs["To Min"].default_value, hue.inputs["To Max"].default_value = 0.48, 0.52
+    L.new(nz2.outputs["Fac"], hue.inputs["Value"])
+    L.new(hue.outputs["Result"], hsv.inputs["Hue"])
+    L.new(hsv.outputs["Color"], b.inputs["Base Color"])
+    return m
+
+
 def mat_bumped(name, rgb, rough=0.6, bump=0.0):
     """A plain material with a fine noise bump (fired clay, plaster)."""
     m = bpy.data.materials.get(name)

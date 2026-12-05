@@ -191,8 +191,29 @@ def M_jar():
 
 
 def jar_clay():
-    """Red-brown fired clay (jars, bread moulds)."""
-    return bpy.data.materials.get("jar_clay") or mat_bumped("jar_clay", (0.42, 0.20, 0.10), 0.7, bump=0.2)
+    """Red-brown fired clay (jars, bread moulds): a scanned clay surface (Poly Haven clay_plaster, CC0) tinted to
+    terracotta at pot scale; the one-colour bumped version only when the scan cannot be had (the asset review showed
+    it reading as plastic)."""
+    m = bpy.data.materials.get("jar_clay")
+    if m is not None:
+        return m
+    try:
+        m = _mat("jar_clay", "clay_plaster", 0.6, (0.42, 0.20, 0.10), 0.65, 0.85, rough_add=0.1)
+    except Exception:                                   # noqa: BLE001 (offline, no cache)
+        m = mat_bumped("jar_clay", (0.42, 0.20, 0.10), 0.7, bump=0.2)
+    return m
+
+
+def dolerite():
+    """Dark dolerite (pounders): a scanned granite (Poly Haven granite_wall, CC0) darkened at hand scale; a plain
+    dark grey only when the scan cannot be had."""
+    m = bpy.data.materials.get("dolerite")
+    if m is not None:
+        return m
+    try:
+        return _mat("dolerite", "granite_wall", 0.35, (0.05, 0.05, 0.055), 0.55, 0.45, rough_add=0.05)
+    except Exception:                                   # noqa: BLE001
+        return mat_basic("dolerite", (0.045, 0.045, 0.05), 0.55)
 
 
 # ---------------------------------------------------------------- boats and houses

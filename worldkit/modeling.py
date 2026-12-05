@@ -573,6 +573,14 @@ def _flat(mat):
     if types & {"TEX_IMAGE", "TEX_NOISE", "TEX_VORONOI", "TEX_MUSGRAVE", "TEX_WAVE", "BUMP", "NORMAL_MAP",
                 "DISPLACEMENT", "ATTRIBUTE", "TEX_GRADIENT", "TEX_MAGIC", "VALTORGB", "GROUP"}:
         return False
+    return uniform_albedo(mat)
+
+
+def uniform_albedo(mat):
+    """True when the Base Color is one constant colour (nothing but our wear mixes feeds it): bump alone still reads
+    as plastic (the pyramid's clay jars, 2026-12-05 review)."""
+    if mat is None or not mat.use_nodes:
+        return True
     bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
     if bsdf is None:
         return True
@@ -642,6 +650,24 @@ def qa(col, entry):
             elif any(w in img.name.lower() for w in ("checker", "uvgrid", "placeholder", "debug")) or \
                     img.generated_type in ("UV_GRID", "COLOR_GRID") and img.source == "GENERATED":
                 add("placeholder", name, img.name, "a debug texture", "error")
+    flagged = {r["object"] for r in rows if r["kind"] == "flat_material"}
+    roots = [o for o in col.objects if o.parent is None]
+    pieces = roots if len(roots) >= EACH_MIN else [None]           # a library is judged piece by piece
+    for piece in pieces:
+        obs = _meshes(col) if piece is None else [x for x in [piece] + list(piece.children_recursive)
+                                                     if x.type == "MESH" and x.data is not None]
+        area, tot = {}, 0.0
+        for o in obs:
+            for p in o.data.polygons:
+                mat = o.material_slots[p.material_index].material if o.material_slots else None
+                area[mat] = area.get(mat, 0.0) + p.area
+                tot += p.area
+        for mat, a in area.items():
+            name = mat.name if mat else "(none)"
+            if tot and a / tot > 0.2 and name not in flagged and uniform_albedo(mat):
+                flagged.add(name)
+                add("uniform_albedo", piece.name if piece else name, f"{name}: one colour over {a / tot:.0%} of it",
+                    "a scanned or procedural colour variation (bump alone reads as plastic)", "warn")
     dens = texel_density(col)
     for name, d in dens.items():
         if d < 0.7 * need:
@@ -850,7 +876,7 @@ def apply_lod(scene=None, px=LOD_PX, samples=6):
 
 # ------------------------------------------------------------------ review sheet (renders: GPU machine)
 VIEWS = ((35, 15), (125, 15), (215, 15), (305, 15), (35, 55))     # azimuth, elevation (deg); + one close-up
-EACH_MIN, EACH_MAX = 8, 24       # an asset of >= 8 separate pieces (a prop library): one view per piece, at most 24
+EACH_MIN, EACH_MAX = 8, 48       # an asset of >= 8 separate pieces (a prop library): one view per piece, at most 48
 
 
 def studio(scene=None):

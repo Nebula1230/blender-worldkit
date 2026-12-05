@@ -335,6 +335,7 @@ def test_asset_stage_models_checks_stores_and_places(tmp_path, monkeypatch):
     assert e["smoothed"] == 1 and e["bevelled"] == 1 and e["wear"] == 1 and e["materials"] == 1 and len(e["lods"]) == 2
     assert res["smooth"] and res["hard"] < 0.25 and res["attrs"] == ["wk_cavity", "wk_wear"] and res["wear_nodes"]
     assert "flat_material" in res["kinds"] and "razor_edges" not in res["kinds"] and "scale" not in res["kinds"]
+    assert "uniform_albedo" not in res["kinds"]                  # one finding per material: flat already says it
     assert "scale" in res["wrong"]
     assert len(res["inside"][0]) == 1 and "inverted" not in res["inside"][1]   # turned the right way out
     assert res["ref"] == "model/crate@1" and res["lock"] == "model/crate@1"

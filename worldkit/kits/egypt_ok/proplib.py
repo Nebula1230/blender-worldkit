@@ -18,7 +18,7 @@ import bpy
 from mathutils import Matrix, Vector, noise
 
 from ... import camps, instancing
-from ._base import CONFIG, FOOTPRINTS, VSETS, log, mat_basic, rng
+from ._base import CONFIG, FOOTPRINTS, VSETS, log, mat_basic, mat_varied, rng
 from .materials import M_bark, M_core, M_gypsum, M_jar, M_reed, M_wood, rope_fibre
 from worldkit.modeling import tag as _tag_asset  # noqa: E402  (asset stage: live deepening)
 
@@ -249,10 +249,11 @@ def props():
     items.append(("tool", _obj("mallet", _lathe_bm([(0.0, 0.0), (0.05, 0.0), (0.065, 0.12), (0.06, 0.2), (0.022, 0.21), (0.02, 0.42), (0.0, 0.42)]), wood, True)))
     o = items[-1][1]
     o.data.transform(Matrix.Translation((0, 0, 0.065)) @ Matrix.Rotation(math.pi / 2, 4, "Y"))
-    dol = mat_basic("dolerite", (0.045, 0.045, 0.05), 0.55)
-    for _ in range(2):                                          # dolerite pounders
+    from .materials import dolerite
+    dol = dolerite()
+    for _ in range(2):                                          # dolerite pounders (smooth, worn round)
         bm = bmesh.new()
-        bmesh.ops.create_icosphere(bm, subdivisions=2, radius=0.13)
+        bmesh.ops.create_icosphere(bm, subdivisions=3, radius=0.13)
         for v in bm.verts:
             v.co *= rnd.uniform(0.85, 1.1)
             v.co.z += 0.11
@@ -289,8 +290,8 @@ def props():
         o = _obj("shelter", bm, bark)
         o.data.materials.append(reed)
         items.append(("shelter", o))
-    rg = mat_basic("reed_green", (0.20, 0.27, 0.08), 0.55, sss=0.15, sss_rgb=(0.5, 0.7, 0.2))
-    rd = mat_basic("reed_dry", (0.46, 0.38, 0.20), 0.7)
+    rg = mat_varied("reed_green", (0.20, 0.27, 0.08), 0.55, var=0.35, scale=9.0, sss=0.15, sss_rgb=(0.5, 0.7, 0.2))
+    rd = mat_varied("reed_dry", (0.46, 0.38, 0.20), 0.7, var=0.3, scale=9.0)
     for k in range(3):                                           # reed / papyrus clumps for the shores
         bm = bmesh.new()
         dry_faces = []
