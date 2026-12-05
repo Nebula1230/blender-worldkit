@@ -39,6 +39,27 @@ def _finish(name, bm, mat=None, collection=None, location=None, rotation=None, p
     return ob
 
 
+def fill_holes(bm, edges=None):
+    """Close the holes bounded by `edges` (default: every boundary edge of bm) with faces; returns the new faces.
+    bmesh.ops.holes_fill fills nothing in Blender 4.5 (found 2026-12-05: fracture pieces stayed open shells, the
+    chipped stone blocks kept their holes); edgeloop_fill closes each loop, contextual_create what is left."""
+    edges = [e for e in (edges if edges is not None else bm.edges) if e.is_valid and e.is_boundary]
+    if not edges:
+        return []
+    faces = []
+    try:
+        faces += bmesh.ops.edgeloop_fill(bm, edges=edges).get("faces", [])
+    except Exception:                                    # noqa: BLE001 (loops that cross: fall through)
+        pass
+    left = [e for e in edges if e.is_valid and e.is_boundary]
+    if left:
+        try:
+            faces += bmesh.ops.contextual_create(bm, geom=left).get("faces", [])
+        except Exception:                                # noqa: BLE001
+            pass
+    return faces
+
+
 def _bm_uv():
     bm = bmesh.new()
     bm.loops.layers.uv.new("UVMap")

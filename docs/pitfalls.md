@@ -35,3 +35,5 @@
 | A shot shows an object nobody reviewed | objects were built inline in shot code | the asset stage (`worldkit.modeling`, `job.py --assets`, `assets.lock.json`) |
 | A shot's people change between runs with the same seeds | the agent library listed its agents in build order when built in the run, alphabetically (b10 before b2) when loaded from its file | `agents._order` sorts both the same way |
 | Clay jars, pounders and reed read as plastic although bumped | one constant base colour (bump alone does not vary the colour) | scanned clay / dolerite (`materials.jar_clay`, `dolerite`), `_base.mat_varied`; asset QA `uniform_albedo` per piece |
+| Fracture pieces are thin shells; chipped stone blocks keep holes | `bmesh.ops.holes_fill` fills nothing in Blender 4.5 | `prims.fill_holes` (edgeloop_fill, then contextual_create); test_prims forbids holes_fill elsewhere |
+| A laptop offline for hours bills a cloud run up to the moment it reconnects | the guard set the end to "now" when it found the machine gone | `cloud.conclude` ends at the machine's last heartbeat |

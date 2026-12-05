@@ -7,7 +7,8 @@ the object's second material slot (`inside`), so marble shows its veins inside, 
     for p in pieces: p["wk_rest"], p["wk_centroid"]            # rest location and the piece's centre (to animate)
 
 Each cell is the mesh cut by the bisector planes toward its nearest seeds (`neighbours`, 16: farther ones never cut a
-cell of a convex-ish solid), the cut holes filled.
+cell of a convex-ish solid), the cut holes filled. A source open at its base (a scan) is closed first, or its pieces
+would be thin shells; every piece is turned the right way out by its signed volume.
 """
 import random
 
@@ -22,6 +23,10 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
     me = obj.data
     bm0 = bmesh.new()
     bm0.from_mesh(me)
+    from .prims import fill_holes
+    fill_holes(bm0)                                 # a scan open at its base: closed first, or its pieces are shells
+    bmesh.ops.remove_doubles(bm0, verts=bm0.verts, dist=1e-5)
+    bmesh.ops.recalc_face_normals(bm0, faces=bm0.faces)
     bm0.normal_update()
     from . import groundbvh
     import numpy as np
@@ -64,17 +69,18 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
             if not bm.faces:
                 break
             if cut:
-                filled = bmesh.ops.holes_fill(bm, edges=[e for e in cut if e.is_valid and e.is_boundary], sides=0)
-                for f in filled.get("faces", []):
+                for f in fill_holes(bm, cut):
                     f.material_index = inside_idx
         if len(bm.faces) < 4:
             bm.free()
             continue
-        left = [e for e in bm.edges if e.is_boundary]            # a cut whose fill failed: close what is left
-        if left:
-            for f in bmesh.ops.holes_fill(bm, edges=left, sides=0).get("faces", []):
-                f.material_index = inside_idx
+        for f in fill_holes(bm):                                # a cut whose fill failed: close what is left
+            f.material_index = inside_idx
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        vol = sum(f.verts[0].co.dot(f.verts[k].co.cross(f.verts[k + 1].co)) / 6.0
+                  for f in bm.faces for k in range(1, len(f.verts) - 1))
+        if vol < 0:                                  # recalc can pick inside-out on a sliver: the volume decides
+            bmesh.ops.reverse_faces(bm, faces=bm.faces)
         c = sum((v.co for v in bm.verts), Vector()) / len(bm.verts)
         for v in bm.verts:
             v.co -= c                                    # origin at the piece's centre (it turns about itself)

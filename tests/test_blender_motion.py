@@ -444,3 +444,22 @@ def test_voronoi_fracture_pieces_fill_the_solid(tmp_path):
     assert res["n"] >= 15 and res["neg"] == 0 and res["hidden"] and res["inner"] > 0
     assert abs(res["sum"] - res["vol0"]) / res["vol0"] < 0.05, res
     assert res["open"] < 0.02, res
+
+
+def test_fracture_of_an_open_scan_gives_solid_pieces(tmp_path):
+    """A scan open at its base (the shatter hall's bust): closed before cutting, so pieces are solids, never shells,
+    and none is inside out."""
+    res = run_blender(tmp_path, """
+        import bmesh
+        from worldkit import fracture, modeling
+        me = bpy.data.meshes.new("scan"); bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=3, radius=1.0)
+        bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.calc_center_median().z < -0.8], context="FACES")
+        bm.to_mesh(me); bm.free()
+        ob = bpy.data.objects.new("scan", me); bpy.context.scene.collection.objects.link(ob)
+        pieces = fracture.voronoi(ob, n=20, seed=2)
+        vols = [modeling.signed_volume(p.data) for p in pieces]
+        RESULT = {"n": len(pieces), "neg": sum(v <= 0 for v in vols), "open": max(modeling.open_share(p.data) for p in pieces),
+                  "sum": sum(vols)}
+    """)
+    assert res["n"] >= 15 and res["neg"] == 0 and res["open"] < 0.02 and res["sum"] > 3.5, res

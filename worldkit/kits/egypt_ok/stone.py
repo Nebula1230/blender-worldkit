@@ -65,9 +65,8 @@ def _block_bm(L, D, H, rnd, bevel=0.03, chips=(1, 3), chip=(0.05, 0.16), erode=F
         co = P - nrm * depth
         geom = list(bm.verts) + list(bm.edges) + list(bm.faces)
         bmesh.ops.bisect_plane(bm, geom=geom, dist=1e-5, plane_co=co, plane_no=nrm, clear_outer=True)
-        edges = [e for e in bm.edges if e.is_boundary]
-        if edges:
-            bmesh.ops.holes_fill(bm, edges=edges, sides=0)
+        from worldkit.prims import fill_holes
+        fill_holes(bm)                               # the chip's cut face (holes_fill filled nothing in 4.5)
     bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
     for f in bm.faces:
         f.smooth = False
