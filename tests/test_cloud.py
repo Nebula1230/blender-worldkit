@@ -683,12 +683,18 @@ def test_launch_skips_side_tasks_whose_outputs_are_local(tmp_path):
     assert C.skip_tasks(m, job_path, ["--skip-task", "gen3d"]) == []
 
 
-@pytest.mark.parametrize("flags, bid", [([], True), (["--interruptible"], True), (["--on-demand"], False)])
+@pytest.mark.parametrize("flags, bid", [([], None), (["--interruptible"], True), (["--on-demand"], False)])
 def test_launch_rents_bid_machines_by_default(monkeypatch, flags, bid):
     seen = {}
     monkeypatch.setattr(C, "cmd_launch", lambda a: seen.update(vars(a)) or 0)
     C.main(["launch", "job.json", "--final", *flags])
-    assert seen["interruptible"] is bid
+    assert seen["interruptible"] is bid                       # None: decided by the mode (bid_machine)
+
+
+def test_bid_machines_except_asset_reviews():
+    assert C.bid_machine("final") is True and C.bid_machine("preview") is True
+    assert C.bid_machine("assets") is False                   # short, and an outbid machine costs a relaunch
+    assert C.bid_machine("assets", True) is True and C.bid_machine("final", False) is False
 
 
 def _boot_part(start, end):

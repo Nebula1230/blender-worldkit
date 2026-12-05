@@ -72,6 +72,12 @@ DEFAULT_BUDGET = 2.0           # $ per video when neither --budget nor job.json 
 MODEL_CACHE = "model-cache"     # AI model files and realism_bench.json, shared by the machines (cloud_boot.sh)
 DEFAULT_DATA_EXCLUDE = ["hf/**"]
 SYNC_EXCLUDE = ["**/__pycache__/**", "*.blend1", "*.pyc", "*.part"]
+def bid_machine(mode, flag=None):
+    """Rent a bid (interruptible) machine? The flag when given (--interruptible / --on-demand), else yes, except for
+    a short asset review: an outbid machine lost two review runs on 2026-12-05 (each one costs a relaunch)."""
+    return flag if flag is not None else mode != "assets"
+
+
 RENT_TRIES = 5            # offers tried in rank order when the chosen one is gone (Vast 410 no_such_ask)
 MODES = {"preview": ["--preview"], "look": ["--look"], "final": [], "probe": ["--probe"], "assets": ["--assets"]}
 DEFAULT_QUERY = "num_gpus=1 verified=true rentable=true reliability>0.99 inet_down>=500 cuda_max_good>=12.6"   # the ai image's PyTorch: a CUDA 12.6 build
@@ -953,8 +959,7 @@ def cmd_launch(a):
     hours = a.hours or 1.0
     query = vast_query(a.gpu, a.min_vram, a.disk, a.datacenter, a.query or "", min_ram=a.min_ram,
                        min_cpus=a.min_cpus)
-    if a.interruptible is None:          # bid machines by default; a short asset review on demand: an outbid
-        a.interruptible = mode != "assets"   # machine lost two review runs (2026-12-05), each one costs a relaunch
+    a.interruptible = bid_machine(mode, a.interruptible)
     offers = vast.offers(query, a.interruptible) or []
     if not offers:
         die(f"no offer matches: {query}")
