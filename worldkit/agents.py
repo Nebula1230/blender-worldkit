@@ -105,8 +105,9 @@ STATS = {}
 CONFIG = {"roles": {}, "aliases": {}, "frames": 2300, "cast": {}, "bodies": []}
 POOL = None                                              # max distinct agents per role in a shot (None = all)
 # the engine's motion baking, part of every cached library's name: bump it when mocap/agents baking changes so
-# old libraries are rebuilt (m2, 2026-12-05: filtered 120 fps clips, seamless loops, closed Mixamo loops, soft plant)
-MOTION_VERSION = "m2"
+# old libraries are rebuilt (m2, 2026-12-05: filtered 120 fps clips, seamless loops, closed Mixamo loops, soft plant;
+# m3: kilt push/smooth rounds, CMU fingers relaxed)
+MOTION_VERSION = "m3"
 PREFIX = "AG_"                                           # library collections
 INST = "ag_"                                             # instance empties
 
@@ -2583,6 +2584,8 @@ def lod_collection(col, ratio):
             lo = ob.copy()
             lo.data = _lod_mesh(ob.data, ratio)
             lo.name = f"{ob.name}~L{int(round(ratio * 100))}"
+            if "wk_anchor_idx" in lo:                    # vertex indices of the full mesh: the garment QA (peopleqa
+                del lo["wk_anchor_idx"]                  # drift) falls back to the decimated "ag_hem" attribute
             new.objects.link(lo)
         else:
             new.objects.link(ob)

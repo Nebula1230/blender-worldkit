@@ -26,3 +26,7 @@
 | A crowd frame spends a third of its time before the GPU starts | Cycles motion blur re-evaluates the scene at the shutter's open and close times | gpu_guide/gpu_preview blur in post (`camera.motion_blur_mode`, `post/retime.py`) |
 | Projections, tracks or smear checks 1.5x off with a camera left at sensor fit AUTO in a vertical frame | AUTO fits `sensor_width` to the frame's larger side; four modules used `sensor_height` | `camera.sensor_span` everywhere |
 | People's limbs wobble or morph in the realism pass | DWPose estimated the pose from our render, per frame (jitter, small or occluded people lost) | `passes.write_pose` + workflow `depth_rigpose` (automatic for `depth_pose`) |
+| A kilt flicks 20–48° in one frame on heavy bodies | the collision push moved the cloth out of a thigh within a frame | `bake_skirt`: push/smooth rounds; `agents.STATS[role]["seam"]` |
+| Fingers twitch on CMU roles | the CMU finger channels are noise | `apply_clip(relax_fingers=True)` |
+| Garment QA flags far people's skirts as drifting | LOD copies kept the full mesh's anchor vertex indices | `lod_collection` drops `wk_anchor_idx` (the check uses the decimated `ag_hem` attribute) |
+| People QA flags rope hands on a crew that stands braced before it walks | the check took visibility once (static flag): it measured the hidden walkers | `peopleqa` keeps people with keyed visibility and skips them on frames where they are hidden |

@@ -328,7 +328,15 @@ def seamless(clip, c0, c1, w=None):
     return out
 
 
-def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=True, face_forward=True):
+FINGER_WORDS = ("Finger", "Thumb")   # CMU's finger channels are capture noise (up to 30 deg a frame, 119 deg pops)
+
+
+def _is_finger(name):
+    return any(w in name for w in FINGER_WORDS)
+
+
+def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=True, face_forward=True,
+               relax_fingers=True):
     """Bake `clip` onto MPFB armature `rig` (cmu_mb rig) as a new action.
 
     frame_start: scene frame where the clip begins. speed: playback rate (0.8 = slower).
@@ -337,6 +345,8 @@ def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=Tr
     root_motion: True keeps the hips travel, False pins the hips over the rig origin (in place), "residual"
     removes only the mean travel of the looped span: the hips keep their within-step surge and sway, so a rig
     moved forward at the clip's mean speed (lap_speed) plants its feet instead of sliding them.
+    relax_fingers: finger and thumb bones keep their rest pose relative to the hand (the CMU finger channels are
+    noise); grip roles curl them afterwards (agents._curl).
     """
     C = _calibrate(rig, clip)
     F, s, order = C["F"], C["scale"], C["order"]
@@ -393,7 +403,7 @@ def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=Tr
         P = {}
         for n in order:
             p = t_par[n]
-            if n in fr:
+            if n in fr and not (relax_fingers and _is_finger(n)):
                 R = (FF @ fr[n]).to_3x3() @ s_rest_inv[n] @ calib[n].to_3x3()
             else:
                 R = ((P[p] @ t_rest[p].inverted() @ t_rest[n]) if p else t_rest[n]).to_3x3()
@@ -792,6 +802,25 @@ def _leg_gap(x, a, b, r, skip=0.15):
     return r - d.length, d
 
 
+SKIRT_SMOOTH = 1.0     # frames: Gaussian (wrap-around) on the baked cloth path
+SKIRT_PROJECT_ROUNDS = 6   # push out of the legs / smooth rounds (the last one pushes); smoothing narrows 2.5 -> 1
+
+
+def _cyclic_smooth(frames, keys, sigma):
+    """Gaussian smoothing of a looped sequence of {key: Vector} (wraps around the seam)."""
+    n = len(frames)
+    if sigma <= 0 or n < 3:
+        return frames
+    r = max(1, int(math.ceil(3 * sigma)))
+    w = [math.exp(-0.5 * (k / sigma) ** 2) for k in range(-r, r + 1)]
+    tot = sum(w)
+    out = []
+    for i in range(n):
+        out.append({b: sum((frames[(i + k) % n][b] * w[k + r] for k in range(-r, r + 1)), Vector((0.0, 0.0, 0.0))) / tot
+                    for b in keys})
+    return out
+
+
 def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90.0, damping=6.0,
                wind=(0.0, 0.0, 0.0), gravity=0.35, inward=0.03, laps=3, substeps=4, stretch=1.15, iterations=3,
                margin=0.0, project=False, hang=0.0, closed=True):
@@ -913,11 +942,16 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
     # close the loop: spread the small gap between the end of the lap and its start over the lap
     first, nxt = rec[0], rec[n]
     pls = [{b: fr[b] + (first[b] - nxt[b]) * (i / n) for b in bones} for i, fr in enumerate(rec[:n])]
+    # then a light wrap-around smoothing (Gaussian, SKIRT_SMOOTH frames): the spring solver's per-frame kicks and a
+    # velocity mismatch at the seam had kilts popping up to 40 deg there (agents.STATS seam guard, 2026-12-05);
+    # the collision push below runs after it, so smoothing never leaves cloth inside a leg
+    pls = _cyclic_smooth(pls, bones, SKIRT_SMOOTH)
 
     def _caps(T, extra):
         return [(T[a].translation, T[c].translation, r + extra) for a, c, r in colliders]
 
-    if project:
+    def _project(pls):
+        pls = list(pls)
         for i, fr in enumerate(pls):
             Mr = track[i][root]
             caps = _caps(track[i], margin)
@@ -942,6 +976,17 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
                             q[a], q[c] = q[a] + corr, q[c] + corr
             Mi = Mr.inverted()
             pls[i] = {b: Mi @ q[b] for b in bones}
+        return pls
+
+    if project:
+        # alternate the push out of the legs with the wrap-around smoothing: a single hard push moved a hem out of a
+        # thigh within one frame (40-48 deg kicks on heavier bodies); smoothing spreads the push over the
+        # neighbouring frames and the last pass leaves no cloth inside a leg
+        for rnd in range(SKIRT_PROJECT_ROUNDS):
+            pls = _project(pls)
+            if rnd < SKIRT_PROJECT_ROUNDS - 1:
+                sig = SKIRT_SMOOTH * (2.5 - 1.5 * rnd / max(1, SKIRT_PROJECT_ROUNDS - 2))
+                pls = _cyclic_smooth(pls, bones, sig)
     per_frame = []
     for i, fr in enumerate(pls):                                          # what is keyed: depth of the cloth
         Mr = track[i][root]

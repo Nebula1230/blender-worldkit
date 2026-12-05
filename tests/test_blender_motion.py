@@ -234,7 +234,9 @@ def test_idle_twin_instead_of_walking_in_place(tmp_path):
             w = AG.person("walk", (0, 0, 0), 0.0, seed=3, parent=grp, travel=False, frames=(20, 50), idle="stand")
             tw = bpy.data.objects[w["idle_twin"]]
             anchor, _ = AG.hand_anchor(w, "Right")
-            out = {{"same_body": w.instance_collection["body"] == tw.instance_collection["body"], "vis": [], "hand": []}}
+            from worldkit import peopleqa
+            out = {{"same_body": w.instance_collection["body"] == tw.instance_collection["body"], "vis": [], "hand": [],
+                   "qa_people": sorted(o.name for o in peopleqa.people(sc))}}      # both, checked frame by frame
             wr, tr = AG.rig_of(w.instance_collection), AG.rig_of(tw.instance_collection)
             for f in (10, 35, 60):
                 sc.frame_set(f)
@@ -249,6 +251,6 @@ def test_idle_twin_instead_of_walking_in_place(tmp_path):
     """)
     if "skip" in res:
         pytest.skip(res["skip"])
-    assert res["same_body"]
+    assert res["same_body"] and len(res["qa_people"]) == 2
     assert res["vis"] == [[True, False], [False, True], [True, False]]      # (walker hidden, twin hidden)
     assert max(res["hand"]) < 0.01, res["hand"]                           # the rope hand is on the visible person

@@ -60,9 +60,15 @@ def people(scene):
     out = []
     for o in scene.objects:
         if o.type == "EMPTY" and o.instance_type == "COLLECTION" and o.instance_collection is not None \
-                and not o.hide_render and _rig(o.instance_collection) is not None:
+                and (not o.hide_render or _keyed_visibility(o)) and _rig(o.instance_collection) is not None:
             out.append(o)
     return out
+
+
+def _keyed_visibility(o):
+    """True when o's render visibility is animated (agents.person idle twins): checked frame by frame."""
+    ad = o.animation_data
+    return bool(ad and ad.action and any(fc.data_path == "hide_render" for fc in ad.action.fcurves))
 
 
 def _bn(rig, names):
@@ -491,6 +497,8 @@ def run(scene=None, frames=None, twin_m=3.0, look_m=1.5, near_m=30.0, gesture_sh
         cache = {}
         J = {}
         for e in ppl:
+            if e.hide_render:                            # keyed visibility: not on screen at this frame
+                continue
             try:
                 J[e.name] = _joints(e, dg, cache)
             except Exception:                            # noqa: BLE001
