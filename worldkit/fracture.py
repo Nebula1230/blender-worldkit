@@ -70,6 +70,10 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
         if len(bm.faces) < 4:
             bm.free()
             continue
+        left = [e for e in bm.edges if e.is_boundary]            # a cut whose fill failed: close what is left
+        if left:
+            for f in bmesh.ops.holes_fill(bm, edges=left, sides=0).get("faces", []):
+                f.material_index = inside_idx
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
         c = sum((v.co for v in bm.verts), Vector()) / len(bm.verts)
         for v in bm.verts:

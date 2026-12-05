@@ -205,7 +205,8 @@ modeling.apply_lod(scene)                                  # render.py runs it o
   faceted meshes; bevels on razor-sharp hard edges (2 segments, width from the object's size); `wk_wear` /
   `wk_cavity` point attributes read by its materials (worn edges lighter, creases darker and rougher; meshes without
   them render as before); LOD collections `AS_<name>~L25` / `~L8`.
-- **QA by numbers** (`ASSETS.md`): scale vs dims, triangles vs role budget, inverted solids, open meshes (info), razor
+- **QA by numbers** (`ASSETS.md`; emissive, mirror-like and glass/water materials are exempt from the flat-colour
+  checks: light, reflection and refraction are their look; `lookdev.varied` gives the others a colour variation): scale vs dims, triangles vs role budget, inverted solids, open meshes (info), razor
   edges left (edges ≥ 1 % of the size), image textures reading UVs without a UV map, flat materials on > 20 % of the
   surface, missing or placeholder images, texture density (px/m) vs the asset's on-screen size. Verdict ok / warn /
   fail per asset.

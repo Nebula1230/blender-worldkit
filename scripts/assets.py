@@ -56,7 +56,7 @@ def project_of(job):
 
 def cmd_check(src):
     from worldkit import modeling, registry
-    registry.load_plugins(kits="all")
+    registry.load_plugins(kits="all", paths=modeling.project_plugins(src))
     assets = modeling.load_assets(src) if src.endswith(".json") else _assets_without_bpy(src)
     errs = modeling.validate(assets)
     print("\n".join(errs) if errs else f"{len(assets)} asset(s) OK: {', '.join(assets)}")

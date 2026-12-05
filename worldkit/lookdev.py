@@ -281,3 +281,35 @@ def report(rows):
         f = (lambda c: "-" if c is None else "(" + ", ".join(f"{x:.3f}" for x in c) + ")")
         L.append(f"| {name} | {key} | {f(meas)} | {f(gain)} |")
     return "\n".join(L)
+
+
+def varied(name, rgb, rough=0.6, var=0.3, scale=6.0, detail=6.0, rough_var=0.15, **principled):
+    """A material whose colour varies across the surface (object-space noise: +-var in tone, a hint of hue, roughness
+    +-rough_var): cloth, paper, painted or wet floors, anything one flat colour would make read as plastic (asset QA
+    flat_material / uniform_albedo). principled: other Principled inputs by name (e.g. Metallic=0.2)."""
+    import bpy
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    N, L = nt.nodes, nt.links
+    b = N["Principled BSDF"]
+    for k, v in principled.items():
+        b.inputs[k].default_value = v
+    tc = N.new("ShaderNodeTexCoord")
+    nz = N.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value, nz.inputs["Detail"].default_value = scale, detail
+    L.new(tc.outputs["Object"], nz.inputs["Vector"])
+    ramp = N.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].color = (*[max(0.0, c * (1 - var)) for c in rgb], 1)
+    ramp.color_ramp.elements[1].color = (*[min(1.0, c * (1 + var) + 0.01) for c in rgb], 1)
+    L.new(nz.outputs["Fac"], ramp.inputs["Fac"])
+    L.new(ramp.outputs["Color"], b.inputs["Base Color"])
+    mr = N.new("ShaderNodeMapRange")
+    mr.inputs["To Min"].default_value = max(0.0, rough - rough_var)
+    mr.inputs["To Max"].default_value = min(1.0, rough + rough_var)
+    L.new(nz.outputs["Fac"], mr.inputs["Value"])
+    L.new(mr.outputs["Result"], b.inputs["Roughness"])
+    return m

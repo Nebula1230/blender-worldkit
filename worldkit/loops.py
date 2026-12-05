@@ -14,7 +14,6 @@ Everything that moves must be periodic in N: keyframes LINEAR with a Cycles modi
 phase, 0..2pi), noise through loop_noise (a cross-fade of two noise fields, the standard looping trick: the Ocean
 modifier and plain animated noise never come back to their start).
 """
-import hashlib
 import json
 import math
 
@@ -161,39 +160,64 @@ def mark(scene, N, start=1):
     scene["wk_loop"] = json.dumps({"frames": N, "start": start})
 
 
+TOL = 1e-3          # metres / radians / units: float32 geometry-node maths is not bit-exact after a full lap
+
+
+def _driver_value(fc, f):
+    """A simple-expression driver of `frame` evaluated at frame f (None when it reads other variables)."""
+    d = fc.driver
+    if d.type != "SCRIPTED" or len(d.variables):
+        return None
+    env = {k: getattr(math, k) for k in ("sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sqrt", "exp", "log",
+                                           "floor", "ceil", "pi", "radians", "degrees", "fmod")}
+    env.update(abs=abs, min=min, max=max, pow=pow, round=round, int=int, frame=float(f))
+    try:
+        return float(eval(d.expression, {"__builtins__": {}}, env))
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 def _snapshot(scene, f):
     import bpy
     scene.frame_set(f)
     dg = bpy.context.evaluated_depsgraph_get()
-    acc = {}
+    out = {}
     for inst in dg.object_instances:
         ob = inst.object
         key = f"{inst.parent.original.name if inst.is_instance and inst.parent else ''}>{ob.original.name}"
-        M = [round(v, 4) + 0.0 for row in inst.matrix_world for v in row]      # + 0.0: no "-0.0" vs "0.0"
-        h = hashlib.sha1(json.dumps(M).encode())
+        vals = [v for row in inst.matrix_world for v in row]
         if ob.type == "MESH" and (ob.original.modifiers or ob.original.animation_data):
             me = ob.data
             n = len(me.vertices)
-            if n:
-                step = max(1, n // 400)
-                pts = [round(c, 4) + 0.0 for i in range(0, n, step) for c in me.vertices[i].co]
-                h.update(json.dumps(pts).encode())
+            step = max(1, n // 400) if n else 1
+            vals += [c for i in range(0, n, step) for c in me.vertices[i].co]
         if ob.type == "CAMERA":
-            h.update(f"{ob.data.lens:.4f}".encode())
-        acc.setdefault(key, []).append(h.hexdigest()[:16])
-    out = {k: hashlib.sha1("".join(sorted(v)).encode()).hexdigest()[:16] for k, v in acc.items()}
-    vals = {}
+            vals.append(ob.data.lens)
+        out.setdefault(key, []).append(vals)
+    values = {}
     for idb in list(bpy.data.materials) + list(bpy.data.node_groups) + list(bpy.data.worlds) + list(bpy.data.lights):
-        ad = getattr(idb, "animation_data", None)
         nt = getattr(idb, "node_tree", None)
-        for a in (ad, getattr(nt, "animation_data", None)):
+        for a in (getattr(idb, "animation_data", None), getattr(nt, "animation_data", None)):
             if a is None:
                 continue
-            for fc in list(a.action.fcurves if a.action else []) + list(a.drivers):
+            for fc in list(a.action.fcurves if a.action else []):
                 if any(m.type == "CYCLES" and m.mode_after == "REPEAT_OFFSET" for m in fc.modifiers):
                     continue                      # a clock or a turn: progresses on purpose, its effect is checked
-                vals[f"{idb.name}:{fc.data_path}[{fc.array_index}]"] = round(fc.evaluate(f), 4) + 0.0
-    return out, vals
+                values[f"{idb.name}:{fc.data_path}[{fc.array_index}]"] = fc.evaluate(f)
+            for fc in a.drivers:
+                v = _driver_value(fc, f)
+                if v is not None:
+                    values[f"{idb.name}:{fc.data_path}[{fc.array_index}]"] = v
+    return out, values
+
+
+def _differs(a, b, tol=TOL):
+    if a is None or b is None or len(a) != len(b):
+        return True
+    for x, y in zip(a, b):
+        if len(x) != len(y) or any(abs(p - q) > tol for p, q in zip(x, y)):
+            return True
+    return False
 
 
 def check(scene=None, N=None, start=None):
@@ -211,6 +235,14 @@ def check(scene=None, N=None, start=None):
     a, av = _snapshot(sc, start)
     b, bv = _snapshot(sc, start + N)
     sc.frame_set(keep)
-    rows = [(k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
-    rows += [(k, av.get(k), bv.get(k)) for k in sorted(set(av) | set(bv)) if av.get(k) != bv.get(k)]
+    rows = []
+    for k in sorted(set(a) | set(b)):
+        if _differs(a.get(k), b.get(k)):
+            ma = max((abs(p - q) for x, y in zip(a.get(k) or [], b.get(k) or []) for p, q in zip(x, y)), default=None)
+            rows.append((k, "missing" if k not in a else f"{len(a[k])} item(s)",
+                         "missing" if k not in b else f"max difference {ma:.4g}" if ma is not None else "changed"))
+    for k in sorted(set(av) | set(bv)):
+        x, y = av.get(k), bv.get(k)
+        if x is None or y is None or abs(x - y) > TOL:
+            rows.append((k, x, y))
     return rows

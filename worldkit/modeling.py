@@ -23,7 +23,8 @@ A set seen from inside (a room, a corridor) brings cameras tagged "wk_review_cam
 An asset entry: plugin (a registered plug-in: kind "builder" gets `size`, kind "step" its params), params, size
 (builders), dims (expected real size [x, y, z] m, for the scale check; default: size), role (hero | prop | set |
 background: polygon budget and expected on-screen size), screen_px (largest on-screen height, px of 1920; default
-by role), enhance (dict overriding ENHANCE), tags.
+by role), enhance (dict overriding ENHANCE), tags, review_frame (the frame a set is reviewed at, e.g. when it
+transforms). A plugins.py next to the asset list is loaded: the video's own plug-ins.
 
 Deepening (generic, each step skips what it cannot improve): inside-out solids turned the right way out; smooth
 shading by angle on faceted meshes; a bevel on
@@ -79,6 +80,14 @@ def load_assets(src):
     return dict(mod.ASSETS)
 
 
+def project_plugins(src):
+    """[the plugins.py next to an asset list] when there is one: the video's own plug-ins (its props and sets)."""
+    if not isinstance(src, str):
+        return []
+    p = os.path.join(os.path.dirname(os.path.abspath(src)), "plugins.py")
+    return [p] if os.path.exists(p) else []
+
+
 def role_of(entry):
     return ROLES.get(entry.get("role", "prop"), ROLES["prop"])
 
@@ -92,7 +101,8 @@ def validate(assets, registry=None):
         if not isinstance(e, dict) or "plugin" not in e:
             errs.append(f"{name}: needs a 'plugin'")
             continue
-        unknown = set(e) - {"plugin", "params", "size", "dims", "role", "screen_px", "enhance", "tags", "note"}
+        unknown = set(e) - {"plugin", "params", "size", "dims", "role", "screen_px", "enhance", "tags", "note",
+                            "review_frame"}
         errs += [f"{name}: unknown key {k!r}" for k in sorted(unknown)]
         if e.get("role", "prop") not in ROLES:
             errs.append(f"{name}: role {e.get('role')!r} (one of {', '.join(ROLES)})")
@@ -579,6 +589,29 @@ def _flat(mat):
     return uniform_albedo(mat)
 
 
+def self_evident(mat):
+    """Materials whose look is light, reflection or refraction, not their colour: emissive (neon, a moon, a lamp),
+    mirror-like metal, glass and water. The flat / uniform checks leave them alone."""
+    if mat is None or not mat.use_nodes:
+        return False
+    b = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if b is None:
+        return any(n.type == "EMISSION" for n in mat.node_tree.nodes)
+
+    def val(nm):
+        sk = b.inputs.get(nm)
+        if sk is None:
+            return 0.0
+        if not sk.is_linked:
+            return float(sk.default_value)
+        src = sk.links[0].from_node
+        if src.label == "wk_wear" and src.type == "MATH":       # our wear pass: its base value is input 2
+            return float(src.inputs[2].default_value)
+        return 1.0
+    return (val("Emission Strength") > 0.5 or (val("Metallic") > 0.8 and val("Roughness") < 0.15)
+            or val("Transmission Weight") > 0.5)
+
+
 def uniform_albedo(mat):
     """True when the Base Color is one constant colour (nothing but our wear mixes feeds it): bump alone still reads
     as plastic (the pyramid's clay jars, 2026-12-05 review)."""
@@ -644,7 +677,7 @@ def qa(col, entry):
     need = texel_need(entry, dims)
     for mat, a in area_by_mat.items():
         name = mat.name if mat else "(none)"
-        if total_area and a / total_area > 0.2 and _flat(mat):
+        if total_area and a / total_area > 0.2 and _flat(mat) and not self_evident(mat):
             add("flat_material", name, f"{a / total_area:.0%} of the surface is one flat colour",
                 "give it a texture or procedural detail (it reads as plastic)", "warn")
         for img in _images(mat):
@@ -667,7 +700,7 @@ def qa(col, entry):
                 tot += p.area
         for mat, a in area.items():
             name = mat.name if mat else "(none)"
-            if tot and a / tot > 0.2 and name not in flagged and uniform_albedo(mat):
+            if tot and a / tot > 0.2 and name not in flagged and uniform_albedo(mat) and not self_evident(mat):
                 flagged.add(name)
                 add("uniform_albedo", piece.name if piece else name, f"{name}: one colour over {a / tot:.0%} of it",
                     "a scanned or procedural colour variation (bump alone reads as plastic)", "warn")
@@ -1004,7 +1037,7 @@ def stage_build(src, out, only=None):
     """Model, deepen, check and store every asset of `src`; OUT/assets.json + OUT/ASSETS.md + OUT/assets.blend."""
     import bpy
     from . import registry as R
-    R.load_plugins(kits="all")
+    R.load_plugins(kits="all", paths=project_plugins(src))
     assets = load_assets(src)
     errs = validate(assets)
     if errs:
@@ -1056,9 +1089,13 @@ def stage_sheet(out, only=None, dry=False):
     """Review views of every built asset (OUT/assets.blend from stage_build)."""
     rep = json.load(open(os.path.join(out, "assets.json")))
     views = {}
+    import bpy
     for name, r in rep.items():
         if (only and name not in only) or "error" in r:
             continue
+        rf = (r.get("entry") or {}).get("review_frame")
+        if rf is not None:                           # a set that transforms: reviewed at its moment
+            bpy.context.scene.frame_set(int(rf))
         views[name] = render_views(name, os.path.join(out, "views"), dry=dry)
     json.dump(views, open(os.path.join(out, "views.json"), "w"), indent=1)
     return views

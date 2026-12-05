@@ -15,7 +15,8 @@ Checks (each issue: kind, object, frame, value, hint):
   emissive_visible  emissive materials on camera-visible objects (lamps, glows, light cards left visible)
   buried            people and props more than `bury_m` inside a solid (classed monument: a pyramid, a wall): placed
                     in its footprint (a placement bug, not a foot offset); deeper under the terrain stays "sunk"
-  camera_inside     the camera inside a solid object's bounds (near-plane cuts) or inside a volume whose optical
+  camera_inside     the camera inside a solid object's bounds (near-plane cuts; objects tagged wk_enclosure, a room or
+                    corridor the camera moves through, are skipped) or inside a volume whose optical
                     depth along the view exceeds `od_max` (a white-out), sampled frames
   volume_edge       volumes with a hard boundary (a constant or noise-only density in a box): their box outline
                     shows. worldkit.volumes tags its soft volumes (edge falloff or ellipsoids)
@@ -589,8 +590,8 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
         if cam is not None:
             cp = cam.matrix_world.translation
             for o in sc.objects:
-                if o.type not in ("MESH", "VOLUME") or o.hide_render:
-                    continue
+                if o.type not in ("MESH", "VOLUME") or o.hide_render or o.get("wk_enclosure"):
+                    continue                             # wk_enclosure: a room / corridor / field meant to be inside
                 pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
                 lo = Vector(map(min, *pts)) if len(pts) > 1 else None
                 hi = Vector(map(max, *pts)) if len(pts) > 1 else None
