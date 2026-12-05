@@ -964,6 +964,16 @@ def frame_view(scene, cam, lo, hi, az, el, closeup=False):
     cam.data.clip_start, cam.data.clip_end = dist / 100, dist * 10
 
 
+def _done(path):
+    """A view rendered by an earlier (interrupted) run of the same stage: a complete PNG on disk."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(-12, os.SEEK_END)
+            return fh.read(12).endswith(b"IEND\xaeB`\x82")
+    except OSError:
+        return False
+
+
 def render_views(name, out_dir, res=720, samples=64, dry=False):
     """Render the asset's review views into out_dir/<name>/view_<k>.png (GPU; dry: set up only)."""
     import bpy
@@ -995,7 +1005,7 @@ def render_views(name, out_dir, res=720, samples=64, dry=False):
             sc.camera = c
             p = os.path.join(out_dir, name, f"view_{k:02d}.png")
             paths.append(p)
-            if not dry:
+            if not dry and not _done(p):                      # resumed run: views already rendered stay
                 r.filepath = p
                 bpy.ops.render.render(write_still=True)
         r.resolution_x = r.resolution_y = res
@@ -1015,7 +1025,7 @@ def render_views(name, out_dir, res=720, samples=64, dry=False):
             frame_view(sc, cam, plo, phi, 35, 20)
             p = os.path.join(out_dir, name, f"view_{k:02d}.png")
             paths.append(p)
-            if not dry:
+            if not dry and not _done(p):                      # resumed run: views already rendered stay
                 r.filepath = p
                 bpy.ops.render.render(write_still=True)
         for o in col.objects:
@@ -1025,7 +1035,7 @@ def render_views(name, out_dir, res=720, samples=64, dry=False):
         frame_view(sc, cam, lo, hi, az, el, closeup=k == len(VIEWS))
         p = os.path.join(out_dir, name, f"view_{k}.png")
         paths.append(p)
-        if dry:
+        if dry or _done(p):
             continue
         r.filepath = p
         bpy.ops.render.render(write_still=True)
