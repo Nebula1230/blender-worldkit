@@ -744,6 +744,15 @@ H264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-colo
         "-color_trc", "bt709", "-color_range", "tv"]
 
 
+def render_loop(frames_dir):
+    """The shot's scene.json "loop" ({frames, start}) when it is a seamless loop, else None."""
+    parent = os.path.dirname(os.path.abspath(frames_dir))
+    try:
+        return json.load(open(os.path.join(parent, "scene.json"))).get("loop")
+    except (OSError, ValueError):
+        return None
+
+
 def render_shutter(frames_dir, nums):
     """Synthetic shutter for a shot's frames: 0 for AI-pass outputs (realism/upscale frames carry theirs) and for
     renders made with Cycles motion blur; else scene.json "shutter_curve" (per frame) / "shutter" (degrees, 180)."""
@@ -785,6 +794,7 @@ def prepare_sequence(frames_dir, names, work, step, no_rife, shutter=None):
             sys.exit("RIFE path supports --step 2 (render every second frame)")
         if not RIFE:
             sys.exit("rife-ncnn-vulkan not found (set WORLDKIT_TOOLS, or pass --no-rife)")
+    loop = render_loop(frames_dir)
     if shutter is None:
         shutter = render_shutter(frames_dir, nums) if not no_rife else 0
     if isinstance(shutter, list):
@@ -797,8 +807,12 @@ def prepare_sequence(frames_dir, names, work, step, no_rife, shutter=None):
     import retime
     t0 = time.time()
     paths = [os.path.join(seq, f"{i:08d}{ext}") for i in range(len(names))]
-    out = retime.retime(paths, os.path.join(work, "rife"), mult=mult, shutter=shutter, work=os.path.join(work, "rt"),
-                        rife=(RIFE, RIFE_MODEL))
+    if loop:                                      # a seamless loop: in-betweens and shutter wrap across the seam
+        out = retime.retime_loop(paths, os.path.join(work, "rife"), mult=mult, shutter=shutter,
+                                 work=os.path.join(work, "rt"), rife=(RIFE, RIFE_MODEL))
+    else:
+        out = retime.retime(paths, os.path.join(work, "rife"), mult=mult, shutter=shutter,
+                            work=os.path.join(work, "rt"), rife=(RIFE, RIFE_MODEL))
     print(f"retime {len(names)} -> {len(out)} frames (x{mult}, shutter "
           f"{'per frame' if isinstance(shutter, list) else shutter}) in {time.time() - t0:.0f}s")
     return os.path.join(work, "rife"), "%08d.png", len(out), [nums[0] + i * step // mult for i in range(len(out))], mult

@@ -223,6 +223,24 @@ modeling.apply_lod(scene)                                  # render.py runs it o
   deck and cabin) and the sledge lashing folding at its corners (rope frames twisted where the path turned
   vertical); both fixed in the kit.
 
+## loops: seamless replays (Reels / TikTok auto-loop)
+
+```python
+from worldkit import loops
+rig, cam = loops.ring_camera(scene, radius=15.3, frames=1680, height=1.6, lens=24)   # one turn per loop
+loops.driver(obj, "rotation_euler", 2, 1680, "0.3*sin(2*p)")   # p = loop phase 0..2pi, a plain expression
+grp = loops.loop_noise(1680)                                    # shader group: noise that comes back every N frames
+loops.mark(scene, 1680)                                         # frames 1..1680 rendered; 1681 == 1
+loops.check(scene)                                              # [] for a true loop (sceneqa runs it: loop_break)
+```
+- **Rule:** frame start + N equals frame start; render start .. start + N − 1 (a last frame copying the first shows
+  that pose twice: a hitch on every replay).
+- Everything that moves is periodic in N: LINEAR keys with a Cycles modifier (`ring_camera`), drivers of `p`
+  written as simple expressions (run without Python, also in background renders), noise through `loop_noise` (two 4D
+  noise fields cross-faded by the loop position; Blender's Ocean modifier and plain animated noise never return).
+- `scene.json` carries `"loop"`; `post/retime.py retime_loop` pads the sequence with its own tail and head, so RIFE
+  in-betweens and the synthetic shutter wrap across the seam (`reelpost` uses it for a loop shot).
+
 ## post kit: one reel spec → finished reel
 
 Everything after the frames (text layer, voice, music, edit, mix) is driven by one `reel.json`; no shot id appears in the code. Full reference (spec schema, components, steps): [pipeline.md](pipeline.md#post-production-the-reel-spec-and-the-post-kit).

@@ -97,6 +97,35 @@ def select_expr(half, pad, q):
     return f"gte(n\\,{off})*not(mod(n-{off}\\,{q}))"
 
 
+def retime_loop(paths, out_dir, mult=1, shutter=0, work=None, q=SUBSTEPS, log=None, rife=None, pad=2):
+    """retime() for a seamless loop: the sequence is padded with its own tail before it and its head after it, so the
+    in-betweens after the last frame come from the first one and the shutter around the seam sees the real
+    neighbours (not repeated edge frames). Returns len(paths) * mult outputs: one full lap, no frame twice."""
+    n = len(paths)
+    k = min(pad, n)
+    ext = paths[-k:] + list(paths) + paths[:k]
+    full = n * mult
+    if isinstance(shutter, (list, tuple)):
+        sh = list(shutter) + [shutter[-1]] * max(0, full - len(shutter))
+        shutter = sh[-k * mult:] + sh[:full] + sh[:k * mult]
+    work = work or os.path.join(os.path.dirname(os.path.abspath(out_dir)), "_retime_loop")
+    tmp = os.path.join(work, "ext")
+    got = retime(ext, tmp, mult, shutter, n_out=(len(ext) - 1) * mult + 1, work=os.path.join(work, "w"), q=q,
+                 log=log, rife=rife)
+    os.makedirs(out_dir, exist_ok=True)
+    for f in os.listdir(out_dir):
+        if f.endswith(".png"):
+            os.remove(os.path.join(out_dir, f))
+    outs = []
+    for j in range(full):
+        src = got[min(len(got) - 1, k * mult + j)]
+        dst = os.path.join(out_dir, f"{j + 1:08d}.png")
+        os.replace(src, dst)
+        outs.append(dst)
+    shutil.rmtree(work, ignore_errors=True)
+    return outs
+
+
 def retime(paths, out_dir, mult=1, shutter=0, n_out=None, work=None, q=SUBSTEPS, log=None, rife=None):
     """paths (uniform grid) -> out_dir/00000001.png ... at mult x the rate, with the shutter. Returns the paths.
 

@@ -1,0 +1,216 @@
+"""Seamless loops: a video whose last frame runs straight into its first (Reels / TikTok auto-replay).
+
+    from worldkit import loops
+    N = 1680                                                   # frames in the loop (70 s at 24 fps)
+    rig, cam = loops.ring_camera(scene, radius=15.3, frames=N, height=1.6, lens=24)   # one turn per loop
+    ph = loops.phase_driver(obj, "location", 2, N, "0.4*sin(p)")                      # any value, periodic in N
+    g = loops.loop_noise(N)                                    # shader group: noise that repeats every N frames
+    loops.mark(scene, N)                                       # sceneqa then proves frame start == start + N
+    rows = loops.check(scene, N)                               # [(what, value at start, value at start+N)]
+
+The rule (the engine's perfect-loop skill): frame start + N equals frame start, and only frames start .. start+N-1 are
+rendered. A video whose frame N is a copy of frame 1 shows that pose twice: a hitch on every replay.
+Everything that moves must be periodic in N: keyframes LINEAR with a Cycles modifier, drivers of `p` (the loop
+phase, 0..2pi), noise through loop_noise (a cross-fade of two noise fields, the standard looping trick: the Ocean
+modifier and plain animated noise never come back to their start).
+"""
+import hashlib
+import json
+import math
+
+TAU = 2.0 * math.pi
+
+
+def phase(frame, N, start=1):
+    """Loop phase in radians, 0 at `start`, 2pi at start + N."""
+    return TAU * ((frame - start) % N) / N
+
+
+def _linear_cyclic(idb, path, index, keys):
+    """Keys [(frame, value)] on idb.path[index], LINEAR, repeated forever (Cycles modifier, with offset)."""
+    for f, v in keys:
+        if index is None:
+            setattr(idb, path, v)
+            idb.keyframe_insert(path, frame=f)
+        else:
+            getattr(idb, path)[index] = v
+            idb.keyframe_insert(path, index=index, frame=f)
+    ad = idb.animation_data if hasattr(idb, "animation_data") else idb.id_data.animation_data
+    for fc in ad.action.fcurves:
+        if fc.data_path.endswith(path) and (index is None or fc.array_index == index):
+            for kp in fc.keyframe_points:
+                kp.interpolation = "LINEAR"
+            if not any(m.type == "CYCLES" for m in fc.modifiers):
+                m = fc.modifiers.new("CYCLES")
+                m.mode_before = m.mode_after = "REPEAT_OFFSET"
+
+
+def ring_camera(scene, radius, frames, start=1, height=1.6, lens=24.0, look_ahead_deg=12.0, tilt_deg=0.0,
+                clockwise=False, name="loop"):
+    """A camera travelling once round a circle of `radius` (centre at the origin) in `frames` frames, looking along
+    the corridor (a target `look_ahead_deg` further on): an empty at the centre turns 360 degrees from `start` to
+    `start + frames` (LINEAR, cyclic), the camera and its target are its children. Returns (rig empty, camera)."""
+    import bpy
+    rig = bpy.data.objects.new(f"{name}_rig", None)
+    scene.collection.objects.link(rig)
+    cam = bpy.data.objects.new(f"{name}_cam", bpy.data.cameras.new(f"{name}_cam"))
+    scene.collection.objects.link(cam)
+    tgt = bpy.data.objects.new(f"{name}_target", None)
+    scene.collection.objects.link(tgt)
+    sgn = -1.0 if clockwise else 1.0
+    a = math.radians(look_ahead_deg) * sgn
+    cam.location = (radius, 0.0, height)
+    tgt.location = (radius * math.cos(a), radius * math.sin(a), height + math.tan(math.radians(tilt_deg)) * radius * abs(a))
+    for o in (cam, tgt):
+        o.parent = rig
+    c = cam.constraints.new("TRACK_TO")
+    c.target, c.track_axis, c.up_axis = tgt, "TRACK_NEGATIVE_Z", "UP_Y"
+    cam.data.lens = lens
+    cam.data.sensor_fit = "VERTICAL"
+    cam.data.sensor_height = 24.0
+    cam.data.clip_start, cam.data.clip_end = 0.05, 500.0
+    rig.rotation_mode = "XYZ"
+    _linear_cyclic(rig, "rotation_euler", 2, [(start, 0.0), (start + frames, sgn * TAU)])
+    scene.camera = cam
+    rig["wk_loop"] = frames
+    return rig, cam
+
+
+def driver(idb, path, index, N, expr, start=1):
+    """A driver on idb.path[index] = expr, where `p` is the loop phase (0..2pi over N frames) and `frame` the frame:
+    e.g. "0.4*sin(p)", "abs(sin(p*4+1.3))". Periodic by construction when expr only uses p."""
+    fc = idb.driver_add(path, index) if index is not None else idb.driver_add(path)
+    d = fc.driver
+    d.type = "SCRIPTED"
+    d.expression = loop_expr(expr, N, start)
+    return fc
+
+
+def loop_expr(expr, N, start=1):
+    """`expr` with the loop phase p written out: a "simple expression" (sin, cos, frame...) that Blender evaluates
+    without Python, so it also runs where auto-run scripts are off (background renders). Keep expr periodic in p
+    (trigonometry of p), e.g. "0.4*sin(p)", "abs(sin(2*p+1.3))"."""
+    import re
+    return re.sub(r"\bp\b", f"(6.283185307179586*(frame-{start})/{N})", expr)
+
+
+phase_driver = driver
+
+
+def loop_noise(N, start=1, name=None):
+    """Shader node group "wk_loop_noise_<N>": inputs Vector, Scale, Detail, Roughness; outputs Fac, Color. Two 4D noise
+    fields, W = t and W = t - 1 (t = loop position 0..1), cross-faded by t: equal at both ends of the loop, so the
+    pattern moves and comes back exactly. Its clock is a keyed Value node (LINEAR, cyclic: 0 at start, 1 at start+N)."""
+    import bpy
+    name = name or f"wk_loop_noise_{N}"
+    ng = bpy.data.node_groups.get(name)
+    if ng is not None:
+        return ng
+    ng = bpy.data.node_groups.new(name, "ShaderNodeTree")
+    io = ng.interface
+    for nm, kind, dv in (("Vector", "NodeSocketVector", None), ("Scale", "NodeSocketFloat", 5.0),
+                         ("Detail", "NodeSocketFloat", 2.0), ("Roughness", "NodeSocketFloat", 0.5),
+                         ("Speed", "NodeSocketFloat", 1.0)):
+        s = io.new_socket(nm, in_out="INPUT", socket_type=kind)
+        if dv is not None:
+            s.default_value = dv
+    io.new_socket("Fac", in_out="OUTPUT", socket_type="NodeSocketFloat")
+    io.new_socket("Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+    N_, L = ng.nodes, ng.links
+    gi, go = N_.new("NodeGroupInput"), N_.new("NodeGroupOutput")
+    clock = N_.new("ShaderNodeValue")
+    clock.name = clock.label = "wk_loop_clock"
+    _linear_cyclic(clock.outputs[0], "default_value", None, [(start, 0.0), (start + N, 1.0)])
+    mul = N_.new("ShaderNodeMath")
+    mul.operation = "MULTIPLY"
+    L.new(clock.outputs[0], mul.inputs[0])
+    L.new(gi.outputs["Speed"], mul.inputs[1])
+    sub = N_.new("ShaderNodeMath")
+    sub.operation = "SUBTRACT"
+    L.new(mul.outputs[0], sub.inputs[0])
+    L.new(gi.outputs["Speed"], sub.inputs[1])
+    outs = []
+    for w in (mul.outputs[0], sub.outputs[0]):
+        nz = N_.new("ShaderNodeTexNoise")
+        nz.noise_dimensions = "4D"
+        L.new(gi.outputs["Vector"], nz.inputs["Vector"])
+        L.new(gi.outputs["Scale"], nz.inputs["Scale"])
+        L.new(gi.outputs["Detail"], nz.inputs["Detail"])
+        L.new(gi.outputs["Roughness"], nz.inputs["Roughness"])
+        L.new(w, nz.inputs["W"])
+        outs.append(nz)
+    for out in ("Fac", "Color"):
+        mx = N_.new("ShaderNodeMix")
+        mx.data_type = "FLOAT" if out == "Fac" else "RGBA"
+        L.new(clock.outputs[0], mx.inputs["Factor"])
+        if out == "Fac":
+            L.new(outs[0].outputs["Fac"], mx.inputs["A"])
+            L.new(outs[1].outputs["Fac"], mx.inputs["B"])
+        else:
+            L.new(outs[0].outputs["Color"], mx.inputs[6])
+            L.new(outs[1].outputs["Color"], mx.inputs[7])
+        L.new(mx.outputs[0] if out == "Fac" else mx.outputs[2], go.inputs[out])
+    ng["wk_loop"] = N
+    return ng
+
+
+def mark(scene, N, start=1):
+    """Declare the scene a loop of N frames from `start`: renders stop at start + N - 1, sceneqa checks it,
+    scene.json carries it (post/retime.py wraps its in-betweens and shutter across the seam)."""
+    scene.frame_start, scene.frame_end = start, start + N - 1
+    scene["wk_loop"] = json.dumps({"frames": N, "start": start})
+
+
+def _snapshot(scene, f):
+    import bpy
+    scene.frame_set(f)
+    dg = bpy.context.evaluated_depsgraph_get()
+    acc = {}
+    for inst in dg.object_instances:
+        ob = inst.object
+        key = f"{inst.parent.original.name if inst.is_instance and inst.parent else ''}>{ob.original.name}"
+        M = [round(v, 4) + 0.0 for row in inst.matrix_world for v in row]      # + 0.0: no "-0.0" vs "0.0"
+        h = hashlib.sha1(json.dumps(M).encode())
+        if ob.type == "MESH" and (ob.original.modifiers or ob.original.animation_data):
+            me = ob.data
+            n = len(me.vertices)
+            if n:
+                step = max(1, n // 400)
+                pts = [round(c, 4) + 0.0 for i in range(0, n, step) for c in me.vertices[i].co]
+                h.update(json.dumps(pts).encode())
+        if ob.type == "CAMERA":
+            h.update(f"{ob.data.lens:.4f}".encode())
+        acc.setdefault(key, []).append(h.hexdigest()[:16])
+    out = {k: hashlib.sha1("".join(sorted(v)).encode()).hexdigest()[:16] for k, v in acc.items()}
+    vals = {}
+    for idb in list(bpy.data.materials) + list(bpy.data.node_groups) + list(bpy.data.worlds) + list(bpy.data.lights):
+        ad = getattr(idb, "animation_data", None)
+        nt = getattr(idb, "node_tree", None)
+        for a in (ad, getattr(nt, "animation_data", None)):
+            if a is None:
+                continue
+            for fc in list(a.action.fcurves if a.action else []) + list(a.drivers):
+                if any(m.type == "CYCLES" and m.mode_after == "REPEAT_OFFSET" for m in fc.modifiers):
+                    continue                      # a clock or a turn: progresses on purpose, its effect is checked
+                vals[f"{idb.name}:{fc.data_path}[{fc.array_index}]"] = round(fc.evaluate(f), 4) + 0.0
+    return out, vals
+
+
+def check(scene=None, N=None, start=None):
+    """What differs between frame start and start + N (object and instance transforms, deforming / generated mesh
+    samples, camera lens, animated material / world / light values): [] for a true loop. Restores the frame."""
+    import bpy
+    sc = scene or bpy.context.scene
+    if N is None:
+        spec = json.loads(sc.get("wk_loop", "{}") or "{}")
+        N, start = spec.get("frames"), spec.get("start", 1)
+        if not N:
+            return []
+    start = sc.frame_start if start is None else start
+    keep = sc.frame_current
+    a, av = _snapshot(sc, start)
+    b, bv = _snapshot(sc, start + N)
+    sc.frame_set(keep)
+    rows = [(k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+    rows += [(k, av.get(k), bv.get(k)) for k in sorted(set(av) | set(bv)) if av.get(k) != bv.get(k)]
+    return rows

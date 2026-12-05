@@ -391,3 +391,34 @@ def test_library_order_is_the_same_built_or_loaded(tmp_path):
         pytest.skip(built["skip"])
     loaded = run_blender(tmp_path, script)                       # the file exists now: loaded
     assert built == loaded and built.index("AG_walk_2_0") < built.index("AG_walk_10_0")
+
+
+def test_loops_ring_camera_noise_and_check(tmp_path):
+    """worldkit.loops: the ring camera, a phase driver and loop noise come back exactly at start + N; anything that
+    does not (a plain keyframed move) is reported by loops.check."""
+    res = run_blender(tmp_path, """
+        import math
+        from worldkit import loops
+        sc = bpy.context.scene
+        N = 240
+        rig, cam = loops.ring_camera(sc, radius=15.0, frames=N)
+        bpy.ops.mesh.primitive_cube_add(); cube = bpy.context.object
+        loops.driver(cube, "location", 2, N, "0.5*sin(p) + 0.2*cos(3*p)")
+        m = bpy.data.materials.new("m"); m.use_nodes = True
+        g = m.node_tree.nodes.new("ShaderNodeGroup"); g.node_tree = loops.loop_noise(N)
+        cube.data.materials.append(m)
+        loops.mark(sc, N)
+        ok = loops.check(sc)
+        sc.frame_set(1); a = cam.matrix_world.translation.copy()
+        sc.frame_set(1 + N // 4); q = cam.matrix_world.translation.copy()
+        drift = bpy.data.objects.new("drift", None); sc.collection.objects.link(drift)
+        drift.keyframe_insert("location", frame=1); drift.location.x = 3; drift.keyframe_insert("location", frame=200)
+        bad = loops.check(sc)
+        RESULT = {"ok": ok, "bad": [r[0] for r in bad], "range": [sc.frame_start, sc.frame_end],
+                  "quarter": [round(q.x, 3), round(q.y, 3)], "start": [round(a.x, 3), round(a.y, 3)],
+                  "expr": cube.animation_data.drivers[0].driver.expression, "valid": cube.animation_data.drivers[0].driver.is_valid}
+    """)
+    assert res["ok"] == [] and res["range"] == [1, 240]
+    assert res["start"] == [15.0, 0.0] and abs(res["quarter"][0]) < 0.01 and abs(res["quarter"][1] - 15.0) < 0.01
+    assert any(k.endswith(">drift") for k in res["bad"])
+    assert "lambda" not in res["expr"] and res["valid"]

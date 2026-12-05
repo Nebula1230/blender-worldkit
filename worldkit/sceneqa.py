@@ -795,6 +795,16 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: worldqa skipped ({type(e).__name__}: {e})")
     lap("worldqa")
+    if sc.get("wk_loop"):                                # a seamless loop: frame start + N must equal frame start
+        try:
+            from . import loops
+            for what, a, b in loops.check(sc)[:20]:
+                add("loop_break", what.split(">")[-1], sc.frame_start, f"{a} -> {b}",
+                    "differs at the loop's end: key it LINEAR + cyclic, drive it by the phase p, or use "
+                    "loops.loop_noise (worldkit.loops)")
+        except Exception as e:                           # noqa: BLE001
+            log(f"sceneqa: loop check skipped ({type(e).__name__}: {e})")
+        lap("loop")
     try:                                                 # people: twins, gestures, people inside solids, crowding,
         from . import peopleqa                           # hands off ropes, kilts not following the pose
         for it in peopleqa.run(sc, frames=frames, log=log).get("issues", []):

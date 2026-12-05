@@ -100,3 +100,19 @@ def test_retime_exact_and_shutter(tmp_path):
     blur = retime.retime(ins, str(tmp_path / "blur"), mult=2, shutter=180)
     c, ext = _centre_extent(blur[2])                                # 40 px per output frame, half of it open
     assert abs((c - 39.5) / 80 - 1.0) < 0.02 and 56 <= ext <= 70          # 40 + 20 px of blur, RIFE soft edges
+
+
+def test_retime_loop_wraps_across_the_seam(tmp_path):
+    _tools()
+    os.environ.pop("WORLDKIT_NO_FFMPEG", None)
+    xs = [20, 100, 180, 100]                                       # a loop: after the last frame comes the first
+    ins = []
+    for i, x in enumerate(xs):
+        ins.append(str(tmp_path / f"in{i}.png"))
+        _square(ins[-1], x)
+    out = retime.retime_loop(ins, str(tmp_path / "loop"), mult=2, shutter=0)
+    assert len(out) == 8                                            # one full lap, no frame twice
+    cs = [(_centre_extent(p)[0] - 20 - 19.5) for p in out]          # left edge position of the square
+    want = [20, 60, 100, 140, 180, 140, 100, 60]
+    for c, w in zip(cs, want):
+        assert abs(c + 20 - w) < 3, (cs, want)
