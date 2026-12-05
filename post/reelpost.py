@@ -744,8 +744,31 @@ H264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-colo
         "-color_trc", "bt709", "-color_range", "tv"]
 
 
-def prepare_sequence(frames_dir, names, work, step, no_rife):
-    """Contiguous hard-linked copy (+ RIFE in-betweens for step 2) -> (dir, pattern, count, output frame numbers)."""
+def render_shutter(frames_dir, nums):
+    """Synthetic shutter for a shot's frames: 0 for AI-pass outputs (realism/upscale frames carry theirs) and for
+    renders made with Cycles motion blur; else scene.json "shutter_curve" (per frame) / "shutter" (degrees, 180)."""
+    parent = os.path.dirname(os.path.abspath(frames_dir))
+    if os.path.basename(parent) in ("realism", "upscale"):
+        return 0
+    try:
+        meta = json.load(open(os.path.join(parent, "scene.json")))
+    except (OSError, ValueError):
+        return 0
+    if meta.get("motion_blur", True) is not False:
+        return 0
+    gaps = {b - a for a, b in zip(nums, nums[1:])}
+    if len(gaps) > 1 or max(gaps, default=1) > 2:                 # look stills / holes: no blur between them
+        return 0
+    base, curve = float(meta.get("shutter", 180.0)), meta.get("shutter_curve") or {}
+    if not curve:
+        return base
+    lo, hi = nums[0], nums[-1]
+    return [float(curve.get(str(f), base)) for f in range(lo, hi + 1)]
+
+
+def prepare_sequence(frames_dir, names, work, step, no_rife, shutter=None):
+    """Contiguous hard-linked copy, + exact RIFE in-betweens for step 2 and the synthetic shutter of a render made
+    without motion blur (post/retime.py) -> (dir, pattern, count, output frame numbers, frames per input)."""
     seq = os.path.join(work, "in")
     os.makedirs(seq, exist_ok=True)
     ext = os.path.splitext(names[0])[1].lower()
@@ -756,19 +779,29 @@ def prepare_sequence(frames_dir, names, work, step, no_rife):
         except OSError:
             shutil.copyfile(s, d)
     nums = [frame_no(n, i) for i, n in enumerate(names)]
+    mult = step if (step > 1 and not no_rife) else 1
     if step > 1 and not no_rife:
         if step != 2:
             sys.exit("RIFE path supports --step 2 (render every second frame)")
         if not RIFE:
             sys.exit("rife-ncnn-vulkan not found (set WORLDKIT_TOOLS, or pass --no-rife)")
-        interp = os.path.join(work, "rife")
-        os.makedirs(interp, exist_ok=True)
-        n_out = 2 * len(names) - 1
-        t0 = time.time()
-        run([RIFE, "-i", seq, "-o", interp, "-m", RIFE_MODEL, "-n", str(n_out), "-f", "%08d.png"])
-        print(f"RIFE {len(names)} -> {n_out} frames in {time.time() - t0:.0f}s")
-        return interp, "%08d.png", n_out, [nums[0] + i for i in range(n_out)], 2
-    return seq, "%08d" + ext, len(names), nums, 1
+    if shutter is None:
+        shutter = render_shutter(frames_dir, nums) if not no_rife else 0
+    if isinstance(shutter, list):
+        shutter = [shutter[min(len(shutter) - 1, i * step // mult)] for i in range((len(names) - 1) * mult + 1)]
+    if mult == 1 and not (max(shutter) if isinstance(shutter, list) else shutter):
+        return seq, "%08d" + ext, len(names), nums, 1
+    if not RIFE:
+        print("no rife-ncnn-vulkan: the render's synthetic shutter is skipped (frames stay sharp)")
+        return seq, "%08d" + ext, len(names), nums, 1
+    import retime
+    t0 = time.time()
+    paths = [os.path.join(seq, f"{i:08d}{ext}") for i in range(len(names))]
+    out = retime.retime(paths, os.path.join(work, "rife"), mult=mult, shutter=shutter, work=os.path.join(work, "rt"),
+                        rife=(RIFE, RIFE_MODEL))
+    print(f"retime {len(names)} -> {len(out)} frames (x{mult}, shutter "
+          f"{'per frame' if isinstance(shutter, list) else shutter}) in {time.time() - t0:.0f}s")
+    return os.path.join(work, "rife"), "%08d.png", len(out), [nums[0] + i * step // mult for i in range(len(out))], mult
 
 
 def grade_one(g, sid, frames_dir, names, out, kind, size, fps, step, no_rife, work, audio=None, crf=14):

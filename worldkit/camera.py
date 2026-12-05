@@ -631,6 +631,25 @@ def focus_on(obj, fstop=5.6, cam=None):
 DOF_RULE = dict(far=15.0, max_px=2.0, min_fstop=1.4)
 # motion blur: a fast, low camera smears the near ground across the frame (also a miniature cue); the operator's
 # shutter keeps the smear of the nearest ground under `max_px` (px at the reference height); 0.5 = 180 deg
+# Qualities whose frames get their motion blur after the render (post/retime.py: RIFE sub-frames averaged over the
+# open shutter, after any AI pass): Cycles motion blur re-evaluates the whole scene at the shutter's open and close
+# times, ~37 % of a crowd frame (9 s of 27 s on shot E of the pyramid, 2026-12-04), and a guide is redrawn anyway.
+POST_BLUR = ("gpu_preview", "gpu_guide")
+SHUTTER_DEG = 180.0                     # the film look: open half of each frame
+
+
+def motion_blur_mode(quality, motion_blur="auto"):
+    """"render" (Cycles), "post" (synthetic shutter after the render) or "off" for a quality and a cfg value
+    (True / "render", False / "off", "post", "auto" = post for POST_BLUR qualities, else render)."""
+    if motion_blur in (False, "off", None):
+        return "off"
+    if motion_blur == "post":
+        return "post"
+    if motion_blur in (True, "render"):
+        return "render"
+    return "post" if quality in POST_BLUR else "render"
+
+
 SMEAR_RULE = dict(max_px=24.0, shutter=0.5, min_shutter=0.08)
 
 
@@ -737,29 +756,68 @@ def smear_px(scene, cam, frame, points, shutter=0.5):
     return worst
 
 
-def limit_motion_blur(scene=None, cam=None, bvh=None, z0=0.0, rule=SMEAR_RULE, log=None):
-    """The operator's shutter: key render.motion_blur_shutter per frame so the nearest ground (bottom of the frame)
-    never smears more than rule max_px; frames already under it keep rule shutter. Only keys when a frame needs
-    it. Returns {frame: shutter} of the frames changed and the worst smear before."""
+def smooth_shutter(need, frames, base, ramp=8):
+    """Per-frame shutter (frames of exposure) under `need` {frame: max shutter}, changing by at most
+    (base - min need) / ramp per frame: the lower envelope of cones around each limited frame. The operator's
+    shutter then eases down before a fast move and back after it instead of pumping between adjacent frames
+    (0.13 next to 0.5 on 66 frames of the pyramid's shot E, 2026-12-04)."""
+    if not need:
+        return {f: base for f in frames}
+    lo = min(need.values())
+    slope = max(1e-6, (base - lo) / max(1, ramp))
+    return {f: min([base] + [v + abs(f - g) * slope for g, v in need.items()]) for f in frames}
+
+
+def shutter_at(scene, f):
+    """Exposure (frames) of frame f: the keyed Cycles shutter, or the post shutter curve (wk_shutter_curve,
+    degrees) when the blur is made after the render; 0 when motion blur is off."""
+    mode = scene.get("wk_motion_blur", "render" if scene.render.use_motion_blur else "off")
+    if mode == "off":
+        return 0.0
+    if mode == "post":
+        curve = json.loads(scene.get("wk_shutter_curve", "{}") or "{}")
+        return float(curve.get(str(f), scene.get("wk_shutter", 180.0))) / 360.0
+    from . import track as _track
+    fs = _track.fcurves(scene)
+    fsh = fs.find("render.motion_blur_shutter") if fs is not None else None
+    return fsh.evaluate(f) if fsh is not None else scene.render.motion_blur_shutter
+
+
+def limit_motion_blur(scene=None, cam=None, bvh=None, z0=0.0, rule=SMEAR_RULE, log=None, ramp=8):
+    """The operator's shutter: the nearest ground (bottom of the frame) never smears more than rule max_px. Frames
+    that would smear more get a shorter exposure, eased over `ramp` frames (smooth_shutter, no pumping). Cycles
+    blur: keys render.motion_blur_shutter; post blur (finish.motion_blur_mode "post"): writes the curve in degrees
+    to scene["wk_shutter_curve"] for post/retime.py (via OUT/scene.json). Returns {frames: {f: shutter} changed,
+    worst_px} (empty when the blur is off or no camera)."""
     sc = scene or bpy.context.scene
     cam = cam or sc.camera
-    if cam is None or not sc.render.use_motion_blur:
+    mode = sc.get("wk_motion_blur", "render" if sc.render.use_motion_blur else "off")
+    if cam is None or mode == "off":
         return {}
-    base = sc.render.motion_blur_shutter or rule["shutter"]
+    base = (sc.render.motion_blur_shutter if mode == "render" else sc.get("wk_shutter", 180.0) / 360.0) \
+        or rule["shutter"]
     need, worst = {}, 0.0
-    for f in range(sc.frame_start, sc.frame_end + 1):
+    frames = range(sc.frame_start, sc.frame_end + 1)
+    for f in frames:
         sm = smear_px(sc, cam, f, near_points(sc, cam, f, bvh, z0), base)
         worst = max(worst, sm)
         if sm > rule["max_px"]:
             need[f] = max(rule["min_shutter"], base * rule["max_px"] / sm)
     if need:
-        for f in range(sc.frame_start, sc.frame_end + 1):
-            sc.render.motion_blur_shutter = need.get(f, base)
-            sc.render.keyframe_insert("motion_blur_shutter", frame=f)
-        sc.render.motion_blur_shutter = base
+        curve = smooth_shutter(need, frames, base, ramp)
+        changed = {f: v for f, v in curve.items() if v < base - 1e-6}
+        if mode == "render":
+            for f in frames:
+                sc.render.motion_blur_shutter = curve[f]
+                sc.render.keyframe_insert("motion_blur_shutter", frame=f)
+            sc.render.motion_blur_shutter = base
+        else:
+            sc["wk_shutter_curve"] = json.dumps({str(f): round(v * 360.0, 1) for f, v in changed.items()})
         (log or (lambda *a: print(*a, flush=True)))(
-            f"[camera] shutter: {len(need)} frames shortened (down to {min(need.values()):.2f}); near-ground smear "
-            f"was up to {worst:.0f} px (limit {rule['max_px']:.0f} px at {REF[1]} px)")
+            f"[camera] shutter ({mode} blur): {len(changed)} frames shortened, eased over {ramp} frames (down to "
+            f"{min(need.values()):.2f}); near-ground smear was up to {worst:.0f} px (limit {rule['max_px']:.0f} px "
+            f"at {REF[1]} px)")
+        return {"frames": changed, "worst_px": round(worst, 1)}
     return {"frames": need, "worst_px": round(worst, 1)}
 
 

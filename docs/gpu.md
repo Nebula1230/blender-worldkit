@@ -206,7 +206,8 @@ The manual steps above as one command, per shot, guided by our 3D so layout, cam
    `after` hook (`"after": "python3 {repo}/post/realism.py serve && python3 {repo}/post/realism.py run {out}
    --spec ../reel.json"`; job.py runs `after` for finals only). Not a `gpu_tasks` entry: those start while
    the shots still render.
-3. **What it does:** 16 fps, 81-frame chunks overlapping by 8, each continuing from the previous chunk's last
+3. **What it does:** the model's frames on a uniform grid of the rendered ones (the whole step closest to 16 fps:
+   30 fps → every 2nd frame = 15 fps; never a nearest-frame pick, which stuttered), 81-frame chunks overlapping by 8, each continuing from the previous chunk's last
    frames (kept by the VACE mask). Control = depth (or `depth_pose`: DWPose skeletons over the depth inside the
    people mask). The latent starts from our beauty frames, with denoise = the people strength. A noise mask
    (differential diffusion) gives the set `strength / people` of it. The reference image is our beauty frame

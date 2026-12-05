@@ -92,3 +92,21 @@ def test_hazy_sun_does_not_wash_out_the_frame():
     assert capped and abs(fill - SKY.MAX_FILL) < 1e-9 and st < 8.0 / KLOOFENDAL_38D["sun_irr"]
     st, fill, capped = SKY.strength_for(SYFERFONTEIN_18D, 7.0)          # a clear sky keeps its calibration
     assert not capped and abs(st - 7.0 / SYFERFONTEIN_18D["sun_irr"]) < 1e-9
+
+
+def test_motion_blur_mode_by_quality():
+    assert CAM.motion_blur_mode("gpu_guide") == "post" and CAM.motion_blur_mode("gpu_final") == "render"
+    assert CAM.motion_blur_mode("gpu_final", "post") == "post" and CAM.motion_blur_mode("gpu_guide", True) == "render"
+    assert CAM.motion_blur_mode("gpu_guide", False) == "off"
+
+
+def test_shutter_eases_instead_of_pumping():
+    # the pyramid's shot E keyed 0.13 next to 0.5 on adjacent frames; the eased curve stays under every limit and
+    # never moves more than (base - lowest) / ramp per frame
+    frames = range(100)
+    need = {40: 0.13, 41: 0.2, 70: 0.3}
+    c = CAM.smooth_shutter(need, frames, 0.5, ramp=8)
+    assert all(c[f] <= v + 1e-9 for f, v in need.items())
+    assert max(abs(c[f] - c[f - 1]) for f in range(1, 100)) <= (0.5 - 0.13) / 8 + 1e-9
+    assert c[0] == 0.5 and c[99] == 0.5 and c[40] == 0.13
+    assert CAM.smooth_shutter({}, frames, 0.5) == {f: 0.5 for f in frames}

@@ -187,8 +187,8 @@ def test_validate():
 def test_workflow_chunks_overlap_cache_and_credits(tmp_path, comfy):
     d = make_shot(str(tmp_path))
     s = run(d, comfy)
-    # 40 frames at 30 fps -> 21 at 16 fps -> 3 chunks of 9 with 2 kept
-    assert s["frames_16fps"] == 21 and len(comfy.prompts) == 3
+    # 40 frames at 30 fps -> every 2nd = 20 at 15 fps (a uniform grid) -> 3 chunks of 9 with 2 kept
+    assert s["frames_16fps"] == 20 and s["fps_model"] == 15 and len(comfy.prompts) == 3
     for i, p in enumerate(comfy.prompts):
         text = json.dumps(p)
         assert "{{" not in text
@@ -213,7 +213,7 @@ def test_workflow_chunks_overlap_cache_and_credits(tmp_path, comfy):
     assert open(os.path.join(d, "CREDITS.md")).read().count("## AI-enhanced") == 1
     # a change inside the last chunk only -> only the last chunk runs again
     last = s2["chunks"][-1]
-    R.write_png(os.path.join(d, "frames", "f_0037.png"), W, H, frame(37, seed=9))      # used by the last chunk only
+    R.write_png(os.path.join(d, "frames", "f_0036.png"), W, H, frame(36, seed=9))      # used by the last chunk only
     s3 = run(d, comfy)
     assert len(comfy.prompts) == 4 and [c["status"] for c in s3["chunks"]] == ["cached", "cached", "done"]
     assert s3["chunks"][-1]["key"] != last["key"]
@@ -434,7 +434,7 @@ def test_accelerated_run_uses_the_lora_and_6_steps(tmp_path, comfy):
 
 def test_count_chunks(tmp_path):
     d = make_shot(str(tmp_path), n=40)
-    assert R.count_chunks([("A", d)], SEC) == 3                    # 21 frames at 16 fps, window 9, overlap 2
+    assert R.count_chunks([("A", d)], SEC) == 3                    # 20 frames at 15 fps, window 9, overlap 2
 
 
 def test_auto_calibrates_a_new_card_then_runs(tmp_path, comfy, monkeypatch):

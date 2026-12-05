@@ -682,7 +682,11 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     try:
         from . import camera as _camera, track as _track
         d = cam.data if cam is not None else None
-        worst_dof, worst_sm = (0.0, None), (0.0, None)
+        worst_dof, worst_sm, worst_pump = (0.0, None), (0.0, None), (0.0, None)
+        shs = [_camera.shutter_at(sc, f) for f in range(f0, f1 + 1)] if cam is not None else []
+        for k in range(1, len(shs)):                           # every frame: a jump between neighbours pumps
+            if abs(shs[k] - shs[k - 1]) > worst_pump[0]:
+                worst_pump = (abs(shs[k] - shs[k - 1]), f0 + k)
         for f in range(f0, f1 + 1, 10):
             if cam is None:
                 break
@@ -696,16 +700,19 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                     b = _camera.dof_blur_px(lens, n, s_m, float("inf"), d.sensor_height)
                     if b > worst_dof[0]:
                         worst_dof = (b, f)
-            if sc.render.use_motion_blur:
-                fs = _track.fcurves(sc)
-                fsh = fs.find("render.motion_blur_shutter") if fs is not None else None
-                sh = fsh.evaluate(f) if fsh is not None else sc.render.motion_blur_shutter
+            sh = _camera.shutter_at(sc, f)                 # Cycles keys or the post shutter curve
+            if sh > 0:
                 sm = _camera.smear_px(sc, cam, f, _camera.near_points(sc, cam, f, smear_bvh), sh)
                 if sm > worst_sm[0]:
                     worst_sm = (sm, f)
+
         if worst_dof[0] > 1.5 * _camera.DOF_RULE["max_px"]:
             add("dof_miniature", cam.name, worst_dof[1], round(worst_dof[0], 1),
                 f"focus far away but the horizon blurs {worst_dof[0]:.0f} px: miniature look (camera.plausible_dof)")
+        if worst_pump[0] > 0.1:
+            add("shutter_pumping", cam.name, worst_pump[1], round(worst_pump[0], 3),
+                f"the exposure jumps {worst_pump[0]:.2f} frame between two frames: the blur pumps "
+                f"(camera.smooth_shutter eases it)")
         if worst_sm[0] > 1.25 * _camera.SMEAR_RULE["max_px"]:
             add("motion_smear", cam.name, worst_sm[1], round(worst_sm[0], 1),
                 f"the near ground smears {worst_sm[0]:.0f} px in one shutter (camera.limit_motion_blur)")

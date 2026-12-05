@@ -134,7 +134,9 @@ python3 post/reelpost.py FRAMES_DIR OUT.mp4 [--step 2] [--fps 24] [--size 1080x1
         [--grain 6] [--vignette 0.35] [--ca 1] [--contrast 1.04] [--saturation 1.06] [--no-rife] [--keep]
 ```
 
-1. With `--step 2`, **RIFE v4.6** (ncnn-vulkan, runs on Intel/AMD/NVIDIA via Vulkan) rebuilds the skipped frames: N rendered → 2N−1.
+1. With `--step 2`, **RIFE v4.6** (ncnn-vulkan, runs on Intel/AMD/NVIDIA via Vulkan) rebuilds the skipped frames on
+   exact half steps (`post/retime.py`: `-n 2N`, the held tail dropped). A render made without Cycles motion blur
+   (`scene.json` `"motion_blur": false`, the gpu_guide/gpu_preview default) gets its **synthetic shutter** here too.
 2. Lanczos upscale + light unsharp to `--size`.
 3. Subtle S-curve grade, 1 px chromatic aberration, vignette, temporal grain.
 4. H.264 CRF 17, yuv420p, `+faststart`; optional audio track.
@@ -156,6 +158,22 @@ correction and pivot (`match_key`; its own is kept in `auto_own`), so the whole 
 run first in its LUT (linear light, before the match). Each sequence keeps its own look. Locked shots are left
 alone; per-frame keys of a matched shot are dropped. `reelpost.py` finds `worldkit/continuity.py` in
 `$WORLDKIT_ENGINE`, the engine next to it, or its own folder.
+
+## post/retime.py: exact frame-rate changes and a synthetic shutter
+
+```python
+import retime                                    # post/ on sys.path
+retime.plan(60, mult=2, shutter=180)             # {M: 16, rife_n: 960, n_out: 119, levels: {180: 2}, ...}
+retime.retime(paths, "out/", mult=2, shutter=180)            # 15 -> 30 fps, 180-degree shutter
+retime.retime(paths, "out/", mult=1, shutter=[180, 90, ...]) # blur only, one angle per frame
+```
+- **RIFE timing:** `rife-ncnn-vulkan -n n` puts output i at input time i·N/n. Only n = M·N lands every output on an
+  exact 1/M step; the last M−1 outputs hold the last frame and are dropped (unless `n_out` asks for them).
+- **Shutter:** the open shutter is sampled every 1/8 of an output frame (RIFE sub-frames) and averaged with trapezoid
+  weights (ffmpeg `tmix`), centred on the frame. Angles snap to the levels 0/90/180/270°, so a per-frame curve
+  (`camera.limit_motion_blur` in post mode → `scene.json` `shutter_curve`) blurs less on fast moves near the ground.
+- Used by `realism.to_output` (Wan frames → the shot's fps) and `reelpost.prepare_sequence` (`--step 2`, and the
+  shutter of a render made without motion blur). AI-pass outputs and look stills never get a second blur.
 
 ## post kit: one reel spec → finished reel
 

@@ -539,6 +539,13 @@ def build(scene_path, out, quality, args):
             "fps": sc.render.fps, "engine": r.engine, "res": [r.resolution_x, r.resolution_y],
             "samples": getattr(sc.cycles, "samples", None) if r.engine == "CYCLES" else None,
             "pattern": pattern, "build_s": round(time.time() - t0, 1), "build_steps": steps, **vram}
+    mb_mode = sc.get("wk_motion_blur", "render" if r.use_motion_blur else "off")
+    meta["motion_blur"] = r.use_motion_blur           # False: the post passes add the shutter (post/retime.py)
+    meta["motion_blur_mode"] = mb_mode
+    meta["shutter"] = float(sc.get("wk_shutter", 180.0)) if mb_mode == "post" else 0.0 if mb_mode == "off" \
+        else round(r.motion_blur_shutter * 360.0, 1)
+    if mb_mode == "post" and sc.get("wk_shutter_curve"):
+        meta["shutter_curve"] = json.loads(sc["wk_shutter_curve"])
     try:                                         # what the build depended on: lets look/preview/final share it
         meta.update(_build_key(mod, scene_path, args, quality))
     except Exception as e:

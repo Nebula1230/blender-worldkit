@@ -150,13 +150,18 @@ def enable_gpu(prefer=GPU_BACKENDS):
     return None
 
 
-def render_preset(scene, quality="final", engine=None, vertical=True, motion_blur=True,
+from .camera import POST_BLUR, SHUTTER_DEG, motion_blur_mode  # noqa: E402,F401  (the blur rule, pure Python)
+
+
+def render_preset(scene, quality="final", engine=None, vertical=True, motion_blur="auto",
                   noise_threshold=None, displacement=False):
     """Resolution, frame step and sampling: laptop presets (Eevee) or gpu_* presets (Cycles).
 
     frame_step 2 = render every second frame; reelpost.py restores them with RIFE.
     gpu_* presets default to Cycles on the GPU and REFUSE to fall back to the CPU silently
     (worldkit.gpu.require_gpu; set WORLDKIT_ALLOW_CPU=1 to test a GPU scene on a laptop).
+    motion_blur: "auto" (post for POST_BLUR qualities, else Cycles), True/"render", "post", False/"off"; the mode is
+    kept on the scene (wk_motion_blur, wk_shutter in degrees) and written to OUT/scene.json for the post passes.
     noise_threshold: override the adaptive-sampling threshold (GPU_TUNING).
     displacement: Cycles experimental feature set, so objects passed to adaptive_subdivision()
     get true micro-displacement from their material's Displacement output.
@@ -169,8 +174,11 @@ def render_preset(scene, quality="final", engine=None, vertical=True, motion_blu
     r.resolution_x, r.resolution_y = (w, h) if vertical else (h, w)
     r.resolution_percentage = 100
     scene.frame_step = step
-    r.use_motion_blur = motion_blur
-    r.motion_blur_shutter = 0.5
+    mode = motion_blur_mode(quality, motion_blur)
+    r.use_motion_blur = mode == "render"
+    r.motion_blur_shutter = SHUTTER_DEG / 360.0
+    scene["wk_motion_blur"] = mode
+    scene["wk_shutter"] = SHUTTER_DEG if mode != "off" else 0.0
     r.use_persistent_data = True
     r.image_settings.file_format = "PNG"
     r.image_settings.color_depth = "8"

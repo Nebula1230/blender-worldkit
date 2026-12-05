@@ -244,7 +244,7 @@ def run(project, quality, args):
             ctx.log(f"handheld skipped ({type(e).__name__}: {e})")
     sc = ctx.scene
     look, exposure = sc.view_settings.look, sc.view_settings.exposure    # each shot keeps its own look
-    finish.render_preset(sc, quality, motion_blur=ctx.cfg.get("motion_blur", True),
+    finish.render_preset(sc, quality, motion_blur=ctx.cfg.get("motion_blur", "auto"),
                          displacement=ctx.cfg.get("displacement", True))
     sc.view_settings.look, sc.view_settings.exposure = look, exposure
     if "exposure" in light:                                 # the sequence's exposure; a keyed ramp keeps its shape

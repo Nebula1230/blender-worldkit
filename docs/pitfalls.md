@@ -19,3 +19,7 @@
 | BlenderKit prints `'WindowManager' object has no attribute 'blenderkitUI'` headless | its UI handlers run in background mode | harmless; use `--no-blenderkit` for headless-only machines |
 | Character feet float or sink on rolling ground | people are placed at z=0 | `crowd.populate(..., ground=obj)` raycasts the start height |
 | A saved crowd .blend is ~340 MB | MPFB meshes + textures per person | save only what you need; use `subdiv=False` for background people |
+| The final video stutters about every 0.5 s although the 3D render is smooth | the realism pass picked the nearest rendered frame at exactly 16 fps: steps of 1 or 2 frames, and a repeated frame every 8 on an every-2nd render (measured 2026-12-05: speed-jerk p95 0.05 in the render, 0.9 after the pass) | `realism.timeline` uses a uniform grid of rendered frames (30 fps → every 2nd = 15 fps); `tests/test_retime.py` |
+| RIFE in-betweens are not on the half steps | `rife-ncnn-vulkan -n n` maps output i to input i·N/n: `-n 2N−1` drifts, an arbitrary count gives an uneven cadence | `post/retime.py`: only n = M·N |
+| The motion blur pumps between neighbouring frames | `camera.limit_motion_blur` keyed 0.13 next to 0.5 | `camera.smooth_shutter` eases over 8 frames; sceneqa `shutter_pumping` |
+| A crowd frame spends a third of its time before the GPU starts | Cycles motion blur re-evaluates the scene at the shutter's open and close times | gpu_guide/gpu_preview blur in post (`camera.motion_blur_mode`, `post/retime.py`) |

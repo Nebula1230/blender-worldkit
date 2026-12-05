@@ -20,7 +20,8 @@ Spec: reel.json "realism" (or "post": {"realism": ...}; video.yaml post.realism 
 Per shot, settings merge: DEFAULTS < model < defaults < preset (library unit realism_preset/<name>) < shot.
 
 Per shot (a folder with frames/f_####.png, and from worldkit.passes: passes/{depth,people,...}/f_####.png):
-  1. resample to 16 fps; chunks of 81 frames overlapping by 8, each starting from the previous chunk's last frames
+  1. the model's frames on a uniform grid of the rendered ones (step = the whole number of frames closest to
+     16 fps: 30 fps -> every 2nd frame = 15 fps); chunks of 81 frames overlapping by 8, each starting from the previous chunk's last frames
      (kept by the VACE mask); the control video is the depth pass (or line art / normals), the latent starts from
      our beauty frames (denoise = max(strength, people)), a per-pixel noise mask lets people change more than the
      set, the reference image is our beauty frame;
@@ -28,7 +29,8 @@ Per shot (a folder with frames/f_####.png, and from worldkit.passes: passes/{dep
      chunk, so a re-run recomputes only what changed;
   3. QA: the hero's screen track (OUT/tracks.json) must stay within max_drift_px and keep its contrast, else the
      chunk falls back to the 3D frames; flicker at the chunk joins vs the 3D; an A/B contact sheet;
-  4. overlaps cross-faded, RIFE back to the shot's fps, Lanczos back to the beauty size: realism/frames/f_####.png
+  4. overlaps cross-faded, back to the shot's fps with RIFE in-betweens on exact half steps and, when the render had
+     no motion blur, a synthetic shutter (post/retime.py), Lanczos back to the beauty size: realism/frames/f_####.png
      (same numbers as frames/), plus realism/REALISM.md, realism/realism.json, realism/contact.png.
 Licences: Wan 2.1 Apache-2.0, ComfyUI GPL-3.0 (run as a separate program). Personal use; the output is AI-enhanced.
 Pure standard library (+ ffmpeg when present, RIFE from tools/rife): runs on the GPU machine or the laptop.
@@ -55,6 +57,9 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import retime  # noqa: E402  (exact in-betweens + synthetic shutter, shared with reelpost)
+
 WORKFLOWS = os.path.join(HERE, "realism_workflows")
 TEMPLATES = {"depth": "wan_vace_depth.json", "depth_pose": "wan_vace_depth_pose.json"}
 CREDIT_TAG = "realism"
@@ -231,7 +236,7 @@ DEFAULTS = {"model": "auto", "workflow": "depth", "control": "depth", "prompt": 
             "negative": NEGATIVE, "strength": 0.35, "people": 0.6, "vace_strength": 1.0, "steps": 20, "cfg": 5.0,
             "seed": 1, "shift": 8.0, "sampler": "uni_pc", "scheduler": "simple", "width": 720, "height": 1280,
             "fps": 16, "window": 81, "overlap": 8, "ref": "middle", "pose_resolution": 512, "upscale": True,
-            "enabled": True, "preset": None, "qa": QA, "accel": "auto"}
+            "enabled": True, "preset": None, "qa": QA, "accel": "auto", "shutter": "auto"}
 PRESET_KEYS = ("model", "workflow", "control", "prompt", "style", "negative", "strength", "people", "vace_strength",
                "steps", "cfg", "seed", "shift", "sampler", "scheduler", "width", "height", "accel")
 # what changes the generated pixels (the cache key); qa, upscale, enabled and preset do not
@@ -241,6 +246,7 @@ _TYPES = {"model": str, "workflow": str, "control": str, "prompt": str, "style":
           "shift": float, "sampler": str, "scheduler": str, "width": int, "height": int, "fps": float, "window": int,
           "accel": str,
           "overlap": int, "ref": (str, int), "pose_resolution": int, "upscale": bool, "enabled": bool,
+          "shutter": (str, float),
           "preset": (str, type(None)), "qa": dict}
 _QA_TYPES = {"track": (str, type(None)), "max_drift_px": float, "min_contrast": float, "min_match": float,
              "max_flicker": float, "sample_every": int}
@@ -283,6 +289,8 @@ def _check_settings(d, where, errs, partial=True):
             errs.append(f"{where}.{k}: {v} must be a multiple of 16")
         if k in ("steps", "fps") and v <= 0:
             errs.append(f"{where}.{k}: must be > 0")
+        if k == "shutter" and (v != "auto" if isinstance(v, str) else not 0 <= v <= 360):
+            errs.append(f"{where}.shutter: {v!r} (\"auto\" or degrees 0..360)")
         if k == "preset" and v is not None and not v.startswith("realism_preset/"):
             errs.append(f"{where}.preset: {v!r} must be realism_preset/<name>[@version]")
         if k == "ref" and isinstance(v, str) and v not in ("middle", "first", "last") and "/" not in v \
@@ -553,19 +561,38 @@ def shot_dirs(path, only=None):
 
 
 def timeline(nums, fps_src, fps=16.0, first=None, last=None):
-    """Source frame number for every frame at `fps` (nearest rendered frame: works with --every 2 and sparse look
-    frames). Returns (first, [source numbers])."""
+    """(first, [source frame numbers]): the model's frames, on a UNIFORM grid of the rendered frames.
+
+    The grid step is the rendered spacing times the whole number closest to (render rate / fps): every model frame
+    is a real rendered frame and two model frames are always the same time apart (30 fps, every frame or every 2nd
+    -> 15 fps; 60 -> 15; 24 -> 12). The old rule (nearest rendered frame at exactly 16 fps) stepped 1 or 2 frames
+    and, on an every-2nd render, repeated a frame every 8: a stall every 0.5 s in every shot (measured on the pyramid
+    reel, 2026-12-05). A grid frame that failed to render takes its nearest neighbour (see grid_step()).
+    Sparse frames (look stills far below the model's rate) keep nearest picks at `fps`: holds, not fast motion."""
     nums = sorted(nums)
     first = nums[0] if first is None else first
     last = nums[-1] if last is None else last
-    n = int(math.floor((last - first) / fps_src * fps + 1e-6)) + 1
+    inside = [n for n in nums if first <= n <= last]
+    diffs = [b - a for a, b in zip(inside, inside[1:])]
+    base = min(diffs) if diffs else 1
+    if fps_src / base >= 0.6 * fps:                                # a video: uniform grid
+        k = base * max(1, round(fps_src / base / fps))
+        grid = range(first, last + 1, k)
+    else:                                                          # sparse stills: nearest picks at `fps`
+        n = int(math.floor((last - first) / fps_src * fps + 1e-6)) + 1
+        grid = [first + i * fps_src / fps for i in range(n)]
     out = []
-    for i in range(n):
-        t = first + i * fps_src / fps
-        j = bisect.bisect_left(nums, t)
-        cand = [nums[k] for k in (j - 1, j) if 0 <= k < len(nums)]
+    for t in grid:
+        j = bisect.bisect_left(inside, t)
+        cand = [inside[k_] for k_ in (j - 1, j) if 0 <= k_ < len(inside)]
         out.append(min(cand, key=lambda x: (abs(x - t), x)))
     return first, out
+
+
+def grid_step(src):
+    """Source frames between two model frames when the timeline is uniform, else None (sparse or a hole)."""
+    d = {b - a for a, b in zip(src, src[1:])}
+    return d.pop() if len(d) == 1 and min(d) > 0 else None
 
 
 def plan_chunks(n, window=81, overlap=8):
@@ -902,6 +929,13 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
     fps_src = float(meta.get("fps", 30))
     first, src = timeline(beauty, fps_src, s["fps"])
     n16 = len(src)
+    step = grid_step(src)
+    uniform = step is not None
+    if step is None:                                               # sparse stills or a hole: approximate timing
+        step = max(1, round(fps_src / s["fps"]))
+        if len(src) > 1:
+            summary["warnings"].append(f"frames not on a uniform grid: model frames by nearest pick, output x{step}")
+    summary["fps_model"] = round(fps_src / step, 3)
     size = (s["width"], s["height"])
     bw, bh = png_size(beauty[first])
     controls = {k: frames_in(os.path.join(shot_dir, "passes", k)) for k in ("depth", "lineart", "normal", "people")}
@@ -1009,7 +1043,7 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
             t0 = time.time()
             pid = client.submit(wf)
             log(f"{sid} chunk {c['i'] + 1}/{len(chunks)}: frames {c['start']}-{c['start'] + c['valid'] - 1} "
-                f"({c['length']} at {s['fps']:g} fps) queued as {pid}")
+                f"({c['length']} at {summary['fps_model']:g} fps) queued as {pid}")
             entry = client.wait(pid, f"{sid} chunk {c['i']}")
             imgs = (entry.get("outputs", {}).get(template["meta"]["save_node"]) or {}).get("images", [])
             if len(imgs) < c["valid"]:
@@ -1067,8 +1101,12 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
                           "ok": fl_ai <= max(s["qa"]["max_flicker"], 1.5 * fl_3d)}
     # back to the shot's frame rate and size
     out_dir = os.path.join(rdir, "frames")
-    summary["frames_out"] = to_output(seq, first, fps_src, s["fps"], out_dir, (bw, bh) if s["upscale"] else size,
-                                      max(beauty) - first + 1, summary["warnings"])
+    n_out = max(beauty) - first + 1
+    shutter = shutter_for(s, meta, first, n_out) if uniform else 0.0   # no blur made between distant stills
+    summary["shutter"] = shutter if not isinstance(shutter, list) else {"per_frame": True,
+                                                                         "min": min(shutter), "max": max(shutter)}
+    summary["frames_out"] = to_output(seq, first, step, out_dir, (bw, bh) if s["upscale"] else size, n_out,
+                                      summary["warnings"], shutter)
     picks = [round(k * (n16 - 1) / 5) for k in range(6)] if n16 > 1 else [0]
     marks = {}
     if tracks and tracks.get("tracks"):
@@ -1081,34 +1119,38 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
     return _report(summary, rdir)
 
 
-def to_output(seq, first, fps_src, fps16, out_dir, size, n_src, warnings):
-    """16 fps frames -> the shot's frame numbers at fps_src (RIFE when installed, else nearest frame), resized."""
+def to_output(seq, first, step, out_dir, size, n_src, warnings, shutter=0):
+    """Model frames -> the shot's frame numbers (first, first + 1, ...), resized: post/retime.py puts RIFE's
+    in-betweens on exact 1/step times (step = source frames between two model frames, grid_step()) and adds the
+    shutter (degrees, or one angle per output frame) when the render had no motion blur of its own."""
     os.makedirs(out_dir, exist_ok=True)
-    n_out = n_src
+    for f in os.listdir(out_dir):
+        if f.endswith(".png"):
+            os.remove(os.path.join(out_dir, f))
     tmp = os.path.join(os.path.dirname(out_dir), "interp")
+    if not (RIFE and RIFE_MODEL) and (step > 1 or shutter):
+        warnings.append("RIFE not found (tools/rife): in-betweens repeat the previous model frame, no shutter")
+    got = retime.retime(seq, tmp, mult=step, shutter=shutter, n_out=n_src, log=log, rife=(RIFE, RIFE_MODEL))
+    for j, pth in enumerate(got):
+        convert(pth, os.path.join(out_dir, f"f_{first + j:04d}.png"), size)
     shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp)
-    if RIFE and RIFE_MODEL and len(seq) > 1:
-        src = os.path.join(os.path.dirname(out_dir), "rife_in")
-        shutil.rmtree(src, ignore_errors=True)
-        os.makedirs(src)
-        for i, p in enumerate(seq):
-            _link(p, os.path.join(src, f"{i + 1:08d}.png"))
-        subprocess.run([RIFE, "-i", src, "-o", tmp, "-m", RIFE_MODEL, "-n", str(n_out), "-f", "%08d.png"], check=True)
-        got = sorted(os.listdir(tmp))
-        shutil.rmtree(src, ignore_errors=True)
-    else:
-        warnings.append("RIFE not found (tools/rife): nearest-frame resampling to the shot's fps")
-        got = []
-        for j in range(n_out):
-            i = min(len(seq) - 1, round(j * fps16 / fps_src))
-            nm = f"{j + 1:08d}.png"
-            _link(seq[i], os.path.join(tmp, nm))
-            got.append(nm)
-    for j, nm in enumerate(got[:n_out]):
-        convert(os.path.join(tmp, nm), os.path.join(out_dir, f"f_{first + j:04d}.png"), size)
-    shutil.rmtree(tmp, ignore_errors=True)
-    return min(len(got), n_out)
+    return len(got)
+
+
+def shutter_for(s, meta, first, n_out):
+    """The synthetic shutter for a shot's realism output: settings "shutter" (degrees) wins; "auto" = the render's
+    own when it had no Cycles motion blur (scene.json "motion_blur": false, "shutter_curve" per frame or "shutter"
+    degrees, default 180), else 0 (the guide frames carry their blur)."""
+    v = s.get("shutter", "auto")
+    if v != "auto":
+        return float(v)
+    if meta.get("motion_blur", True) is not False:
+        return 0.0
+    curve = meta.get("shutter_curve") or {}
+    base = float(meta.get("shutter", 180.0))
+    if not curve:
+        return base
+    return [float(curve.get(str(first + j), base)) for j in range(n_out)]
 
 
 def _report(summary, rdir):
