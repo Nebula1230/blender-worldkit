@@ -209,7 +209,8 @@ modeling.apply_lod(scene)                                  # render.py runs it o
   edges left (edges ≥ 1 % of the size), image textures reading UVs without a UV map, flat materials on > 20 % of the
   surface, missing or placeholder images, texture density (px/m) vs the asset's on-screen size. Verdict ok / warn /
   fail per asset.
-- **Review:** `job.py --assets` renders 6 views per asset (4 orbits, a high one, a close-up) in a neutral studio on
+- **Review:** a set seen from inside brings cameras tagged `wk_review_cam` (rendered 9:16); a library of ≥ 8 pieces
+  gets one view per piece (≤ 48); otherwise `job.py --assets` renders 6 views per asset (4 orbits, a high one, a close-up) in a neutral studio on
   the GPU and lays out `ASSET_SHEET.png`; the run's library units come back with the results.
 - **Approval:** `<project>/assets.lock.json` pins `model/<name>@v`; `place()` uses the pinned unit, or builds the
   asset live (logged) when it is not approved yet.
@@ -222,6 +223,16 @@ modeling.apply_lod(scene)                                  # render.py runs it o
 - First run on the pyramid (2026-12-05): the stage caught `_base.add_box` winding every box inside out (the boat's
   deck and cabin) and the sledge lashing folding at its corners (rope frames twisted where the path turned
   vertical); both fixed in the kit.
+
+## fracture: Voronoi pieces, once, at build time
+
+```python
+from worldkit import fracture
+pieces = fracture.voronoi(obj, n=60, seed=3, inside=core_mat)   # closed pieces; the original hidden
+```
+Seeds are random points inside the mesh; each cell is the mesh cut by the bisector planes toward its 16 nearest seeds,
+holes filled with the `inside` material; each piece's origin is its centre (`wk_centroid`, `wk_rest`), ready to be
+animated by drivers. No add-on (Cell Fracture is an extension) and no simulation at render time.
 
 ## loops: seamless replays (Reels / TikTok auto-loop)
 

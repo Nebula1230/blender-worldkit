@@ -17,6 +17,9 @@ own until the GPU preview: the pyramid's plain blocks read as a video game).
     ob = modeling.place("jar", (x, y, 0), yaw=0.3)        # an instance of the approved unit (or built live)
     modeling.apply_lod(scene)                              # render.py does it on gpu builds
 
+A set seen from inside (a room, a corridor) brings cameras tagged "wk_review_cam": the review renders through them
+(9:16) instead of orbiting the outside.
+
 An asset entry: plugin (a registered plug-in: kind "builder" gets `size`, kind "step" its params), params, size
 (builders), dims (expected real size [x, y, z] m, for the scale check; default: size), role (hero | prop | set |
 background: polygon budget and expected on-screen size), screen_px (largest on-screen height, px of 1920; default
@@ -951,6 +954,19 @@ def render_views(name, out_dir, res=720, samples=64, dry=False):
     lo, hi = bounds(col)
     os.makedirs(os.path.join(out_dir, name), exist_ok=True)
     paths = []
+    rcams = sorted((o for o in col.all_objects if o.type == "CAMERA" and o.get("wk_review_cam")),
+                   key=lambda o: o.name)
+    if rcams:                                     # a set seen from inside: its own review cameras, 9:16
+        r.resolution_x, r.resolution_y = res, int(res * 16 / 9)
+        for k, c in enumerate(rcams):
+            sc.camera = c
+            p = os.path.join(out_dir, name, f"view_{k:02d}.png")
+            paths.append(p)
+            if not dry:
+                r.filepath = p
+                bpy.ops.render.render(write_still=True)
+        r.resolution_x = r.resolution_y = res
+        return paths
     roots = [o for o in col.objects if o.parent is None and (o.type == "MESH" or o.children)]
     if len(roots) >= EACH_MIN:                    # a library of pieces: one framed view per piece
         from mathutils import Vector

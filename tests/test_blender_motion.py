@@ -422,3 +422,25 @@ def test_loops_ring_camera_noise_and_check(tmp_path):
     assert res["start"] == [15.0, 0.0] and abs(res["quarter"][0]) < 0.01 and abs(res["quarter"][1] - 15.0) < 0.01
     assert any(k.endswith(">drift") for k in res["bad"])
     assert "lambda" not in res["expr"] and res["valid"]
+
+
+def test_voronoi_fracture_pieces_fill_the_solid(tmp_path):
+    """worldkit.fracture: closed pieces whose volumes add up to the solid's, cut faces on the inside material."""
+    res = run_blender(tmp_path, """
+        import bmesh
+        from worldkit import fracture, modeling
+        me = bpy.data.meshes.new("ball"); bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=3, radius=1.0); bm.to_mesh(me); bm.free()
+        ob = bpy.data.objects.new("ball", me); bpy.context.scene.collection.objects.link(ob)
+        me.materials.append(bpy.data.materials.new("skin"))
+        core = bpy.data.materials.new("core")
+        vol0 = modeling.signed_volume(me)
+        pieces = fracture.voronoi(ob, n=20, seed=4, inside=core)
+        vols = [modeling.signed_volume(p.data) for p in pieces]
+        inner = sum(1 for p in pieces for f in p.data.polygons if p.data.materials[f.material_index].name == "core")
+        RESULT = {"n": len(pieces), "vol0": vol0, "sum": sum(vols), "neg": sum(v < 0 for v in vols),
+                  "open": max(modeling.open_share(p.data) for p in pieces), "inner": inner, "hidden": ob.hide_render}
+    """)
+    assert res["n"] >= 15 and res["neg"] == 0 and res["hidden"] and res["inner"] > 0
+    assert abs(res["sum"] - res["vol0"]) / res["vol0"] < 0.05, res
+    assert res["open"] < 0.02, res

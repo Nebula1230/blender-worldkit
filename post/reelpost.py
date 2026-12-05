@@ -925,7 +925,8 @@ def sheet(cells, cols, cw, ch, band, texts, out, work, name):
     inputs, g, lay = [], [], []
     for i, p in enumerate(cells):
         inputs += ["-i", p]
-        g.append(f"[{i}:v]scale={cw}:{ch}:flags=area,format=rgb24,pad={cw}:{ch + band}:0:{band}:0x181818[c{i}]")
+        g.append(f"[{i}:v]scale={cw}:{ch}:force_original_aspect_ratio=decrease:flags=area,format=rgb24,"
+                 f"pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:0x181818,pad={cw}:{ch + band}:0:{band}:0x181818[c{i}]")
         lay.append(f"{(i % cols) * cw}_{(i // cols) * (ch + band)}")
     ass = os.path.join(work, f"{name}.ass")
     ass_file(ass, W, H, [(c * cw + 6, r * (ch + band) + 3, t) for (r, c, t) in texts], fs=max(11, band // 3))
