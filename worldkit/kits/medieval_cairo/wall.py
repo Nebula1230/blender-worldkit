@@ -5,6 +5,7 @@ import random
 import bmesh
 import bpy
 from mathutils import Matrix, Vector
+from worldkit.modeling import tag as _tag_asset  # noqa: E402  (asset stage: live deepening)
 
 CONFIG = {"pbr": None, "res": "2k",
           # textures without their own block pattern (each mesh stone is already a block)
@@ -185,5 +186,6 @@ def wall(name, length=12.0, height=6.0, origin=(0.0, 0.0, 0.0), facing=0.0, seed
     root.matrix_world = Matrix.Translation(Vector(origin)) @ Matrix.Rotation(facing, 4, "Z")
     print(f"[medieval_cairo] {name}: {length:.0f} x {height:.0f} m, {n_rough} stones, {n_white} reused casing blocks"
           + (", doorway" if arch else ""), flush=True)
+    _tag_asset(root, "medieval_cairo.wall")
     return root, hero
 

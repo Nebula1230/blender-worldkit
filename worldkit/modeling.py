@@ -709,6 +709,63 @@ def save(name, col, entry, report):
     return f"model/{it['name']}@{it['version']}"
 
 
+def tag(objs, plugin):
+    """Mark what a kit builder made with its plug-in name (the object and its children): the asset stage's live
+    deepening finds them in any shot. Returns `objs` unchanged."""
+    import bpy
+    items = objs if isinstance(objs, (list, tuple)) else [objs]
+    for o in items:
+        if isinstance(o, bpy.types.Object):
+            for x in [o] + list(o.children_recursive):
+                x["wk_asset_kind"] = plugin
+    return objs
+
+
+def deepen_live(scene=None, src=None, project_dir=None, log_=None):
+    """Shots build their objects with their own parameters (a 14 m or a 34 m boat, a block with its own marked face),
+    so one approved unit cannot replace them. Instead, every mesh a kit builder made (tag()) whose plug-in has an
+    approved asset in <project>/assets.lock.json gets that asset's deepening: normals, smoothing, bevels, wear.
+    Shared mesh data is deepened once. Returns {plugin: meshes deepened}."""
+    import bpy
+    say = log_ or log
+    sc = scene or bpy.context.scene
+    project_dir = project_dir or os.environ.get("WORLDKIT_ASSET_DIR")
+    src = src or os.environ.get("WORLDKIT_ASSET_LIST")
+    lock = read_lock(project_dir) if project_dir else {}
+    if not lock or not src:
+        return {}
+    assets = load_assets(src)
+    approved = {}
+    for name in lock:
+        if name in assets:
+            approved.setdefault(assets[name]["plugin"], assets[name])
+    done, seen = {}, set()
+    for o in sc.objects:
+        kind = o.get("wk_asset_kind")
+        if kind not in approved or o.type != "MESH" or o.data is None or o.data.name in seen:
+            continue
+        if o.data.users > 1 and any(m.type == "ARMATURE" for m in o.modifiers):
+            continue
+        seen.add(o.data.name)
+        entry = approved[kind]
+        cfg = dict(ENHANCE, **(entry.get("enhance") or {}))
+        size = tuple(max(1e-3, d) for d in o.dimensions)
+        fix_normals(o)
+        if cfg["smooth"]:
+            smooth(o, cfg["smooth_angle"])
+        if cfg["bevel"] and len(o.data.polygons) <= MAX_BEVEL_FACES:
+            bevel(o, cfg, size)
+        if cfg["wear"] and len(o.data.vertices) <= 2_000_000:
+            wear_attributes(o)
+            for ms in o.material_slots:
+                wear_material(ms.material, cfg["edge_lighten"], cfg["cavity_darken"])
+        done[kind] = done.get(kind, 0) + 1
+    if done:
+        say(f"live deepening (approved assets): {done}")
+    sc["wk_deepened"] = json.dumps(done)
+    return done
+
+
 _PLACED = {}
 
 

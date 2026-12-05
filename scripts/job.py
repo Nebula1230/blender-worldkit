@@ -652,6 +652,11 @@ def main():
     # the manifest's env shapes the builds: part of the build key (scripts/buildkey.py)
     env["WORLDKIT_BUILD_ENV"] = ",".join(sorted(set(filter(None, os.environ.get("WORLDKIT_BUILD_ENV", "").split(",")))
                                                 | set(m.get("env", {}))))
+    if m.get("assets"):                                     # builds deepen what the approved assets' kits make
+        asrc = m["assets"] if os.path.isabs(m["assets"]) else \
+            os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), m["assets"]))
+        env.setdefault("WORLDKIT_ASSET_LIST", asrc)
+        env.setdefault("WORLDKIT_ASSET_DIR", os.path.dirname(asrc))
     if "--assets" in args:                                  # the asset modeling stage, not the shots
         sys.exit(run_assets(m, path, out, out_root, env, only, args))
     shots = [s for s in m["shots"] if only is None or s["id"] in only]

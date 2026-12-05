@@ -26,6 +26,7 @@ from mathutils import Matrix, Vector
 from ._base import CONFIG, add_box, link, rope
 from .materials import M_core, M_reed, M_tura, linen, planks, reed_mat, rough_wood
 from .stone import block_obj
+from worldkit.modeling import tag as _tag_asset  # noqa: E402  (asset stage: live deepening)
 
 WATER_Z = 0.4                                     # water surface 0.4 m above the boat origin
 NOMINAL_HANDS = Vector((0.0, -0.40, 1.50))        # agent space (-Y forward): mid-stroke grip when unknown
@@ -542,7 +543,7 @@ def boat(name, loc, heading, L=20.0, cargo=4, crew=5, sail=True, seed=0, white=T
     root["wk_boat"] = dict(L=L, W=W, Dp=Dp, water=WATER_Z, beam=2 * W + 0.1)
     root.location = loc
     root.rotation_euler = (0, 0, heading)
-    return root
+    return _tag_asset(root, "egypt_ok.boat")
 
 
 def _rig(name, fl, L, W, Dp, xm, sheer, wood, rnd):

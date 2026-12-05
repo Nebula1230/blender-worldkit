@@ -340,3 +340,53 @@ def test_asset_stage_models_checks_stores_and_places(tmp_path, monkeypatch):
     assert res["ref"] == "model/crate@1" and res["lock"] == "model/crate@1"
     assert res["near"] == "AS_crate" and res["far"] == "AS_crate~L8" and res["lod"]["per_level"] == [1, 0, 1]
     assert res["views"] == 6 and all(res["framed"])
+
+
+def test_live_deepening_of_approved_kit_objects(tmp_path):
+    """Shots build kit objects with their own parameters: an approved asset's plug-in deepens every object that
+    plug-in made in the shot (tag + deepen_live); objects of unapproved plug-ins stay untouched."""
+    res = run_blender(tmp_path, f"""
+        import json, os
+        from worldkit import modeling as M
+        def box(name, plugin):
+            bpy.ops.mesh.primitive_cube_add()
+            o = bpy.context.object; o.name = name
+            for _ in range(2):
+                bpy.ops.object.mode_set(mode="EDIT"); bpy.ops.mesh.subdivide(); bpy.ops.object.mode_set(mode="OBJECT")
+            m = bpy.data.materials.new(name + "_m"); m.use_nodes = True; o.data.materials.append(m)
+            return M.tag(o, plugin)
+        a = box("boat_a", "egypt_ok.boat"); b = box("boat_b", "egypt_ok.boat"); c = box("wall", "medieval_cairo.wall")
+        src = os.path.join({str(tmp_path)!r}, "assets.json")
+        json.dump({{"cargo_boat": {{"plugin": "egypt_ok.boat"}}, "street_wall": {{"plugin": "medieval_cairo.wall"}}}}, open(src, "w"))
+        json.dump({{"cargo_boat": {{"ref": "model/cargo_boat@1"}}}}, open(os.path.join({str(tmp_path)!r}, "assets.lock.json"), "w"))
+        done = M.deepen_live(bpy.context.scene, src, {str(tmp_path)!r})
+        RESULT = {{"done": done, "polys": [len(o.data.polygons) for o in (a, b, c)],
+                  "wear": [o.data.attributes.get("wk_wear") is not None for o in (a, b, c)]}}
+    """)
+    assert res["done"] == {"egypt_ok.boat": 2}
+    assert res["polys"][0] > 96 and res["polys"][1] > 96 and res["polys"][2] == 96      # bevelled / untouched
+    assert res["wear"] == [True, True, False]
+
+
+def test_library_order_is_the_same_built_or_loaded(tmp_path):
+    """The same seeds must pick the same agents whether the library was built in this run or loaded from its file
+    (the file lists b10 before b2: shot D got two different twins)."""
+    if not os.path.exists(os.path.join(CMU, "07_01.bvh")):
+        pytest.skip("CMU clips not here")
+    body = "dict(age=0.4 + i * 0.02, muscle=0.5, weight=0.5, height=0.5, proportions=0.5)"
+    script = f"""
+        from worldkit import agents as AG
+        try:
+            AG.load_or_build({{"walk": dict(clip="07_01", walker=True, phases=1)}}, [{body} for i in range(11)],
+                             costume=None, cache={str(tmp_path / "c")!r}, version="t", frames=40,
+                             clips=[{CMU!r}], mocap_cache={str(tmp_path / "mc")!r})
+        except Exception as e:
+            RESULT = {{"skip": f"{{type(e).__name__}}: {{e}}"}}
+        else:
+            RESULT = [c.name for c in AG.LIB["walk"]]
+    """
+    built = run_blender(tmp_path, script)
+    if isinstance(built, dict):
+        pytest.skip(built["skip"])
+    loaded = run_blender(tmp_path, script)                       # the file exists now: loaded
+    assert built == loaded and built.index("AG_walk_2_0") < built.index("AG_walk_10_0")

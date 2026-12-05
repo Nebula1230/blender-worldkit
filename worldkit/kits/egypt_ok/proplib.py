@@ -20,6 +20,7 @@ from mathutils import Matrix, Vector, noise
 from ... import camps, instancing
 from ._base import CONFIG, FOOTPRINTS, VSETS, log, mat_basic, rng
 from .materials import M_bark, M_core, M_gypsum, M_jar, M_reed, M_wood, rope_fibre
+from worldkit.modeling import tag as _tag_asset  # noqa: E402  (asset stage: live deepening)
 
 instancer = instancing.instancer
 _gn_group = instancing.group_with_base
@@ -341,6 +342,7 @@ def props():
         kinds.setdefault(k, []).append(i)
     col = _variant_collection("props", [o for _, o in items])
     VSETS["props"], VSETS["props_kinds"] = col, kinds
+    _tag_asset(list(col.all_objects), "egypt_ok.props")
     return col, kinds
 
 

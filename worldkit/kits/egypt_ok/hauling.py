@@ -20,6 +20,7 @@ from ._base import link
 from .materials import rope_fibre, timber
 from .proplib import _obj
 from .stone import block_obj
+from worldkit.modeling import tag as _tag_asset  # noqa: E402  (asset stage: live deepening)
 
 RUNNER_W, RUNNER_H = 0.16, 0.16                   # squared runner section (m)
 BEAM_W, BEAM_H = 0.13, 0.10                       # crossbeams
@@ -183,4 +184,4 @@ def sledge(name, loc, facing=0.0, block_size=(1.3, 1.0, 0.85), block_mat=None):
     lash(root, size=block_size)
     root["front"] = [0, L / 2, 0.35]
     root["wk_sledge"] = dict(L=L, deck=DECK, gauge=GAUGE)
-    return root
+    return _tag_asset(root, "egypt_ok.sledge")

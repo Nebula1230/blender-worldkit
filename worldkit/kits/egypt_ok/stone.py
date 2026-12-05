@@ -16,6 +16,7 @@ check `stone_clean` (registered here) flags a block tagged wk_ground_contact who
 """
 import math
 import random
+from worldkit.modeling import tag as _tag_asset  # noqa: E402  (asset stage: live deepening)
 
 try:                                                     # pile_plan / check_piles run without Blender
     import bmesh
@@ -171,7 +172,7 @@ def block_obj(name, x0, x1, y0, y1, z0, z1, material):
     o["detailed"] = 1
     o.location = ((x0 + x1) / 2, (y0 + y1) / 2, z0)
     o.scale = (L / src["dims"][0], D / src["dims"][1], H / src["dims"][2])
-    return o
+    return _tag_asset(o, "egypt_ok.block")
 
 
 GEAR_KINDS = ("lever", "coil", "wedge", "basket", "jar", "tool", "pounder")
@@ -457,7 +458,7 @@ def hero_block(name, size, seed=2560, mat=None, chips=(0, 1), chip=(0.03, 0.07),
     ob["detailed"] = 1
     ob["dims"] = (L, Dp, H)
     ob["wk_hero_seed"] = seed
-    return ob
+    return _tag_asset(ob, "egypt_ok.block")
 
 
 # ---------------------------------------------------------------- pyramid courses

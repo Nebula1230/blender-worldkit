@@ -33,3 +33,4 @@
 | Boxes from the Egypt kit render with odd bump / backface shading | `_base.add_box` wound every face inward | fixed winding; the asset stage reverses inside-out solids and QA flags `inverted` |
 | A rope folds into a flat crease where it turns up or down | `_rope_bm` built each ring frame from tangent × up, which jumps when the path turns vertical | parallel-transport frames + rounded corners (`_round_corners`) |
 | A shot shows an object nobody reviewed | objects were built inline in shot code | the asset stage (`worldkit.modeling`, `job.py --assets`, `assets.lock.json`) |
+| A shot's people change between runs with the same seeds | the agent library listed its agents in build order when built in the run, alphabetically (b10 before b2) when loaded from its file | `agents._order` sorts both the same way |

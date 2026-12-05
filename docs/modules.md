@@ -213,6 +213,12 @@ modeling.apply_lod(scene)                                  # render.py runs it o
   the GPU and lays out `ASSET_SHEET.png`; the run's library units come back with the results.
 - **Approval:** `<project>/assets.lock.json` pins `model/<name>@v`; `place()` uses the pinned unit, or builds the
   asset live (logged) when it is not approved yet.
+- **Live deepening** (shots that build kit objects with their own parameters: boats of every length, the hero block
+  with its own marked face): kit builders tag what they make (`modeling.tag(obj, "egypt_ok.boat")`), and every build
+  of a job with an `"assets"` list (job.py sets `WORLDKIT_ASSET_LIST` / `WORLDKIT_ASSET_DIR`) runs
+  `modeling.deepen_live`: each tagged mesh whose plug-in has an APPROVED asset gets that asset's deepening (normals,
+  smoothing, bevels, wear), shared mesh data once. The lock and the list are build inputs (a new approval, a new
+  build). Unapproved plug-ins stay as they are.
 - First run on the pyramid (2026-12-05): the stage caught `_base.add_box` winding every box inside out (the boat's
   deck and cabin) and the sledge lashing folding at its corners (rope frames twisted where the path turned
   vertical); both fixed in the kit.

@@ -411,6 +411,9 @@ def _build_key(mod, scene_path, args, quality):
             continue
         files.append(f)
     files += [os.path.join(os.path.dirname(os.path.abspath(scene_path)), p) for p in getattr(mod, "BUILD_INPUTS", [])]
+    if os.environ.get("WORLDKIT_ASSET_LIST"):        # approvals change the live deepening: a new lock, a new build
+        files += [os.environ["WORLDKIT_ASSET_LIST"],
+                  os.path.join(os.environ.get("WORLDKIT_ASSET_DIR", ""), "assets.lock.json")]
     inp = buildkey.inputs(scene_path, args, quality, files, getattr(mod, "BUILD_ENV", ()),
                           getattr(mod, "BUILD_QUALITY_INDEPENDENT", False))
     return {"build_inputs": inp, "build_key": buildkey.key(inp)}
@@ -477,6 +480,12 @@ def build(scene_path, out, quality, args):
     sc = step("scene", mod.build, quality, args)
     if sc is None:
         sc = bpy.context.scene
+    if os.environ.get("WORLDKIT_ASSET_LIST"):         # approved assets' deepening on what the kits built
+        try:
+            from worldkit import modeling
+            step("deepen", modeling.deepen_live, sc)
+        except Exception as e:                    # noqa: BLE001
+            print(f"[render] live deepening skipped ({type(e).__name__}: {e})", flush=True)
     if quality.startswith("gpu") and "worldkit.agents" in sys.modules:
         try:                                      # people small on screen skin decimated meshes (scene sync)
             step("lod", sys.modules["worldkit.agents"].apply_lod, sc)

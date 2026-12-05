@@ -1437,6 +1437,21 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
                                    lambda tmp: _build_lib(tmp, roles, build_kw, version, name))
 
 
+def _natural(col):
+    """Sort key: AG_walk_b2_0 before AG_walk_b10_0 (numbers compared as numbers)."""
+    import re
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", col.name)]
+
+
+def _order(d):
+    """Every role's agents in one fixed order, whether the library was just built or loaded from its file (the
+    file lists them alphabetically, b10 before b2: the same seeds picked other agents, so a shot built with the
+    library made in its own run differed from one that loaded it; 2026-12-05, two new twins in shot D)."""
+    for k in d:
+        d[k].sort(key=_natural)
+    return d
+
+
 def _load_lib(path):
     """Append the cached library's agent collections (LIB by kind, look variants in LOOKS)."""
     t0 = time.time()
@@ -1445,6 +1460,8 @@ def _load_lib(path):
     for col in dst.collections:
         kind = col.get("kind", col.name.split("_")[1])
         (LOOKS if col.get("look") is not None else LIB).setdefault(kind, []).append(col)
+    _order(LIB)
+    _order(LOOKS)
     log(f"loaded {sum(len(v) for v in LIB.values())} agents (+{sum(len(v) for v in LOOKS.values())} look "
         f"variants) from {path} in {time.time() - t0:.1f} s")
     return LIB
@@ -1461,6 +1478,8 @@ def _build_lib(path, roles, build_kw, version, name):
             LOOKS[k[:-5]] = v
         else:
             LIB[k] = v
+    _order(LIB)
+    _order(LOOKS)
     for img in bpy.data.images:                       # skin, eye and brow textures travel inside the cache
         if img.source == "FILE" and not img.packed_file and img.filepath:
             img.pack()
