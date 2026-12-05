@@ -180,6 +180,43 @@ retime.retime(paths, "out/", mult=1, shutter=[180, 90, ...]) # blur only, one an
 - Used by `realism.to_output` (Wan frames → the shot's fps) and `reelpost.prepare_sequence` (`--step 2`, and the
   shutter of a render made without motion blur). AI-pass outputs and look stills never get a second blur.
 
+## modeling: the asset modeling stage (before the shots)
+
+Every object a video shows is modeled on its own, deepened, checked and reviewed BEFORE the shots use it (shots used
+to build their objects inline; nothing looked at an object alone until the GPU preview).
+
+```bash
+python3 scripts/assets.py check  pyramid/blender/assets.py          # the ASSETS list: plug-ins, params, roles, sizes
+python3 scripts/assets.py build  pyramid/blender/assets.py OUT      # model + deepen + QA + library (Blender, CPU)
+python3 scripts/cloud.py launch  pyramid/gpu/job.json --assets      # the same + turntable views on a GPU (~$0.05)
+python3 scripts/assets.py status  --job pyramid/gpu/job.json        # approved / latest / verdict
+python3 scripts/assets.py approve --job pyramid/gpu/job.json hero_block,sledge   # or --all-ok
+```
+```python
+from worldkit import modeling
+ob = modeling.place("sledge", (x, y, 0), yaw=0.3, project_dir=PROJECT, assets=ASSETS)   # approved unit, else built live
+modeling.apply_lod(scene)                                  # render.py runs it on gpu builds
+```
+- **The list** (`ASSETS` in a project module, or JSON): `plugin` (a registered builder or step), `params`, `size`
+  (builders), `dims` (the real size the scale check expects), `role` (hero / set / prop / background: triangle budget
+  and expected on-screen size), `screen_px`, `enhance` (overrides of `ENHANCE`), `tags`. The asset is what the
+  plug-in returns plus its children; kit caches and prototypes made on the side stay out.
+- **Deepening** (each step skips what it cannot improve): inside-out solids reversed; smooth shading by angle on
+  faceted meshes; bevels on razor-sharp hard edges (2 segments, width from the object's size); `wk_wear` /
+  `wk_cavity` point attributes read by its materials (worn edges lighter, creases darker and rougher; meshes without
+  them render as before); LOD collections `AS_<name>~L25` / `~L8`.
+- **QA by numbers** (`ASSETS.md`): scale vs dims, triangles vs role budget, inverted solids, open meshes (info), razor
+  edges left (edges ≥ 1 % of the size), image textures reading UVs without a UV map, flat materials on > 20 % of the
+  surface, missing or placeholder images, texture density (px/m) vs the asset's on-screen size. Verdict ok / warn /
+  fail per asset.
+- **Review:** `job.py --assets` renders 6 views per asset (4 orbits, a high one, a close-up) in a neutral studio on
+  the GPU and lays out `ASSET_SHEET.png`; the run's library units come back with the results.
+- **Approval:** `<project>/assets.lock.json` pins `model/<name>@v`; `place()` uses the pinned unit, or builds the
+  asset live (logged) when it is not approved yet.
+- First run on the pyramid (2026-12-05): the stage caught `_base.add_box` winding every box inside out (the boat's
+  deck and cabin) and the sledge lashing folding at its corners (rope frames twisted where the path turned
+  vertical); both fixed in the kit.
+
 ## post kit: one reel spec → finished reel
 
 Everything after the frames (text layer, voice, music, edit, mix) is driven by one `reel.json`; no shot id appears in the code. Full reference (spec schema, components, steps): [pipeline.md](pipeline.md#post-production-the-reel-spec-and-the-post-kit).

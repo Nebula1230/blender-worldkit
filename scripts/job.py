@@ -562,6 +562,41 @@ def build_all(cmds, env, max_builds=None, shots=()):
     return len(failed)
 
 
+def run_assets(m, path, out, out_root, env, only, args):
+    """job.py --assets: model, deepen and check every asset of the manifest's "assets" list (worldkit/modeling.py,
+    CPU), render each one's review views (GPU), lay out OUT/assets/ASSET_SHEET.png and pack the run (the library
+    units it made come back with it). --only names assets. Returns the exit code."""
+    src = m.get("assets")
+    if not src:
+        print('--assets: the manifest has no "assets" entry (the ASSETS list, relative to job.json)', flush=True)
+        return 2
+    src = src if os.path.isabs(src) else os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), src))
+    aout = os.path.join(out, "assets")
+    os.makedirs(aout, exist_ok=True)
+    t0 = time.time()
+    tool = os.path.join(REPO, "scripts", "assets.py")
+    extra = ["--only", ",".join(sorted(only))] if only else []
+    env = dict(env, WORLDKIT_GPU_MACHINE=env.get("WORLDKIT_GPU_MACHINE", "1"))
+    print(f"== assets: {src} -> {aout}", flush=True)
+    rc = subprocess.call([sys.executable, tool, "build", src, aout] + extra, env=env)
+    if os.path.exists(os.path.join(aout, "assets.json")):
+        rc2 = subprocess.call([sys.executable, tool, "sheet", aout] + extra, env=env)
+        rc = rc or rc2
+    with open(os.path.join(aout, "JOB_REPORT.md"), "w") as fh:
+        fh.write(f"# Job report: {m.get('name')} (assets)\n\n- exit {rc}, {(time.time() - t0) / 60:.1f} min\n"
+                 f"- see ASSETS.md (QA) and ASSET_SHEET.png (review), then on the laptop: "
+                 f"python3 <engine>/scripts/assets.py approve --job <project>/job.json NAMES\n")
+    if "--pack" in args or (m.get("results") or {}).get("auto_pack"):
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import results as _res
+            arc = _res.pack(path, "assets", out_root=out_root, since=t0)
+            print(f"\nRESULTS {arc}", flush=True)
+        except BaseException as e:                          # packing never fails the run
+            print(f"results not packed ({type(e).__name__}: {e})", flush=True)
+    return rc
+
+
 def main():
     args = sys.argv[1:]
     if "--list" in args:
@@ -617,6 +652,8 @@ def main():
     # the manifest's env shapes the builds: part of the build key (scripts/buildkey.py)
     env["WORLDKIT_BUILD_ENV"] = ",".join(sorted(set(filter(None, os.environ.get("WORLDKIT_BUILD_ENV", "").split(",")))
                                                 | set(m.get("env", {}))))
+    if "--assets" in args:                                  # the asset modeling stage, not the shots
+        sys.exit(run_assets(m, path, out, out_root, env, only, args))
     shots = [s for s in m["shots"] if only is None or s["id"] in only]
     if after_only:
         if not m.get("after"):

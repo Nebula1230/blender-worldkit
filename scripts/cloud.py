@@ -72,7 +72,7 @@ DEFAULT_BUDGET = 2.0           # $ per video when neither --budget nor job.json 
 MODEL_CACHE = "model-cache"     # AI model files and realism_bench.json, shared by the machines (cloud_boot.sh)
 DEFAULT_DATA_EXCLUDE = ["hf/**"]
 SYNC_EXCLUDE = ["**/__pycache__/**", "*.blend1", "*.pyc", "*.part"]
-MODES = {"preview": ["--preview"], "look": ["--look"], "final": [], "probe": ["--probe"]}
+MODES = {"preview": ["--preview"], "look": ["--look"], "final": [], "probe": ["--probe"], "assets": ["--assets"]}
 DEFAULT_QUERY = "num_gpus=1 verified=true rentable=true reliability>0.99 inet_down>=500 cuda_max_good>=12.6"   # the ai image's PyTorch: a CUDA 12.6 build
 
 
@@ -887,7 +887,8 @@ def cmd_launch(a):
                     + "\n    ".join(r["dirty"][:10]) + "\n  commit them, or --allow-dirty to run the last commit")
         if eng["dir"] == proj["dir"]:
             proj = {**proj, "dir": proj["dir"] + "-project"}
-        mode = "look" if a.look else "final" if a.final else "probe" if a.probe else "preview"
+        mode = "look" if a.look else "final" if a.final else "probe" if a.probe else \
+            "assets" if a.assets else "preview"
         run = run_id(m["name"], mode)
         job_args = MODES[mode] + ["--pack"] + a.job_args + skip_tasks(m, job_path, a.job_args)
         a.target = a.target or default_target(m, mode, a.job_args)
@@ -1320,6 +1321,10 @@ def main(argv=None):
     m.add_argument("--probe", action="store_true",
                    help="measure the final first: 2 frames per shot at final quality (job.py --probe); its PROBE.md "
                         "gives the hours and dollars the final needs")
+    m.add_argument("--assets", action="store_true",
+                   help="the asset modeling stage (job.py --assets): model, deepen and check every asset of the "
+                        "job's \"assets\" list, render its review views, bring the library units and ASSET_SHEET.png "
+                        "back; approve them on the laptop (scripts/assets.py approve)")
     la.add_argument("--resume", metavar="RUN")
     la.add_argument("--seed", metavar="RUN", action="append",
                     help="start from this earlier run's outputs (repeatable, later wins): frames on disk are "

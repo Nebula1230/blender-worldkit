@@ -482,6 +482,11 @@ def build(scene_path, out, quality, args):
             step("lod", sys.modules["worldkit.agents"].apply_lod, sc)
         except Exception as e:                    # noqa: BLE001
             print(f"[render] agent LOD skipped ({type(e).__name__}: {e})", flush=True)
+    if quality.startswith("gpu") and "worldkit.modeling" in sys.modules:
+        try:                                      # placed approved assets: LOD by on-screen size
+            step("asset_lod", sys.modules["worldkit.modeling"].apply_lod, sc)
+        except Exception as e:                    # noqa: BLE001
+            print(f"[render] asset LOD skipped ({type(e).__name__}: {e})", flush=True)
     if quality.startswith("gpu") and os.environ.get("WORLDKIT_FREEZE", "1") != "0":
         from worldkit import gpu                  # no per-frame CPU work that would leave the GPU idle
         step("freeze", gpu.freeze_for_gpu, sc)

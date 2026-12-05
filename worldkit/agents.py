@@ -2594,9 +2594,9 @@ def lod_collection(col, ratio):
     return new
 
 
-def screen_heights(scene, instances, camera=None, samples=LOD_SAMPLES):
+def screen_heights(scene, instances, camera=None, samples=LOD_SAMPLES, height=None):
     """{instance name: largest on-screen height (px of a 1920-high frame) over `samples` frames of the shot},
-    0 when never in frame (10 % margin)."""
+    0 when never in frame (10 % margin). height(instance) -> metres (default: a person, PERSON_H)."""
     from bpy_extras.object_utils import world_to_camera_view
     cam = camera or scene.camera
     out = {e.name: 0.0 for e in instances}
@@ -2611,7 +2611,7 @@ def screen_heights(scene, instances, camera=None, samples=LOD_SAMPLES):
         for e in instances:
             M = e.matrix_world
             feet = M.translation
-            head = M @ Vector((0.0, 0.0, PERSON_H))
+            head = M @ Vector((0.0, 0.0, height(e) if height else PERSON_H))
             a, b = world_to_camera_view(scene, cam, feet), world_to_camera_view(scene, cam, head)
             if a.z <= 0 and b.z <= 0:
                 continue

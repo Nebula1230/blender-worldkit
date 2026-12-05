@@ -264,6 +264,7 @@ Compare the `FRAME … s` lines and the stills, then update the table above with
 
 ```bash
 python3 scripts/cloud.py launch JOB.json --probe --target render --max-hours 1.5 -- --every 2 --only D,E
+python3 scripts/cloud.py launch JOB.json --assets             # the asset stage: models + review sheet (job.json "assets")
 python3 scripts/job.py --probe --every 2                   # the same on a GPU machine you already have
 python3 scripts/costplan.py JOB.json out/<name>/final [other-run/final ...] --every 2 --price 0.43
 ```

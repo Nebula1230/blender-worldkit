@@ -47,15 +47,45 @@ def _prism(bm, pts, half_w, h, taper=None):
     bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
 
 
+def _round_corners(pts, r, min_turn_deg=25.0, steps=4):
+    """The polyline with every turn sharper than min_turn_deg replaced by an arc of radius ~r (clamped to half of
+    each neighbouring segment): a rope bends, it does not fold."""
+    out = [pts[0]]
+    for i in range(1, len(pts) - 1):
+        p0, p1, p2 = pts[i - 1], pts[i], pts[i + 1]
+        d0, d1 = (p1 - p0), (p2 - p1)
+        if d0.length < 1e-6 or d1.length < 1e-6:
+            continue
+        turn = d0.angle(d1)
+        if math.degrees(turn) < min_turn_deg:
+            out.append(p1)
+            continue
+        cut = min(r * math.tan(turn / 2), d0.length * 0.45, d1.length * 0.45)
+        a, b = p1 - d0.normalized() * cut, p1 + d1.normalized() * cut
+        for k in range(steps + 1):                       # quadratic Bezier a -> p1 -> b (tangent at both ends)
+            u = k / steps
+            out.append(a * (1 - u) ** 2 + p1 * 2 * u * (1 - u) + b * u * u)
+    out.append(pts[-1])
+    return out
+
+
 def _rope_bm(bm, pts, r=ROPE_R, sides=6):
-    """A rope tube along pts, both ends capped."""
-    pts = [Vector(p) for p in pts]
+    """A rope tube along pts, both ends capped: corners rounded, ring frames carried along the rope (parallel
+    transport) so the tube never twists or folds where the path turns vertical (the asset stage found the old
+    sledge lashing folded at every corner: 33 % of its length razor-sharp creases)."""
+    pts = _round_corners([Vector(p) for p in pts], r * 2.5)
     rings = []
+    a = None
     for i, p in enumerate(pts):
         t = (pts[min(i + 1, len(pts) - 1)] - pts[max(i - 1, 0)]).normalized()
-        a = t.cross(Vector((0, 0, 1)))
-        if a.length < 1e-4:
-            a = t.cross(Vector((1, 0, 0)))
+        if a is None:
+            a = t.cross(Vector((0, 0, 1)))
+            if a.length < 1e-4:
+                a = t.cross(Vector((1, 0, 0)))
+        else:
+            a = a - t * a.dot(t)                          # the previous frame, turned onto this ring's plane
+            if a.length < 1e-6:
+                a = t.cross(Vector((0, 0, 1))) if t.cross(Vector((0, 0, 1))).length > 1e-4 else t.cross(Vector((1, 0, 0)))
         a.normalize()
         b = t.cross(a)
         rings.append([bm.verts.new(p + (a * math.cos(2 * math.pi * k / sides) + b * math.sin(2 * math.pi * k / sides)) * r)
@@ -142,7 +172,7 @@ def sledge(name, loc, facing=0.0, block_size=(1.3, 1.0, 0.85), block_mat=None):
                 z0, z1 = 0.025, DECK + ROPE_R * 0.7
                 loop = [(s * GAUGE - hx, y + dy, z0), (s * GAUGE - hx, y + dy, z1), (s * GAUGE + hx, y + dy + 0.008, z1),
                         (s * GAUGE + hx, y + dy + 0.008, z0), (s * GAUGE - hx * 0.6, y + dy + 0.016, z0 - 0.004)]
-                _rope_bm(bm, loop, ROPE_R * 0.7, 5)
+                _rope_bm(bm, loop, ROPE_R * 0.7, 8)        # 8 sides: 5 read as a faceted bar up close (asset QA)
     la = link(_obj(name + "_lash", bm, rope_m, True))
     la.parent = root
     bx, by, bz = block_size

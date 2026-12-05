@@ -30,3 +30,6 @@
 | Fingers twitch on CMU roles | the CMU finger channels are noise | `apply_clip(relax_fingers=True)` |
 | Garment QA flags far people's skirts as drifting | LOD copies kept the full mesh's anchor vertex indices | `lod_collection` drops `wk_anchor_idx` (the check uses the decimated `ag_hem` attribute) |
 | People QA flags rope hands on a crew that stands braced before it walks | the check took visibility once (static flag): it measured the hidden walkers | `peopleqa` keeps people with keyed visibility and skips them on frames where they are hidden |
+| Boxes from the Egypt kit render with odd bump / backface shading | `_base.add_box` wound every face inward | fixed winding; the asset stage reverses inside-out solids and QA flags `inverted` |
+| A rope folds into a flat crease where it turns up or down | `_rope_bm` built each ring frame from tangent × up, which jumps when the path turns vertical | parallel-transport frames + rounded corners (`_round_corners`) |
+| A shot shows an object nobody reviewed | objects were built inline in shot code | the asset stage (`worldkit.modeling`, `job.py --assets`, `assets.lock.json`) |

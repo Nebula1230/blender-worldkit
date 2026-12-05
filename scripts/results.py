@@ -276,7 +276,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pack")
     p.add_argument("job")
-    p.add_argument("--mode", default="final", choices=("look", "preview", "final"))
+    p.add_argument("--mode", default="final", choices=("look", "preview", "final", "assets"))
     p.add_argument("--out")
     p.add_argument("--with-blend", action="store_true")
     i = sub.add_parser("import")

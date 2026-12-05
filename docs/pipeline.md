@@ -1,5 +1,11 @@
 # Pipeline
 
+## Asset stage: model before the shots
+
+After the scenario and before any shot is built: list the objects the video shows (`ASSETS`), run the asset stage
+(`cloud.py launch job.json --assets`: model, deepen, QA, turntable sheet), approve them (`scripts/assets.py approve`),
+then shots place approved assets (`worldkit.modeling.place`). Details: `docs/modules.md` "modeling".
+
 ## Post-production: the reel spec and the post kit
 
 After the GPU frames come back, one command makes the finished reel:

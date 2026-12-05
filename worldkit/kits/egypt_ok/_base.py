@@ -58,8 +58,10 @@ def mesh_obj(name, bm, mat=None):
 
 
 def add_box(bm, x0, x1, y0, y1, z0, z1):
+    """A closed box, faces wound outward (the asset stage caught the old winding: every box's normals pointed
+    inside, the boat's deck and cabin among them; bump, displacement and backface effects read them)."""
     vs = [bm.verts.new((x, y, z)) for z in (z0, z1) for y in (y0, y1) for x in (x0, x1)]
-    for f in ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)):
+    for f in ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)):
         bm.faces.new([vs[i] for i in f])
 
 

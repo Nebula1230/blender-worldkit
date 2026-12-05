@@ -254,3 +254,89 @@ def test_idle_twin_instead_of_walking_in_place(tmp_path):
     assert res["same_body"] and len(res["qa_people"]) == 2
     assert res["vis"] == [[True, False], [False, True], [True, False]]      # (walker hidden, twin hidden)
     assert max(res["hand"]) < 0.01, res["hand"]                           # the rope hand is on the visible person
+
+
+def test_asset_stage_models_checks_stores_and_places(tmp_path, monkeypatch):
+    """worldkit.modeling: a raw box (flat shaded, razor edges, one flat colour) comes out smoothed, bevelled, with
+    wear/cavity attributes wired into its material and two LODs; QA flags what is still wrong (flat material, a
+    wrong real size); the unit is stored, approved, placed by a shot and swapped to a LOD when far."""
+    monkeypatch.setenv("WORLDKIT_LIBRARY", str(tmp_path / "lib"))
+    res = run_blender(tmp_path, f"""
+        import json, os, math
+        from bpy_extras.object_utils import world_to_camera_view
+        from worldkit.registry import register, P
+        from worldkit import modeling as M, library as lib
+
+        @register("test.inside_out", kind="builder", params={{}}, doc="a box wound inside out")
+        def inside_out(ctx, size):
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0.5))
+            o = bpy.context.object
+            o.data.flip_normals()
+            return o
+
+        @register("test.box", kind="builder", params={{}}, doc="a raw box")
+        def box(ctx, size):
+            bpy.ops.mesh.primitive_cube_add()
+            o = bpy.context.object
+            o.data.transform(__import__("mathutils").Matrix.Translation((0, 0, 1)))
+            o.scale = (size[0] / 2, size[1] / 2, size[2] / 2)
+            bpy.ops.object.transform_apply(scale=True)
+            for _ in range(2):
+                bpy.ops.object.mode_set(mode="EDIT"); bpy.ops.mesh.subdivide(); bpy.ops.object.mode_set(mode="OBJECT")
+            m = bpy.data.materials.new("flat_grey"); m.use_nodes = True
+            o.data.materials.append(m)
+            return o
+
+        assets = {{"crate": dict(plugin="test.box", size=[1.2, 0.8, 0.6], role="prop"),
+                  "inside": dict(plugin="test.inside_out", size=[1.0, 1.0, 1.0], role="prop"),
+                  "crate_wrong": dict(plugin="test.box", size=[1.2, 0.8, 0.6], dims=[2.4, 1.6, 1.2], role="prop")}}
+        assert M.validate(assets) == [], M.validate(assets)
+        before = M.hard_share(None) if False else None
+        rep = M.stage_build(assets, {str(tmp_path / "out")!r})
+        r = rep["crate"]
+        ob = next(o for o in bpy.data.collections["AS_crate"].objects)
+        mat = ob.material_slots[0].material
+        out = {{"enhance": r["enhance"], "verdict": r["qa"]["verdict"], "kinds": sorted({{x["kind"] for x in r["qa"]["rows"]}}),
+               "wrong": sorted({{x["kind"] for x in rep["crate_wrong"]["qa"]["rows"]}}),
+               "inside": [rep["inside"]["enhance"]["normals"], sorted({{x["kind"] for x in rep["inside"]["qa"]["rows"]}})],
+               "hard": M.hard_share(ob.data), "attrs": sorted(a.name for a in ob.data.attributes if a.name.startswith("wk_")),
+               "wear_nodes": bool(mat.get("wk_wear_nodes")), "ref": r["ref"], "smooth": all(p.use_smooth for p in ob.data.polygons)}}
+        # approve, then a shot places it: fresh file, the unit comes from the library
+        proj = {str(tmp_path)!r}
+        M.approve(proj, ["crate"])
+        bpy.ops.wm.read_homefile(use_empty=True)
+        sc = bpy.context.scene
+        sc.render.resolution_x, sc.render.resolution_y = 1080, 1920
+        sc.frame_start, sc.frame_end = 1, 10
+        cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); sc.collection.objects.link(cam); sc.camera = cam
+        cam.location = (0, -5, 0.5); cam.rotation_euler = (math.radians(90), 0, 0)
+        near = M.place("crate", (0, -3, 0), project_dir=proj)            # 2 m from the camera: ~800 px tall
+        far = M.place("crate", (0, 200, 0), project_dir=proj)
+        lod = M.apply_lod(sc)
+        out.update(near=near.instance_collection.name, far=far.instance_collection.name, lod=lod,
+                   lock=json.load(open(os.path.join(proj, "assets.lock.json")))["crate"]["ref"])
+        # review set-up (no render on the laptop): every view frames the asset
+        bpy.ops.wm.open_mainfile(filepath={str(tmp_path / "out" / "assets.blend")!r})
+        paths = M.render_views("crate", {str(tmp_path / "views")!r}, dry=True)
+        sc = bpy.context.scene
+        col = bpy.data.collections["AS_crate"]
+        lo, hi = M.bounds(col)
+        ok = []
+        cam = sc.camera
+        for k, (az, el) in enumerate(list(M.VIEWS) + [(35, 20)]):
+            M.frame_view(sc, cam, lo, hi, az, el, closeup=k == len(M.VIEWS))
+            bpy.context.view_layer.update()
+            c = world_to_camera_view(sc, cam, (lo + hi) / 2)
+            ok.append(0.0 < c.x < 1.0 and 0.0 < c.y < 1.0 and c.z > 0)
+        out.update(views=len(paths), framed=ok)
+        RESULT = out
+    """)
+    e = res["enhance"]
+    assert e["smoothed"] == 1 and e["bevelled"] == 1 and e["wear"] == 1 and e["materials"] == 1 and len(e["lods"]) == 2
+    assert res["smooth"] and res["hard"] < 0.25 and res["attrs"] == ["wk_cavity", "wk_wear"] and res["wear_nodes"]
+    assert "flat_material" in res["kinds"] and "razor_edges" not in res["kinds"] and "scale" not in res["kinds"]
+    assert "scale" in res["wrong"]
+    assert len(res["inside"][0]) == 1 and "inverted" not in res["inside"][1]   # turned the right way out
+    assert res["ref"] == "model/crate@1" and res["lock"] == "model/crate@1"
+    assert res["near"] == "AS_crate" and res["far"] == "AS_crate~L8" and res["lod"]["per_level"] == [1, 0, 1]
+    assert res["views"] == 6 and all(res["framed"])
