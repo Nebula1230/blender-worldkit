@@ -953,6 +953,8 @@ def cmd_launch(a):
     hours = a.hours or 1.0
     query = vast_query(a.gpu, a.min_vram, a.disk, a.datacenter, a.query or "", min_ram=a.min_ram,
                        min_cpus=a.min_cpus)
+    if a.interruptible is None:          # bid machines by default; a short asset review on demand: an outbid
+        a.interruptible = mode != "assets"   # machine lost two review runs (2026-12-05), each one costs a relaunch
     offers = vast.offers(query, a.interruptible) or []
     if not offers:
         die(f"no offer matches: {query}")
@@ -1364,7 +1366,7 @@ def main(argv=None):
     la.add_argument("--hours", type=float, help="expected run time, for the cost estimate (default 1)")
     la.add_argument("--max-hours", type=float, default=12.0, help="time cap on the machine (default 12)")
     la.add_argument("--up-gb", type=float, default=3.0, help="GB of results, for the cost estimate")
-    la.add_argument("--interruptible", dest="interruptible", action="store_true", default=True,
+    la.add_argument("--interruptible", dest="interruptible", action="store_true", default=None,
                     help="bid instance (the default since 2026-12-04): 30-50 %% cheaper, may pause and resume; frames "
                          "and realism chunks already done are kept")
     la.add_argument("--budget", type=float, help="$ this run may cost (default: job.json \"budget\", else $2; 0 = "
