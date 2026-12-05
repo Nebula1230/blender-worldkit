@@ -46,6 +46,7 @@ Causes, in order:
 | 404d519 | `agents.apply_lod`: people small on screen skin decimated meshes (same rig): full ≥ 220 px, 25 % ≥ 70 px, else 8 %; far pools 24 / 8 | Blender test: tiers, < 15 % vertices, follows the rig within 6 cm |
 | 1b9d575 | `passes.write_pose` exact skeletons → realism `depth_rigpose` (automatic for `depth_pose`); `camera.sensor_span` (AUTO sensor fit was 1.5× off in four modules) | Blender test: within 3 px of the evaluated rig; realism test |
 | 544f4b2 | `person(idle=...)`: the same body braced/idle outside its walking frames; rope hands follow whoever shows | Blender test |
+| 048992f | motion m3: CMU fingers relaxed, kilt push/smooth rounds; LOD garments drop index anchors; people QA honours keyed visibility | seam guard (no warnings on the pyramid library), Blender test |
 
 Seams after the fix (seam step ÷ the bone's usual step): haul walk 0.72, walk 0.78, Mixamo rope 1.28 (1.4°).
 Walker foot slide ≤ 2.2 cm per step.
@@ -56,8 +57,10 @@ finger noise (the `push` role: 119° finger pop, now 1.25×) and kilt kicks from
 cloth for heavy bodies is still open).
 
 Pyramid shot D built on the laptop with all of it (gpu_guide, 2k textures): motion blur "post", shutter eased on
-13 frames, LOD 104 people → 10 full / 5 mid / 89 far, deforming vertices 1.46 M → 0.30 M, 5,477 skeletons over
-330 frames, build 571 s (library rebuild included), peak RAM 2.6 GB.
+13 frames, LOD 116 people (12 of them the crew's braced twins) → 22 full / 5 mid / 89 far, deforming vertices
+1.69 M → 0.50 M, 5,477 skeletons over 330 frames, build ~11 min (library rebuild included), peak RAM 2.6 GB, no
+seam warnings, people QA as in the old run. Realism dry run on its data: 165 model frames at 15 fps (the old rule:
+175 with 10 repeats), workflow depth_rigpose, skeletons drawn at ~0.3 s a frame and landing on the rendered people.
 
 Pyramid (engineering-reels): crews braced on the rope (`pullheavy`) until the sledge moves; A, Q, G realism on
 `depth_pose` (our skeletons); rope-team pools 6/2 → 12/6. The agent library rebuilds once (`_m2`).
