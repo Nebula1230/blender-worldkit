@@ -303,8 +303,8 @@ class _Lens:
         r = sc.render
         w, h = r.resolution_x * r.pixel_aspect_x, r.resolution_y * r.pixel_aspect_y
         d = cam.data
-        fit = d.sensor_fit if d.sensor_fit != "AUTO" else ("HORIZONTAL" if w >= h else "VERTICAL")
-        sensor, span = (d.sensor_height, h) if fit == "VERTICAL" else (d.sensor_width, w)
+        from .camera import sensor_span
+        sensor, span = sensor_span(d, w, h)
         self.w, self.h, self.frames, self.cam = w, h, list(frames), {}
         for f in self.frames:
             m, lens = track.camera_at(cam, f)

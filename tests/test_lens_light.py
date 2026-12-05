@@ -110,3 +110,15 @@ def test_shutter_eases_instead_of_pumping():
     assert max(abs(c[f] - c[f - 1]) for f in range(1, 100)) <= (0.5 - 0.13) / 8 + 1e-9
     assert c[0] == 0.5 and c[99] == 0.5 and c[40] == 0.13
     assert CAM.smooth_shutter({}, frames, 0.5) == {f: 0.5 for f in frames}
+
+
+def test_sensor_span_follows_blender():
+    class D:
+        sensor_width, sensor_height = 36.0, 24.0
+    d = D()
+    d.sensor_fit = "AUTO"
+    assert CAM.sensor_span(d, 1080, 1920) == (36.0, 1920) and CAM.sensor_span(d, 1920, 1080) == (36.0, 1920)
+    d.sensor_fit = "VERTICAL"
+    assert CAM.sensor_span(d, 1080, 1920) == (24.0, 1920)
+    d.sensor_fit = "HORIZONTAL"
+    assert CAM.sensor_span(d, 1080, 1920) == (36.0, 1080)

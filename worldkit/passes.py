@@ -67,8 +67,8 @@ CLASS_SCALE = 16                    # PNG value = id * scale: survives dithering
 def _f_px(scene, cam):
     r, d = scene.render, cam.data
     w, h = r.resolution_x * r.pixel_aspect_x, r.resolution_y * r.pixel_aspect_y
-    fit = d.sensor_fit if d.sensor_fit != "AUTO" else ("HORIZONTAL" if w >= h else "VERTICAL")
-    return w, h, (d.sensor_height if fit == "VERTICAL" else d.sensor_width), (h if fit == "VERTICAL" else w)
+    from .camera import sensor_span
+    return (w, h) + sensor_span(d, w, h)
 
 
 def _sample_frames(scene, samples):
@@ -608,6 +608,134 @@ def write(out_dir, scene=None):
                    "frame_start": sc.frame_start, "frame_end": sc.frame_end}, fh, indent=1)
     if cfg.get("classes"):
         write_class_ids(os.path.join(d, "classes"), cfg)
+    if cfg.get("people_mask", True) and os.environ.get("WORLDKIT_POSE_PASS", "1") != "0":
+        try:                                     # exact skeletons for the realism pass (post/realism.py rigpose)
+            write_pose(d, sc)
+        except Exception as e:                   # noqa: BLE001
+            print(f"[passes] pose.json not written ({type(e).__name__}: {e})", flush=True)
+    return p
+
+
+# ------------------------------------------------------------------ pose (exact skeletons of the people)
+# OpenPose COCO-18 keypoints from the rigs: 0 nose, 1 neck, 2-4 right shoulder/elbow/wrist, 5-7 left, 8-10 right
+# hip/knee/ankle, 11-13 left, 14/15 right/left eye, 16/17 right/left ear. Bones are looked up with and without
+# the Mixamo prefix (MPFB cmu_mb and mixamo rigs share these names).
+POSE_JOINTS = {2: "RightArm", 3: "RightForeArm", 4: "RightHand", 5: "LeftArm", 6: "LeftForeArm", 7: "LeftHand",
+               8: "RightUpLeg", 9: "RightLeg", 10: "RightFoot", 11: "LeftUpLeg", 12: "LeftLeg", 13: "LeftFoot"}
+POSE_MIN_PX = 40.0          # people smaller than this (px of a 1920-high frame) get no skeleton
+
+
+def _bone(rig, name):
+    for n in (name, "mixamorig:" + name):
+        if n in rig.data.bones:
+            return n
+    return None
+
+
+def _strip(rig):
+    ad = rig.animation_data
+    if ad is None:
+        return None, None
+    if ad.action is not None:
+        return ad.action, None
+    for trk in ad.nla_tracks:
+        for st in trk.strips:
+            if st.action is not None and not trk.mute:
+                return st.action, st
+    return None, None
+
+
+def _action_time(st, f):
+    """Scene frame -> the strip's action time (a looped strip: offset, scale, repeat)."""
+    if st is None:
+        return float(f)
+    a0, a1 = st.action_frame_start, st.action_frame_end
+    L = max(1e-6, a1 - a0)
+    u = (f - st.frame_start) / max(1e-6, st.scale)
+    return a0 + (u % L if st.repeat > 1 else min(max(u, 0.0), L))
+
+
+def write_pose(pass_dir, scene=None, min_px=POSE_MIN_PX, frames=None):
+    """OUT/passes/pose.json: per frame, every person at least `min_px` tall on screen as 18 OpenPose keypoints
+    (x, y in 0..1 from the top-left, null when behind the camera) plus depth, from the rigs' baked actions by
+    forward kinematics (no frame changes). The realism pass draws them (post/realism.py, workflow depth_rigpose):
+    exact poses, steady frame to frame, where DWPose guessed from the render and lost small or occluded people."""
+    from mathutils import Matrix
+    from . import mocap, track
+    sc = scene or bpy.context.scene
+    cam = sc.camera
+    if cam is None:
+        return None
+    insts = []
+    for o in sc.objects:
+        col = o.instance_collection if o.instance_type == "COLLECTION" else None
+        if col is None or o.hide_render:
+            continue
+        rig = next((x for x in col.all_objects if x.type == "ARMATURE"), None)
+        if rig is not None and _bone(rig, "Head") and _bone(rig, "LeftArm"):
+            insts.append((o, col, rig))
+    if not insts:
+        return None
+    frames = frames or range(sc.frame_start, sc.frame_end + 1)
+    need = {}
+    for rig in {r for _, _, r in insts}:
+        need[rig.name] = [b for b in [_bone(rig, n) for n in list(POSE_JOINTS.values()) + ["Head"]] if b]
+    axes = {}                                             # per rig: head forward / left axes at rest (sign fix)
+    for rig in {r for _, _, r in insts}:
+        hb = rig.data.bones[_bone(rig, "Head")].matrix_local.to_3x3()
+        fwd = max(((hb.col[i] * sg, i, sg) for i in (0, 2) for sg in (1, -1)), key=lambda t: t[0].dot(Vector((0, -1, 0))))
+        axes[rig.name] = (fwd[1], fwd[2])
+    out, cache = {}, {}
+    for f in frames:
+        people = []
+        for e, col, rig in insts:
+            E = track.matrix_at(e, f) @ Matrix.Translation(-col.instance_offset) @ rig.matrix_world
+            feet = E.translation
+            a, b = track.project(sc, cam, f, feet), track.project(sc, cam, f, E @ Vector((0.0, 0.0, 1.75)))
+            if a is None or b is None or abs(b[1] - a[1]) * 1920.0 < min_px:
+                continue
+            if not (-0.2 < a[0] < 1.2 and -0.2 < a[1] < 1.4):
+                continue
+            act, st = _strip(rig)
+            if act is None:
+                continue
+            t = round(_action_time(st, f), 3)
+            key = (rig.name, t)
+            if key not in cache:
+                cache[key] = mocap.pose_track(rig, act, [t], need[rig.name])[0]
+            P = cache[key]
+            pts = [None] * 18
+            for k, nm in POSE_JOINTS.items():
+                bn = _bone(rig, nm)
+                if bn:
+                    pts[k] = E @ P[bn].translation
+            hb = _bone(rig, "Head")
+            H = P[hb]
+            head = E @ (H.translation + (H.col[1].xyz * 0.09))
+            ax, sg = axes[rig.name]
+            R = E.to_3x3().normalized()
+            fwd = (R @ (H.to_3x3().col[ax] * sg)).normalized()
+            up = (R @ H.to_3x3().col[1]).normalized()
+            left = up.cross(fwd).normalized()
+            if pts[2] is not None and pts[5] is not None:
+                pts[1] = (pts[2] + pts[5]) * 0.5
+            pts[0] = head + fwd * 0.10
+            pts[14], pts[15] = head + fwd * 0.08 + up * 0.03 - left * 0.032, head + fwd * 0.08 + up * 0.03 + left * 0.032
+            pts[16], pts[17] = head - left * 0.075, head + left * 0.075
+            kp, depth = [], 0.0
+            for q in pts:
+                pr = track.project(sc, cam, f, q) if q is not None else None
+                kp.append(None if pr is None else [round(pr[0], 4), round(pr[1], 4)])
+                if pr is not None:
+                    depth = max(depth, pr[2])
+            people.append({"d": round(depth, 2), "h": round(abs(b[1] - a[1]) * 1920.0, 1), "k": kp})
+        out[str(f)] = sorted(people, key=lambda p: -p["d"])        # far first: near people drawn over them
+    p = os.path.join(pass_dir, "pose.json")
+    with open(p, "w") as fh:
+        json.dump({"format": "openpose-coco18", "res": [sc.render.resolution_x, sc.render.resolution_y],
+                   "min_px": min_px, "frames": out}, fh, separators=(",", ":"))
+    n = sum(len(v) for v in out.values())
+    print(f"[passes] pose.json: {n} skeletons over {len(out)} frames ({len(cache)} poses evaluated)", flush=True)
     return p
 
 

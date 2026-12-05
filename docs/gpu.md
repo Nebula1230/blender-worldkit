@@ -208,8 +208,8 @@ The manual steps above as one command, per shot, guided by our 3D so layout, cam
    the shots still render.
 3. **What it does:** the model's frames on a uniform grid of the rendered ones (the whole step closest to 16 fps:
    30 fps → every 2nd frame = 15 fps; never a nearest-frame pick, which stuttered), 81-frame chunks overlapping by 8, each continuing from the previous chunk's last
-   frames (kept by the VACE mask). Control = depth (or `depth_pose`: DWPose skeletons over the depth inside the
-   people mask). The latent starts from our beauty frames, with denoise = the people strength. A noise mask
+   frames (kept by the VACE mask). Control = depth (or `depth_pose`: skeletons over the depth inside the people mask, our rigs' exact
+   ones from `passes/pose.json` when present = workflow `depth_rigpose`, else DWPose on the render). The latent starts from our beauty frames, with denoise = the people strength. A noise mask
    (differential diffusion) gives the set `strength / people` of it. The reference image is our beauty frame
    (or an accepted library `texture/ref_*`).
 4. **Caching:** per chunk in `OUT/<shot>/realism/cache/<key>` (inputs, settings, workflow and previous chunk

@@ -61,7 +61,8 @@ sys.path.insert(0, HERE)
 import retime  # noqa: E402  (exact in-betweens + synthetic shutter, shared with reelpost)
 
 WORKFLOWS = os.path.join(HERE, "realism_workflows")
-TEMPLATES = {"depth": "wan_vace_depth.json", "depth_pose": "wan_vace_depth_pose.json"}
+TEMPLATES = {"depth": "wan_vace_depth.json", "depth_pose": "wan_vace_depth_pose.json",
+             "depth_rigpose": "wan_vace_depth_rigpose.json"}
 CREDIT_TAG = "realism"
 
 
@@ -874,6 +875,70 @@ def contact_sheet(rows, dst, tile=(180, 320), gap=4, marks=None):
 
 
 # ------------------------------------------------------------------ one shot
+# ------------------------------------------------------------------ exact skeletons (worldkit.passes.write_pose)
+POSE_LIMBS = ((1, 2), (1, 5), (2, 3), (3, 4), (5, 6), (6, 7), (1, 8), (8, 9), (9, 10), (1, 11), (11, 12), (12, 13),
+              (1, 0), (0, 14), (14, 16), (0, 15), (15, 17))                 # OpenPose COCO-18 limbs (0-based)
+POSE_COLORS = ((255, 0, 0), (255, 85, 0), (255, 170, 0), (255, 255, 0), (170, 255, 0), (85, 255, 0), (0, 255, 0),
+               (0, 255, 85), (0, 255, 170), (0, 255, 255), (0, 170, 255), (0, 85, 255), (0, 0, 255), (85, 0, 255),
+               (170, 0, 255), (255, 0, 255), (255, 0, 170), (255, 0, 85))
+
+
+def load_pose(shot_dir):
+    """OUT/<shot>/passes/pose.json frames {frame: [person]} or None."""
+    p = os.path.join(shot_dir, "passes", "pose.json")
+    try:
+        return json.load(open(p))["frames"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def draw_pose(people, w, h):
+    """RGB bytes of OpenPose-style skeletons (black background, limbs at 60 % of their colour, joints full), drawn
+    far to near; limb width follows the detector's look (4 px at 512) but never thicker than the person allows."""
+    buf = bytearray(w * h * 3)
+
+    def disc_seg(x0, y0, x1, y1, r, col):
+        bx0, bx1 = max(0, int(min(x0, x1) - r)), min(w - 1, int(max(x0, x1) + r) + 1)
+        by0, by1 = max(0, int(min(y0, y1) - r)), min(h - 1, int(max(y0, y1) + r) + 1)
+        dx, dy = x1 - x0, y1 - y0
+        L2 = dx * dx + dy * dy or 1e-9
+        r2 = r * r
+        px = bytes(col)
+        for y in range(by0, by1 + 1):
+            row = y * w
+            for x in range(bx0, bx1 + 1):
+                t = ((x - x0) * dx + (y - y0) * dy) / L2
+                t = 0.0 if t < 0 else 1.0 if t > 1 else t
+                ex, ey = x - (x0 + t * dx), y - (y0 + t * dy)
+                if ex * ex + ey * ey <= r2:
+                    i = (row + x) * 3
+                    buf[i:i + 3] = px
+
+    base = 4.0 * min(w, h) / 512.0
+    for person in people:
+        k = person["k"]
+        hp = person.get("h", 400.0) * h / 1920.0                       # the person's height on this canvas
+        r = max(1.0, min(base / 2, hp / 60.0))
+        pts = [None if q is None else (q[0] * w, q[1] * h) for q in k]
+        for i, (a, b) in enumerate(POSE_LIMBS):
+            if pts[a] is not None and pts[b] is not None:
+                c = POSE_COLORS[i]
+                disc_seg(pts[a][0], pts[a][1], pts[b][0], pts[b][1], r, tuple(int(v * 0.6) for v in c))
+        for i, q in enumerate(pts):
+            if q is not None:
+                disc_seg(q[0], q[1], q[0], q[1], r * 1.4, POSE_COLORS[i])
+    return bytes(buf)
+
+
+def pose_png(poses, frame, size, cache_dir):
+    """The skeleton image of `frame` at `size` (cached; black when nobody is big enough)."""
+    os.makedirs(cache_dir, exist_ok=True)
+    dst = os.path.join(cache_dir, f"f_{frame:04d}_{size[0]}x{size[1]}.png")
+    if not os.path.exists(dst):
+        write_png(dst, size[0], size[1], draw_pose(poses.get(str(frame), []), size[0], size[1]))
+    return dst
+
+
 def _link(src, dst):
     if os.path.exists(dst):
         os.remove(dst)
@@ -950,6 +1015,11 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
     chunks = plan_chunks(n16, s["window"], s["overlap"])
     if max_chunks:
         chunks = chunks[:max_chunks]
+    poses = load_pose(shot_dir)
+    if s["workflow"] == "depth_pose" and poses:                   # exact skeletons beat DWPose's guess
+        s["workflow"] = "depth_rigpose"
+        summary["settings"]["workflow"] = s["workflow"]
+        summary["pose"] = "rig skeletons (passes/pose.json)"
     template, ttext = load_template(s["workflow"])
     names = {"unet": MODELS[s["model"]]["unet"][0], "clip": CLIP, "vae": VAE,
              "weight_dtype": MODELS[s["model"]]["weight_dtype"]}
@@ -986,6 +1056,8 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
         for i in idx:
             for p in (beauty[src[i]], nearest(ctrl, src[i]), nearest(controls["people"], src[i])):
                 h.update(file_hash(p).encode())
+            if poses is not None:                                  # the skeletons are an input too
+                h.update(json.dumps(poses.get(str(src[i]), []), sort_keys=True).encode())
         h.update(json.dumps(c, sort_keys=True).encode())
         key = h.hexdigest()[:24]
         cdir = os.path.join(cache, key)
@@ -996,7 +1068,7 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
                   "sampler": s["sampler"], "scheduler": s["scheduler"], "width": size[0], "height": size[1],
                   "length": c["length"], "vace_strength": s["vace_strength"], "denoise": round(denoise, 3),
                   "pose_resolution": s["pose_resolution"], "prefix": f"realism/{sid}_{key}"}
-        for k in ("control", "beauty", "vace_mask", "noise_mask", "ref", "people"):
+        for k in ("control", "beauty", "vace_mask", "noise_mask", "ref", "people", "pose"):
             values[f"{k}_dir"] = os.path.join(wdir, k)
         wf = fill(template, values)
         if ac:
@@ -1007,7 +1079,7 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
         need_inputs = not cinfo["cached"] and (not dry or c["i"] == 0)
         if need_inputs:                                            # prepare the chunk's input folders
             shutil.rmtree(wdir, ignore_errors=True)
-            for k in ("control", "beauty", "vace_mask", "noise_mask", "ref", "people"):
+            for k in ("control", "beauty", "vace_mask", "noise_mask", "ref", "people", "pose"):
                 os.makedirs(os.path.join(wdir, k))
             convert(ref, os.path.join(wdir, "ref", "f_00000.png"), size)
             solid(os.path.join(wdir, "noise_mask", "f_00000.png"), size, 0.0)     # the reference latent: kept
@@ -1021,7 +1093,13 @@ def run_shot(sid, shot_dir, sec, client=None, dry=False, spec_dir=".", force=Fal
                     solid(os.path.join(wdir, "vace_mask", nm), size, 0.0)
                     solid(os.path.join(wdir, "noise_mask", f"f_{j + 1:05d}.png"), size, 0.0)
                     solid(os.path.join(wdir, "people", nm), size, 0.0)
+                    solid(os.path.join(wdir, "pose", nm), size, 0.0)
                 else:
+                    if poses is not None:
+                        _link(pose_png(poses, src[i], size, os.path.join(rdir, "pose")),
+                              os.path.join(wdir, "pose", nm))
+                    else:
+                        solid(os.path.join(wdir, "pose", nm), size, 0.0)
                     convert(beauty[src[i]], os.path.join(wdir, "beauty", nm), size)
                     cp = nearest(ctrl, src[i])
                     (convert(cp, os.path.join(wdir, "control", nm), size) if cp

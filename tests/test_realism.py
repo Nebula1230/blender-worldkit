@@ -35,7 +35,7 @@ class Fake:
                       "VAELoader": {"input": {"required": {"vae_name": [[R.VAE]]}}}}
         for c in ("ModelSamplingSD3", "DifferentialDiffusion", "CLIPTextEncode", "VHS_LoadImagesPath", "ImageToMask",
                   "VAEEncode", "LatentConcat", "SetLatentNoiseMask", "WanVaceToVideo", "KSampler", "TrimVideoLatent",
-                  "VAEDecode", "SaveImage"):
+                  "VAEDecode", "SaveImage", "ImageCompositeMasked"):
             self.nodes[c] = {"input": {"required": {}}}
 
     def render(self, prompt):
@@ -462,3 +462,31 @@ def test_auto_calibrates_a_new_card_then_runs(tmp_path, comfy, monkeypatch):
     first = len(comfy.prompts)
     assert R.main(["auto", root, "--spec", str(spec), "--port", str(port), "--no-install", "--bench"]) == 0
     assert len(comfy.prompts) >= first                                 # --bench measures again (cached chunk ok)
+
+
+def test_exact_skeletons_replace_dwpose(tmp_path, comfy):
+    """passes/pose.json (worldkit.passes.write_pose) turns workflow depth_pose into depth_rigpose: our skeletons are
+    drawn per frame (OpenPose colours) and loaded instead of running DWPose on the render; they key the cache."""
+    d = make_shot(str(tmp_path))
+    person = {"d": 5.0, "h": 900.0, "k": [[0.5, 0.2], [0.5, 0.3], [0.4, 0.3], [0.35, 0.45], [0.33, 0.6], [0.6, 0.3],
+                                         [0.65, 0.45], [0.67, 0.6], [0.45, 0.6], [0.45, 0.75], [0.45, 0.9], [0.55, 0.6],
+                                         [0.55, 0.75], [0.55, 0.9], [0.48, 0.18], [0.52, 0.18], None, None]}
+    json.dump({"format": "openpose-coco18", "frames": {str(f): [person] for f in range(40)}},
+              open(os.path.join(d, "passes", "pose.json"), "w"))
+    sec = json.loads(json.dumps(SEC))
+    sec["defaults"]["workflow"] = "depth_pose"
+    s = run(d, comfy, sec)
+    assert s["settings"]["workflow"] == "depth_rigpose" and s["pose"].startswith("rig")
+    p = comfy.prompts[0]
+    assert p["25"]["class_type"] == "VHS_LoadImagesPath" and "DWPreprocessor" not in json.dumps(p)
+    img = R.load(os.path.join(d, "realism", "pose", f"f_0000_{W}x{H}.png"))
+    lit = sum(1 for i in range(0, len(img.rgb), 3) if any(img.rgb[i:i + 3]))
+    assert lit > 0.03 * W * H                                     # limbs drawn
+    x, y = int(0.4 * W), int(0.3 * H)                             # the right shoulder joint: full red-orange colour
+    assert img.rgb[(y * W + x) * 3:(y * W + x) * 3 + 3] == bytes(R.POSE_COLORS[2])
+    keys = [c["key"] for c in s["chunks"]]
+    person["k"][4] = [0.2, 0.7]                                   # a wrist moves in the last frames -> new keys
+    json.dump({"frames": {str(f): [person] if f < 30 else [dict(person, k=person["k"])] for f in range(40)}},
+              open(os.path.join(d, "passes", "pose.json"), "w"))
+    s2 = run(d, comfy, sec)
+    assert [c["key"] for c in s2["chunks"]] != keys

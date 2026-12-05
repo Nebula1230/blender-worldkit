@@ -94,9 +94,8 @@ def project(scene, cam, frame, world):
     r = scene.render
     w, h = r.resolution_x * r.pixel_aspect_x, r.resolution_y * r.pixel_aspect_y
     d = cam.data
-    fit = d.sensor_fit if d.sensor_fit != "AUTO" else ("HORIZONTAL" if w >= h else "VERTICAL")
-    sensor = d.sensor_height if fit == "VERTICAL" else d.sensor_width
-    span_px = h if fit == "VERTICAL" else w
+    from .camera import sensor_span
+    sensor, span_px = sensor_span(d, w, h)
     f_px = lens / sensor * span_px                      # focal length in pixels
     if depth <= 1e-6:
         return None

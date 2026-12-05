@@ -634,6 +634,18 @@ DOF_RULE = dict(far=15.0, max_px=2.0, min_fstop=1.4)
 # Qualities whose frames get their motion blur after the render (post/retime.py: RIFE sub-frames averaged over the
 # open shutter, after any AI pass): Cycles motion blur re-evaluates the whole scene at the shutter's open and close
 # times, ~37 % of a crowd frame (9 s of 27 s on shot E of the pyramid, 2026-12-04), and a guide is redrawn anyway.
+def sensor_span(cam_data, w, h):
+    """(sensor mm, frame span px) the way Blender maps a lens to pixels: AUTO fits sensor_width to the frame's LARGER
+    side; HORIZONTAL fits sensor_width to the width, VERTICAL sensor_height to the height. focal px = lens / mm * px.
+    (Four modules used sensor_height for an AUTO camera in a vertical frame: projections 1.5x off.)"""
+    fit = cam_data.sensor_fit
+    if fit == "AUTO":
+        return cam_data.sensor_width, max(w, h)
+    if fit == "VERTICAL":
+        return cam_data.sensor_height, h
+    return cam_data.sensor_width, w
+
+
 POST_BLUR = ("gpu_preview", "gpu_guide")
 SHUTTER_DEG = 180.0                     # the film look: open half of each frame
 
@@ -713,10 +725,8 @@ def _frame_ray(scene, cam, frame, u, v):
     m, lens = track.camera_at(cam, frame)
     r = scene.render
     w, h = r.resolution_x * r.pixel_aspect_x, r.resolution_y * r.pixel_aspect_y
-    d = cam.data
-    fit = d.sensor_fit if d.sensor_fit != "AUTO" else ("HORIZONTAL" if w >= h else "VERTICAL")
-    sensor = d.sensor_height if fit == "VERTICAL" else d.sensor_width
-    f_px = lens / sensor * (h if fit == "VERTICAL" else w)
+    sensor, span = sensor_span(cam.data, w, h)
+    f_px = lens / sensor * span
     x, y = (u - 0.5) * w / f_px, (0.5 - v) * h / f_px
     o = m.translation
     dr = (m.to_3x3() @ Vector((x, y, -1.0))).normalized()

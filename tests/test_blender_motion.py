@@ -159,3 +159,56 @@ def test_lod_people_follow_the_rig_with_fewer_vertices(tmp_path):
     for full, far in res["ext"]:                                     # the decimated body moves with the rig
         assert all(abs(a - b) < 0.06 for a, b in zip(full, far)), (full, far)
     assert res["ext"][0][0] != res["ext"][1][0]                       # and it does move between the two frames
+
+
+def test_pose_pass_matches_the_evaluated_rig(tmp_path):
+    """passes.write_pose computes skeletons by forward kinematics from the baked NLA (no frame changes): they must
+    land where the depsgraph puts the joints, frame after frame (the realism pass draws them as its pose control)."""
+    if not os.path.exists(os.path.join(CMU, "07_01.bvh")):
+        pytest.skip("CMU clips not here")
+    res = run_blender(tmp_path, f"""
+        import math, json, os
+        from bpy_extras.object_utils import world_to_camera_view
+        from mathutils import Matrix
+        from worldkit import agents as AG, passes
+        BODY = dict(age=0.46, muscle=0.85, weight=0.40, height=0.45, proportions=0.70)
+        try:
+            lib = AG.build({{"walk": dict(clip="07_01", walker=True, phases=2)}}, [BODY], costume=None, frames=80,
+                           clips=[{CMU!r}], mocap_cache={str(tmp_path / "mc")!r})
+        except Exception as e:
+            RESULT = {{"skip": f"{{type(e).__name__}}: {{e}}"}}
+        else:
+            sc = bpy.context.scene
+            sc.frame_start, sc.frame_end = 1, 40
+            sc.render.resolution_x, sc.render.resolution_y = 1080, 1920
+            cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
+            sc.collection.objects.link(cam); sc.camera = cam
+            cam.location = (0, -7, 1.2); cam.rotation_euler = (math.radians(90), 0, 0)
+            near = AG._instance(lib["walk"][1], (0.3, 0, 0), 0.4)
+            near.keyframe_insert("location", frame=1); near.location.x = -0.5; near.keyframe_insert("location", frame=40)
+            far = AG._instance(lib["walk"][0], (0, 300, 0), 0.0)            # ~5 px: no skeleton
+            d = str({str(tmp_path)!r})
+            passes.write_pose(d, sc)
+            data = json.load(open(os.path.join(d, "pose.json")))["frames"]
+            err, counts = 0.0, []
+            col = near.instance_collection
+            rig = next(o for o in col.all_objects if o.type == "ARMATURE")
+            for f in (5, 17, 33):
+                sc.frame_set(f)
+                dg = bpy.context.evaluated_depsgraph_get()
+                ev = rig.evaluated_get(dg)
+                M = near.matrix_world @ Matrix.Translation(-col.instance_offset) @ rig.matrix_world
+                kp = data[str(f)][0]["k"]
+                for k, bone in ((4, "RightHand"), (7, "LeftHand"), (13, "LeftFoot")):
+                    p = world_to_camera_view(sc, cam, M @ ev.pose.bones[bone].head)
+                    err = max(err, math.hypot((p.x - kp[k][0]) * 1080, ((1 - p.y) - kp[k][1]) * 1920))
+                counts.append(len(data[str(f)]))
+            k0 = data["17"][0]["k"]
+            RESULT = {{"err_px": err, "counts": counts, "neck_above_hip": k0[1][1] < k0[8][1],
+                      "nose_above_neck": k0[0][1] < k0[1][1]}}
+    """)
+    if "skip" in res:
+        pytest.skip(res["skip"])
+    assert res["counts"] == [1, 1, 1]                                 # the far walker is too small
+    assert res["err_px"] < 3.0, res
+    assert res["neck_above_hip"] and res["nose_above_neck"]

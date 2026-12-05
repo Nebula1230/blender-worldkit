@@ -24,3 +24,5 @@
 | RIFE in-betweens are not on the half steps | `rife-ncnn-vulkan -n n` maps output i to input i·N/n: `-n 2N−1` drifts, an arbitrary count gives an uneven cadence | `post/retime.py`: only n = M·N |
 | The motion blur pumps between neighbouring frames | `camera.limit_motion_blur` keyed 0.13 next to 0.5 | `camera.smooth_shutter` eases over 8 frames; sceneqa `shutter_pumping` |
 | A crowd frame spends a third of its time before the GPU starts | Cycles motion blur re-evaluates the scene at the shutter's open and close times | gpu_guide/gpu_preview blur in post (`camera.motion_blur_mode`, `post/retime.py`) |
+| Projections, tracks or smear checks 1.5x off with a camera left at sensor fit AUTO in a vertical frame | AUTO fits `sensor_width` to the frame's larger side; four modules used `sensor_height` | `camera.sensor_span` everywhere |
+| People's limbs wobble or morph in the realism pass | DWPose estimated the pose from our render, per frame (jitter, small or occluded people lost) | `passes.write_pose` + workflow `depth_rigpose` (automatic for `depth_pose`) |

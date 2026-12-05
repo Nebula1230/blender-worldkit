@@ -625,7 +625,14 @@ passes.enable(scene)                      # end of the shot build: depth / norma
 passes.reapply(scene)                     # after anything that clears the compositor (finish.look)
 passes.write(out_dir, scene)              # OUT/passes/passes.json (depth range, settings)
 passes.depth_range(scene)                 # (near, far) metres: camera rays over the shot, else scene bounds
+passes.write_pose(pass_dir, scene)        # OUT/passes/pose.json: exact OpenPose skeletons (called by write())
 ```
+**Exact skeletons (`write_pose`):** every person at least `POSE_MIN_PX` = 40 px tall (of 1920) gets the 18 OpenPose
+COCO keypoints of its rig at every frame, by forward kinematics on the baked NLA strip (no frame changes; within
+3 px of the evaluated rig, `tests/test_blender_motion.py`). `post/realism.py` draws them per frame (OpenPose
+colours, limbs thinner for small people) and a shot with workflow `depth_pose` switches to `depth_rigpose`: our
+skeletons over the depth inside the people mask instead of DWPose's guess from the render (it jittered frame to frame
+and lost small or occluded people). The skeletons key the chunk cache. `WORLDKIT_POSE_PASS=0` skips the export.
 ```
 python3 post/realism.py serve
 python3 post/realism.py run OUT --spec reel.json [--shots A,B] [--server URL] [--dry-run] [--force] [--keep-work]
