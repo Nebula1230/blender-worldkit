@@ -22,7 +22,7 @@ mocap.apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=
 start, end = mocap.find_cycle(clip)
 ```
 
-**Sampling.** `load_clip` imports the BVH with Blender's importer, moves the armature into a throwaway scene and samples every frame there through that scene's depsgraph. This matters: `frame_set` on the real scene would re-evaluate every character already built (minutes per clip once a crowd exists). Samples are pickled (`<clip>.bvh.<fps>fps.v2.pkl`). The first sampled frame is skipped: the cgspeed CMU release adds a T-pose as frame 1.
+**Sampling.** `load_clip` imports the BVH with Blender's importer, moves the armature into a throwaway scene and samples it there through that scene's depsgraph. This matters: `frame_set` on the real scene would re-evaluate every character already built (minutes per clip once a crowd exists). The capture is sampled **at its own rate** (`bvh_rate`: 120 fps for CMU, on the importer's exact key times), then **low-passed and resampled** to the scene rate (`resample_frames`: a Gaussian of `AA_SIGMA` = 0.4 frame, rotations as sign-aligned quaternion means): picking every 4th sample aliased capture jitter into the motion, and 25 fps interpolated Euler keys. Samples are pickled (`<clip>.bvh.<fps>fps.v3.pkl`). The first sampled frames are skipped: the cgspeed CMU release adds a T-pose as frame 1.
 
 **Retargeting.** Rest poses differ (BVH: T-pose-ish; MPFB: A-pose), as do bone rolls and proportions. The transfer works on world-space deltas:
 
@@ -34,7 +34,10 @@ target_rot(f) = source_rot(f) · source_rest_rot⁻¹ · target_calib_rot
 
 - **Facing:** a yaw `F` aligns the performer's hips (LeftUpLeg − RightUpLeg) with the target's. With `face_forward`, an extra yaw makes the performer face the rig's −Y at the clip's first frame, so **the rig object's rotation is the walking direction** (yaw 0 → −Y, yaw 90 → +X).
 - **Scale:** root translation is scaled by the leg-length ratio (`LeftUpLeg+LeftLeg+LeftFoot`), so feet stay planted for any body.
-- **Loops:** `find_cycle` searches the most self-similar pose pair (poses relative to the hips, so heading and travel don't count) away from the clip ends; loops replay that span and advance root motion by one span's travel per lap. Measured: no pose snap, the largest per-frame foot travel is normal stride speed (0.13–0.21 m).
+- **Loops:** `find_cycle` searches the most self-similar span: 20 bones relative to the hips plus the hips' height, compared over three-frame windows (pose and velocity), away from the clip ends (numpy, milliseconds). `seamless(clip, c0, c1)` then eases the span's last `SEAM_W` = 8 frames into the frames just before its start (slerp, smoothstep, hips moved by the span's travel), so the end runs into the start with matching pose and velocity; loops replay that view and advance root motion by one span's travel per lap. Playback at a rate ≠ 1 interpolates between samples (no repeated frames). Measured 2026-12-05 (seam step ÷ the bone's usual p95 step): 81_08 haul walk 5.3 → 0.8, 17_08 5.0 → 0.85, 07_01 2.0 → 0.8.
+- **Baked loops without frames before them** (a Mixamo FBX range): `crossfade_loop(action, f0, L)` blends the first 8 keys from the motion after the old end into the start, shortens the loop by 8 and adds a closing key (the rope pull: 20.7° snap → 1.4°).
+- **QA:** `loop_seam(rig, action, f0, L)` → worst bone's seam step vs its p95 step and the root's; `agents.build` stores it per role (`STATS[role]["seam"]`) and warns above `agents.SEAM_RATIO_MAX` = 3; `tests/test_blender_motion.py` builds a small library and requires ≤ 1.5.
+- **Foot plant:** `plant_root` passes the support from one foot to the other over `PLANT_SOFT_M` = 1.2 cm of foot-height difference (a logistic weight), not a hard switch that put a step in the hips' travel.
 - **Blender 4.4+ slotted actions:** keys created through the legacy `action.fcurves` API land in a slot that is not auto-assigned; `apply_clip` assigns it (otherwise the character silently stays in rest pose).
 
 ## crowd: many people at once

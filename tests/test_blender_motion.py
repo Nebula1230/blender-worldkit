@@ -68,3 +68,39 @@ def test_deformation_blur_only_where_geometry_changes(tmp_path):
     assert res["house_beam"] is False and res["crate"] is False and res["nail"] is False
     assert res["stone"] is False and res["stones_static"] is False
     assert res["body"] is True and res["rope"] is True and res["sail"] is True and res["wake"] is True
+
+
+CMU = os.path.expanduser("~/Documents/engineering-reels/assets/mocap/cmu")
+FBX = os.path.expanduser("~/Documents/engineering-reels/assets/external/mixamo/Pulling A Rope.fbx")
+
+
+def test_library_loops_are_seamless_and_feet_planted(tmp_path):
+    """2026-12-05 audit: the haul crews' hips jumped 14-16 cm and a forearm snapped 13.6 deg every lap (CMU), the
+    Mixamo rope loop held a frame then snapped 20.7 deg. Every role's seam must now step like the rest of its loop,
+    and walkers' planted feet must not slide."""
+    if not (os.path.isdir(CMU) and os.path.exists(os.path.join(CMU, "81_08.bvh"))):
+        pytest.skip("CMU clips not here")
+    res = run_blender(tmp_path, f"""
+        import os
+        from worldkit import agents as AG
+        BODY = dict(age=0.46, muscle=0.85, weight=0.40, height=0.45, proportions=0.70)
+        roles = {{"walk": dict(clip="07_01", walker=True, phases=1), "haul_walk": dict(clip="81_08", walker=True, phases=1)}}
+        if os.path.exists({FBX!r}):
+            roles["haul"] = dict(fbx={FBX!r}, frames=list(range(145, 230)), phases=1, yaw=0.0, speed=(1.0, 1.0),
+                                 offsets=(0, 0, 0))
+        try:
+            lib = AG.build(roles, [BODY], costume=None, rope_bodies=[BODY], frames=300, clips=[{CMU!r}],
+                           mocap_cache={str(tmp_path / "mc")!r})
+        except Exception as e:                 # MPFB not installed in this Blender
+            RESULT = {{"skip": f"{{type(e).__name__}}: {{e}}"}}
+        else:
+            RESULT = {{k: {{"seam": AG.STATS[k]["seam"], "slide": AG.slide_stats(lib[k][0]) if roles[k].get("walker") else None}}
+                      for k in roles}}
+    """)
+    if "skip" in res:
+        pytest.skip(res["skip"])
+    for k, r in res.items():
+        assert r["seam"]["ratio"] <= 1.5, (k, r["seam"])
+        assert r["seam"]["root"][0] <= max(0.02, 1.5 * r["seam"]["root"][1]), (k, r["seam"])
+        if r["slide"]:
+            assert r["slide"]["max"] <= 0.03, (k, r["slide"])

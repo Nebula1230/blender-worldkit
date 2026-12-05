@@ -45,6 +45,62 @@ def _ordered(names_to_parent):
     return out
 
 
+AA_SIGMA = 0.4      # scene frames: Gaussian anti-alias before decimating a faster capture (120 -> 30 fps: 1.6 samples)
+
+
+def bvh_rate(path):
+    """Capture rate of a BVH file (1 / its 'Frame Time'), or None."""
+    try:
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                if line.strip().lower().startswith("frame time"):
+                    return 1.0 / float(line.split(":")[1])
+    except (OSError, ValueError, ZeroDivisionError, IndexError):
+        pass
+    return None
+
+
+def blend_matrices(mats, weights):
+    """Weighted mean of rigid transforms: translations averaged, rotations as sign-aligned quaternions (the
+    normalised weighted sum: accurate for the small spreads of neighbouring samples)."""
+    tot = sum(weights)
+    ref = mats[max(range(len(mats)), key=lambda i: weights[i])].to_quaternion()
+    q = Quaternion((0.0, 0.0, 0.0, 0.0))
+    t = Vector((0.0, 0.0, 0.0))
+    for M, w in zip(mats, weights):
+        qi = M.to_quaternion()
+        if qi.dot(ref) < 0:
+            qi.negate()
+        q = Quaternion((q.w + w * qi.w, q.x + w * qi.x, q.y + w * qi.y, q.z + w * qi.z))
+        t += M.translation * w
+    q.normalize()
+    return Matrix.Translation(t / tot) @ q.to_matrix().to_4x4()
+
+
+def resample_frames(times, samples, at, sigma=AA_SIGMA):
+    """Per-bone matrices at times `at` from samples at `times` (both in scene frames): a Gaussian of `sigma` frames
+    (anti-alias) when sigma > 0, else linear between the two neighbours."""
+    import bisect
+    out = []
+    names = list(samples[0]) if samples else []
+    for T in at:
+        if sigma > 0:
+            lo = bisect.bisect_left(times, T - 3 * sigma)
+            hi = bisect.bisect_right(times, T + 3 * sigma)
+            idx = list(range(lo, hi)) or [min(len(times) - 1, max(0, bisect.bisect_left(times, T)))]
+            w = [math.exp(-0.5 * ((times[i] - T) / sigma) ** 2) for i in idx]
+        else:
+            j = min(len(times) - 1, max(1, bisect.bisect_left(times, T)))
+            span = (times[j] - times[j - 1]) or 1.0
+            u = min(1.0, max(0.0, (T - times[j - 1]) / span))
+            idx, w = [j - 1, j], [1.0 - u, u]
+        if len(idx) == 1 or max(w) >= 1.0 - 1e-9:
+            out.append(dict(samples[idx[max(range(len(idx)), key=lambda k: w[k])]]))
+            continue
+        out.append({n: blend_matrices([samples[i][n] for i in idx], w) for n in names})
+    return out
+
+
 def load_clip(path, fps=None, cache_dir=None):
     """Import a BVH, sample every scene frame of it, delete the armature.
 
@@ -60,7 +116,7 @@ def load_clip(path, fps=None, cache_dir=None):
     pkl = None
     if cache_dir:
         os.makedirs(cache_dir, exist_ok=True)
-        pkl = os.path.join(cache_dir, f"{os.path.basename(path)}.{fps}fps.v2.pkl")
+        pkl = os.path.join(cache_dir, f"{os.path.basename(path)}.{fps}fps.v3.pkl")
         if os.path.exists(pkl) and os.path.getmtime(pkl) > os.path.getmtime(path):
             with open(pkl, "rb") as fh:
                 clip = pickle.load(fh)
@@ -96,13 +152,25 @@ def load_clip(path, fps=None, cache_dir=None):
     mw = src.matrix_world.copy()
     rest = {b.name: mw @ b.matrix_local for b in src.data.bones}
     lengths = {b.name: b.length * mw.to_scale()[0] for b in src.data.bones}
-    frames = []
+    # Sample the capture at its own rate (keys sit every fps/src_fps frames), then low-pass and resample to the
+    # scene rate (resample_frames): picking every 4th sample of a 120 fps capture aliased its jitter into the
+    # 30 fps motion, and a rate that does not divide 120 (25 fps) interpolated Euler keys linearly.
+    src_fps = bvh_rate(path) or fps
+    dt = fps / src_fps                                   # scene frames between two capture samples
+    times, caps = [], []
+    k = 0
+    while True:
+        t = f0 + k * dt
+        if t > f1 + 1e-6:
+            break
+        scene.frame_set(int(math.floor(t)), subframe=t - math.floor(t))
+        ev = src.evaluated_get(depsgraph)
+        times.append(t)
+        caps.append({pb.name: mw @ pb.matrix for pb in ev.pose.bones})
+        k += 1
     # cgspeed CMU files carry an added T-pose as their first BVH frame; after fps scaling it
     # bleeds into the first two scene frames, so start sampling at f0 + 2.
-    for f in range(f0 + 2, f1 + 1):
-        scene.frame_set(f)
-        ev = src.evaluated_get(depsgraph)
-        frames.append({pb.name: mw @ pb.matrix for pb in ev.pose.bones})
+    frames = resample_frames(times, caps, [float(f) for f in range(f0 + 2, f1 + 1)], sigma=AA_SIGMA if dt < 1 else 0.0)
 
     arm = src.data
     bpy.data.objects.remove(src, do_unlink=True)
@@ -112,7 +180,7 @@ def load_clip(path, fps=None, cache_dir=None):
     scene = user_scene
 
     clip = {"name": os.path.splitext(os.path.basename(path))[0], "parents": parents, "rest": rest,
-            "lengths": lengths, "frames": frames, "fps": fps}
+            "lengths": lengths, "frames": frames, "fps": fps, "src_fps": src_fps}
     if pkl:
         with open(pkl, "wb") as fh:
             pickle.dump(_picklable(clip), fh)
@@ -177,34 +245,87 @@ def _fcurve(action, path, index, group):
         return action.fcurves.find(path, index=index)
 
 
-_CYCLE_BONES = ("LeftUpLeg", "LeftLeg", "LeftFoot", "RightUpLeg", "RightLeg", "RightFoot",
-                 "LeftArm", "LeftForeArm", "RightArm", "RightForeArm", "Spine1")
+_CYCLE_BONES = ("LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase", "RightUpLeg", "RightLeg", "RightFoot",
+                "RightToeBase", "Spine", "Spine1", "Neck", "Head", "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
+                "RightShoulder", "RightArm", "RightForeArm", "RightHand")
+SEAM_W = 8          # frames over which a loop's end eases into its start (seamless)
 
 
 def find_cycle(clip, min_len=None):
-    """(start, end) source frames of the most self-similar span: poses measured relative to
-    the hips (so heading and travel don't count), searched away from the clip's ends where
-    performers start and stop. Cached on the clip."""
+    """(start, end) source frames of the most self-similar span: the whole body relative to the hips (so heading and
+    travel don't count), plus the hips' height, compared over three-frame windows (pose AND velocity match: the old
+    11-bone single-frame match left the haul crews a 14 cm hips jump and a 13.6 deg forearm snap every lap),
+    searched away from the clip's ends where performers start and stop. Cached on the clip."""
     if "cycle" in clip:
         return clip["cycle"]
+    import numpy as np
     frames = clip["frames"]
     n = len(frames)
     if n < 16:
         clip["cycle"] = (0, n - 1)
         return clip["cycle"]
-    sig = []
-    for fr in frames:
+    bones = [b for b in _CYCLE_BONES if b in frames[0]]
+    Q = np.empty((n, len(bones), 4))
+    hz = np.empty(n)
+    for i, fr in enumerate(frames):
         hinv = fr["Hips"].to_3x3().inverted()
-        sig.append([(hinv @ fr[b].to_3x3()).to_quaternion() for b in _CYCLE_BONES if b in fr])
+        for k, b in enumerate(bones):
+            Q[i, k] = tuple((hinv @ fr[b].to_3x3()).to_quaternion())
+        hz[i] = fr["Hips"].translation.z
+    leg = sum(clip["lengths"].get(b, 0.0) for b in LEG) or 1.0
     min_len = min_len or max(12, n // 5)
+    lo, hi = max(1, n // 10), n - max(1, n // 10)          # j + 1 must exist
     best = (float("inf"), 0, n - 1)
-    for i in range(n // 10, n // 2):
-        for j in range(i + min_len, n - n // 10):
-            d = sum(1.0 - abs(a.dot(b)) for a, b in zip(sig[i], sig[j]))
-            if d < best[0]:
-                best = (d, i, j)
+
+    def row(i):
+        return (1.0 - np.abs(np.einsum("bk,jbk->jb", Q[i], Q))).sum(1) + 4.0 * ((hz - hz[i]) / leg) ** 2
+
+    rows = {}
+    for i in range(lo, n // 2):
+        for r in (i - 1, i, i + 1):
+            if r not in rows:
+                rows[r] = row(r)
+        rows.pop(i - 2, None)
+        j = np.arange(i + min_len, hi - 1)
+        if not len(j):
+            continue
+        d = rows[i][j] + 0.5 * (rows[i - 1][j - 1] + rows[i + 1][j + 1])
+        k = int(np.argmin(d))
+        if d[k] < best[0]:
+            best = (float(d[k]), i, int(j[k]))
     clip["cycle"] = (best[1], best[2])
     return clip["cycle"]
+
+
+def seamless(clip, c0, c1, w=None):
+    """Frames c0..c1 of a loop with the last w frames eased (smoothstep, slerp) into the frames just before c0, the
+    hips moved by the span's horizontal travel: the end then runs into the start with matching pose and velocity
+    (no snap at the seam, whatever find_cycle could match). Cached on the clip."""
+    key = ("seamless", c0, c1, w)
+    cache = clip.setdefault("_views", {})
+    if key in cache:
+        return cache[key]
+    frames = clip["frames"]
+    L = c1 - c0
+    w = max(0, min(w or SEAM_W, L // 4, c0))
+    out = list(frames[c0:c1 + 1])
+    if w >= 2:
+        d = frames[c1]["Hips"].translation - frames[c0]["Hips"].translation
+        travel = Vector((d.x, d.y, 0.0))
+        for k in range(w):
+            a = (k + 1) / (w + 1)
+            a = a * a * (3 - 2 * a)
+            i = L - w + k
+            pre = frames[c0 - w + k]
+            fr = {}
+            for nme, M in out[i].items():
+                P = pre[nme]
+                if nme == "Hips":
+                    P = Matrix.Translation(travel) @ P
+                fr[nme] = blend_matrices([M, P], [1.0 - a, a])
+            out[i] = fr
+    cache[key] = out
+    return out
 
 
 def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=True, face_forward=True):
@@ -258,11 +379,16 @@ def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=Tr
     keys = {n: {"q": [], "loc": []} for n in order}
     prev_q = {}
     times = []
+    view = seamless(clip, c0, c1) if loop_to else None
     for tf in range(frame_start, last + 1):
         src_f = (tf - frame_start) * speed
         laps, rem = divmod(src_f, span) if loop_to else (0, min(src_f, n_src - 1 - c0))
         i = c0 + int(rem)
-        fr = frames[i]
+        fr = view[i - c0] if view else frames[i]
+        u = rem - int(rem)
+        if u > 1e-6:                                     # a playback rate != 1 lands between samples: interpolate
+            nxt = view[i - c0 + 1] if view else frames[min(n_src - 1, i + 1)]
+            fr = {nme: blend_matrices([M, nxt[nme]], [1.0 - u, u]) for nme, M in fr.items()}
         offset = lap * laps
         P = {}
         for n in order:
@@ -276,7 +402,7 @@ def apply_clip(rig, clip, frame_start=1, speed=1.0, loop_to=None, root_motion=Tr
             else:
                 h = (FF @ fr["Hips"]).translation
                 if root_motion == "residual":          # within-span travel minus the span's mean travel
-                    u = (i - c0) / span
+                    u = (i - c0 + (rem - int(rem))) / span
                     head = Vector((t_rest[n].translation.x + (h.x - hips0.x) * s - lap.x * u,
                                    t_rest[n].translation.y + (h.y - hips0.y) * s - lap.y * u, h.z * s))
                 else:
@@ -532,6 +658,9 @@ def _turn_root(rig, action, root, angle):
     return True
 
 
+PLANT_SOFT_M = 0.012    # metres of foot-height difference over which the support passes from one foot to the other
+
+
 def plant_root(rig, action, frames, lift=0.03, align=True):
     """Foot planting for a looping walk baked on `rig`: re-derive the hips' horizontal travel from the rig's own
     feet (each frame the lower foot is the planted one and must not move over the ground), so limb proportions
@@ -567,8 +696,12 @@ def plant_root(rig, action, frames, lift=0.03, align=True):
     R = [Vector((0.0, 0.0, 0.0))]
     for t in range(1, n + 1):
         a, b = rel[t - 1], rel[t % n]
-        sd = min(("Left", "Right"), key=lambda k: a[k][1] + b[k][1])      # the lower foot carries the body
-        R.append(R[-1] - (b[sd][0] - a[sd][0]))
+        # the lower foot carries the body; a soft choice (PLANT_SOFT_M) so the hips do not jerk where the support
+        # passes from one foot to the other (the hard switch put a step in the hips' travel there)
+        zl, zr = a["Left"][1] + b["Left"][1], a["Right"][1] + b["Right"][1]
+        wl = 1.0 / (1.0 + math.exp(max(-60.0, min(60.0, (zl - zr) / PLANT_SOFT_M))))
+        dl, dr = b["Left"][0] - a["Left"][0], b["Right"][0] - a["Right"][0]
+        R.append(R[-1] - (dl * wl + dr * (1.0 - wl)))
     lap = R[n]
     rest = db[root].head_local
     Ri = db[root].matrix_local.to_3x3().inverted()
@@ -863,3 +996,76 @@ def bake_skirt(rig, action, bones, root, colliders, frames, fps=30, stiffness=90
                 kp.interpolation = "LINEAR"
             fc.update()
     return {"max_swing": max(swings), "mean_swing": sum(swings) / len(swings), "max_depth": depth, "p95_depth": p95}
+
+
+# ---------------------------------------------------------------- loop quality
+def crossfade_loop(action, f0, L, w=None):
+    """Make the keyed loop f0..f0+L-1 of `action` seamless when no frames exist before its start (a Mixamo FBX
+    range): the first w keys become a blend from the motion that follows the old end (keys f0+L-w+t) into the
+    original start (smoothstep), the loop shortens to L - w, and a closing key at f0 + (L - w) repeats the first.
+    Quaternion channels are blended sign-aligned per bone. Returns the new length (the old one when w < 2).
+    The Mixamo rope loop had a 1-frame hold and a 20.7 deg forearm snap every lap (2026-12-05 audit)."""
+    w = max(0, min(w or SEAM_W, (L - 2) // 3))
+    if w < 2:
+        return L
+    Ln = L - w
+    groups = {}
+    for fc in action.fcurves:
+        groups.setdefault(fc.data_path, {})[fc.array_index] = fc
+    for path, chans in groups.items():
+        width = max(chans) + 1
+        vals = {}
+        for idx, fc in chans.items():
+            vals[idx] = [fc.evaluate(f0 + t) for t in range(L)]
+        quat = path.endswith("rotation_quaternion") and width == 4 and len(chans) == 4
+        new = {idx: list(v[:Ln]) for idx, v in vals.items()}
+        for t in range(w):
+            a = (t + 1) / (w + 1)
+            a = a * a * (3 - 2 * a)
+            tail = [vals[i][Ln + t] for i in range(width)] if quat else None
+            head = [vals[i][t] for i in range(width)] if quat else None
+            if quat and sum(x * y for x, y in zip(tail, head)) < 0:
+                tail = [-x for x in tail]
+            for idx in chans:
+                tv = tail[idx] if quat else vals[idx][Ln + t]
+                hv = head[idx] if quat else vals[idx][t]
+                new[idx][t] = tv * (1.0 - a) + hv * a
+        for idx, fc in chans.items():
+            v = new[idx] + [new[idx][0]]                       # closing key: the loop's first pose again
+            fc.keyframe_points.clear()
+            fc.keyframe_points.add(len(v))
+            fc.keyframe_points.foreach_set("co", [c for t, x in enumerate(v) for c in (f0 + t, x)])
+            fc.update()
+    return Ln
+
+
+def _angle_deg(q0, q1):
+    """The rotation between two orientations, the short way (q and -q are the same orientation)."""
+    a = q0.rotation_difference(q1).angle
+    return math.degrees(min(a, 2 * math.pi - a))
+
+
+def loop_seam(rig, action, f0, L, bones=None):
+    """Loop-seam quality of a keyed loop f0..f0+L (the key at f0+L = the loop's start again): per bone, the angular
+    step (deg) across the seam vs the 95th percentile of its steps inside the loop, and the same for the root's
+    position (m). Returns {"worst": (bone, seam, p95), "ratio": seam / max(p95, floor), "root": (seam, p95)}."""
+    db = rig.data.bones
+    root = "Hips" if "Hips" in db else "mixamorig:Hips"
+    bones = [b for b in (bones or [b.name for b in db]) if b in db]
+    tr = pose_track(rig, action, [f0 + t for t in range(L + 2)], bones)
+    seam_i = L - 1                                         # step L-1 -> L (L is f0's pose again)
+    worst, ratio = (None, 0.0, 0.0), 0.0
+    for b in bones:
+        steps = []
+        for t in range(L):
+            q0, q1 = tr[t][b].to_quaternion(), tr[t + 1][b].to_quaternion()
+            steps.append(_angle_deg(q0, q1))
+        inner = sorted(steps[:seam_i])
+        p95 = inner[int(0.95 * (len(inner) - 1))] if inner else 0.0
+        r = steps[seam_i] / max(p95, 1.0)
+        if r > ratio:
+            ratio, worst = r, (b, round(steps[seam_i], 2), round(p95, 2))
+    rs = [(tr[t + 1][root].translation - tr[t][root].translation).length for t in range(L)]
+    inner = sorted(rs[:seam_i])
+    rp95 = inner[int(0.95 * (len(inner) - 1))] if inner else 0.0
+    return {"worst": worst, "ratio": round(ratio, 2), "root": (round(rs[seam_i], 4), round(rp95, 4))}

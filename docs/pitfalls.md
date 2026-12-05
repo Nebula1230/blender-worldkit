@@ -9,7 +9,8 @@
 | `view_layer.depsgraph` is `None` | a new scene's depsgraph exists only after the first evaluation | `scene.frame_set(1)` before reading it |
 | BVH importer fails with `key "Hips" not found` under `temp_override(scene=...)` | the importer switches modes on the window's active object | import in the active scene, then move the armature |
 | Walkers walk in random directions | the performer's heading in the capture room is preserved | `face_forward`: yaw-align to the rig's front at the clip start |
-| Pose snaps at every loop | looping the whole clip joins dissimilar poses | `find_cycle` loops the most self-similar span |
+| Pose snaps at every loop | looping the whole clip joins dissimilar poses; even the best-matching span pops (the haul crews: 14–16 cm hips jump, 13.6° forearm, every 2.9 s) | `find_cycle` (whole body + velocity) then `seamless` eases the end into the start; Mixamo ranges: `crossfade_loop`; `agents.STATS[role]["seam"]` |
+| Cached people keep old motion after an engine fix | the library file name only had the project's version | `agents.MOTION_VERSION` is part of the cache name: bump it when baking changes |
 | Scatter layer renders nothing | OpenScatter samples the **Emitter** input; "Surface Object" only with "Use Custom Surface" | `scatter.layer` sets both |
 | Scatter makes frames 10× slower | Poly Haven scans are 5k–100k faces; 1,900 stones ≈ 38 M polygons | `model_collection(max_polys=…)` + `cull_distance` |
 | OpenScatter options set the wrong input | several inputs share a name (three "Seed") | keys are `"Panel/Name"`; `socket_ids()` lists them |

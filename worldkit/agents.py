@@ -103,6 +103,9 @@ LOOKS = {}                                               # role -> [collection]:
 STATS = {}
 CONFIG = {"roles": {}, "aliases": {}, "frames": 2300, "cast": {}, "bodies": []}
 POOL = None                                              # max distinct agents per role in a shot (None = all)
+# the engine's motion baking, part of every cached library's name: bump it when mocap/agents baking changes so
+# old libraries are rebuilt (m2, 2026-12-05: filtered 120 fps clips, seamless loops, closed Mixamo loops, soft plant)
+MOTION_VERSION = "m2"
 PREFIX = "AG_"                                           # library collections
 INST = "ag_"                                             # instance empties
 
@@ -1192,6 +1195,20 @@ def _signature(costume, spec, seed):
         return (spec or {}).get("head")
 
 
+SEAM_RATIO_MAX = 3.0     # a loop's seam step may be at most this many times the bone's usual (p95) step
+
+
+def _worst_seam(kind, seams):
+    """The worst loop seam of a role's bodies (mocap.loop_seam); logged as a warning above SEAM_RATIO_MAX."""
+    if not seams:
+        return None
+    w = max(seams, key=lambda x: x["ratio"])
+    if w["ratio"] > SEAM_RATIO_MAX:
+        log(f"WARNING {kind}: loop seam {w['worst'][0]} steps {w['worst'][1]} deg (usual {w['worst'][2]}), "
+            f"x{w['ratio']}: a visible pop every lap")
+    return w
+
+
 def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=2300, seed=2560, body_seed=900,
           rope_seed=330, clips=None, mocap_cache=None, fps=30, cast=None, mixamo=None):
     """Build the library (see load_or_build): {role: [collection]} (look variants under "<role>#look").
@@ -1257,7 +1274,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
         lock = walker and role.get("foot_lock", True)
         phases = role.get("phases", 3)
         lib[kind] = []
-        swing, depth = [], []
+        swing, depth, seams = [], [], []
         for b in members(kind, role, len(built)):
             body = built[b]
             col0 = bpy.data.collections.new(f"{PREFIX}{kind}_{b}_0")
@@ -1283,6 +1300,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
             if st:
                 swing.append(st["max_swing"])
                 depth.append(st["max_depth"])
+            seams.append(mocap.loop_seam(rig0, act, 1, L))
             mocap.prune_constant(rig0, act)
             rig0.animation_data.action = None
             rigs = [(rig0, col0)]
@@ -1311,7 +1329,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
                 col["look"] = yaw
                 lib.setdefault(f"{kind}#look", []).append(col)
         STATS[kind] = dict(clip=clip["name"], cycle=L, agents=len(lib[kind]), swing=max(swing, default=0.0),
-                           depth=max(depth, default=0.0), secs=time.time() - tk)
+                           depth=max(depth, default=0.0), secs=time.time() - tk, seam=_worst_seam(kind, seams))
         log(f"{kind}: {len(lib[kind])} agents ({clip['name']}, cycle {L} frames, cloth swing max "
             f"{STATS[kind]['swing'] * 100:.1f} cm, leg penetration max {STATS[kind]['depth'] * 100:.1f} cm, "
             f"{time.time() - tk:.0f} s)")
@@ -1322,7 +1340,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
             continue
         rnd = random.Random(f"{seed}:{kind}")
         lib[kind] = []
-        swing, depth = [], []
+        swing, depth, seams = [], [], []
         src = list(role.get("frames") or range(*fbx_source(role["fbx"])[2]))
         L = len(src)
         mine = role.get("same_bodies", False)
@@ -1341,7 +1359,9 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
             rig0 = body["rig"]
             act = retarget_fbx(rig0, role["fbx"], src)
             act.name = f"ag_{kind}_{b}"
+            L = mocap.crossfade_loop(act, 0, len(src))         # the FBX range has no frames before its start
             fr = list(range(0, L))
+            seams.append(mocap.loop_seam(rig0, act, 0, L))
             st = _bake(costume, body, rig0, act, fr, role.get("walker", False))
             if st:
                 swing.append(st["max_swing"])
@@ -1360,7 +1380,7 @@ def build(roles, bodies, costume=None, groups=None, rope_bodies=None, frames=230
                 col["rig"] = "mixamo"
                 lib[kind].append(col)
         STATS[kind] = dict(clip=os.path.basename(role["fbx"]), cycle=L, agents=len(lib[kind]),
-                           swing=max(swing, default=0.0), depth=max(depth, default=0.0))
+                           swing=max(swing, default=0.0), depth=max(depth, default=0.0), seam=_worst_seam(kind, seams))
         log(f"{kind}: {len(lib[kind])} agents (Mixamo {os.path.basename(role['fbx'])}, cloth swing max "
             f"{STATS[kind]['swing'] * 100:.1f} cm, leg penetration max {STATS[kind]['depth'] * 100:.1f} cm)")
     sc.collection.children.unlink(work)
@@ -1391,7 +1411,7 @@ def load_or_build(roles, bodies=(), costume=None, cache=None, version="v1", fram
     if LIB and all(k in LIB for k in roles):                 # this library is already here
         return LIB
     cache = cache or os.path.join(config.DATA, "agents")
-    path = os.path.join(cache, f"{name}_{version}.blend")
+    path = os.path.join(cache, f"{name}_{version}_{MOTION_VERSION}.blend")
     os.makedirs(cache, exist_ok=True)
     # parallel scene builds (job.py builds several shots at once) read the cached library together (shared lock);
     # one builds it when missing, the others wait and load it (worldkit.cachelock)
