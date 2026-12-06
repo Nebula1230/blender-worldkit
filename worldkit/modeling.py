@@ -603,10 +603,12 @@ def _flat(mat):
 
 def self_evident(mat):
     """Materials whose look is light, reflection or refraction, not their colour: emissive (neon, a moon, a lamp),
-    mirror-like metal, glass and water, and volumes (haze, mist: no surface at all). The flat / uniform checks
-    leave them alone."""
+    mirror-like metal, glass and water, materials tagged wk_glossy (still water, a polished floor: a mirror on
+    purpose), and volumes (haze, mist: no surface at all). The flat / uniform checks leave them alone."""
     if mat is None or not mat.use_nodes:
         return False
+    if mat.get("wk_glossy"):                             # a mirror on purpose: its look is reflection
+        return True
     out = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
     if out is not None and not out.inputs["Surface"].is_linked and out.inputs["Volume"].is_linked:
         return True

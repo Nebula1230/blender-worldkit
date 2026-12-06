@@ -135,13 +135,16 @@ class Segment:
             return a * self.radius
         return q.x * math.cos(self.heading) + q.y * math.sin(self.heading)
 
-    def air(self, inset=0.02, collection=None, steps=24):
-        """A closed mesh filling the room (for volumes.haze_mesh), `inset` inside the shell."""
+    def air(self, inset=0.02, collection=None, steps=24, z0=None, z1=None, name=None):
+        """A closed mesh filling the room (for volumes.haze_mesh), `inset` inside the shell; z0..z1 a slab of it
+        (mist lying on water: z0 the surface, z1 its top)."""
         bm = bmesh.new()
         n = steps if self.radius else 1
-        L, Wh, H = self.length - 2 * inset, self.width / 2 - inset, self.height - inset
+        L, Wh = self.length - 2 * inset, self.width / 2 - inset
+        lo = inset if z0 is None else z0
+        H = self.height - inset if z1 is None else z1
         rows = [[bm.verts.new(self.frame(-L / 2 + L * i / n, y, z)[0]) for i in range(n + 1)]
-                for y, z in ((-Wh, inset), (Wh, inset), (Wh, H), (-Wh, H))]
+                for y, z in ((-Wh, lo), (Wh, lo), (Wh, H), (-Wh, H))]
         for i in range(n):
             for j in range(4):
                 a, b = rows[j], rows[(j + 1) % 4]
@@ -149,7 +152,7 @@ class Segment:
         bm.faces.new([r[0] for r in rows])
         bm.faces.new([r[-1] for r in reversed(rows)])
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-        return _obj(f"{self.name}_air", bm, [], collection)
+        return _obj(name or f"{self.name}_air", bm, [], collection)
 
 
 def neighbour(room, end="+s", length=None, name=None):
@@ -1013,6 +1016,76 @@ def review_cameras(room, stations=((-5.0, 1), (0.0, 1), (4.5, -1)), height=1.6, 
         cam["wk_review_cam"] = True
         out.append(cam)
     return out
+
+
+def steps(room, side, n=3, rise=0.18, tread=0.32, top=None, s0=None, s1=None, mat=None, collection=None, name=None):
+    """A flight of steps along a wall, descending from it into the room (a quay into a pool, the tiers of a bath,
+    a theatre's benches): `n` steps `tread` m deep, each `rise` m below the last, the top one `top` m high (default
+    n * rise) against the wall `side`, from s0 to s1. One mesh: the flight's cross-section swept along the wall."""
+    wy = room.wall_y(side)
+    sg = 1 if wy > 0 else -1
+    top = n * rise if top is None else top
+    if top - (n - 1) * rise <= 0:
+        raise ValueError(f"steps {name}: {n} steps of {rise} m do not fit under {top} m")
+    prof = [(wy, 0.0), (wy, top)]
+    for i in range(n):
+        y = wy - sg * (i + 1) * tread
+        prof += [(y, top - i * rise), (y, top - (i + 1) * rise if i < n - 1 else 0.0)]
+    prof = [(-y, z) for y, z in prof]                         # prims.sweep's profile x runs along the room's -y
+    area = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(prof, prof[1:] + prof[:1]))
+    if area < 0:
+        prof.reverse()
+    return prims.sweep(name or f"{room.name}_steps{side}", prof, room.line(0.0, 0.0, s0, s1), mat=mat,
+                       collection=collection)
+
+
+def swing_open(leaf, angle, N, gate=None, hinge="min", start=1, collection=None):
+    """Swing a leaf (a door, a gate, a shutter) open by `angle` radians about a vertical hinge at its measured edge:
+    `hinge` "min" or "max" along the leaf's local X (its width), times the driver expression `gate` (e.g.
+    loops.window: it opens as a camera passes and shuts again, periodic). Scans put a leaf's origin anywhere (the
+    castle door's right leaf: 9 cm inside its edge), so the hinge is a pivot empty at the measured edge, a child
+    of the leaf's own parent. Returns the pivot."""
+    from . import loops
+    if hinge not in ("min", "max"):
+        raise ValueError(f"swing_open {leaf.name}: hinge is 'min' or 'max', not {hinge!r}")
+    bpy.context.view_layer.update()
+    cs = [Vector(c) for c in leaf.bound_box]
+    x = min(c.x for c in cs) if hinge == "min" else max(c.x for c in cs)
+    hp = leaf.matrix_world @ Vector((x, sum(c.y for c in cs) / 8, min(c.z for c in cs)))
+    piv = bpy.data.objects.new(f"{leaf.name}_hinge", None)
+    (collection or (leaf.users_collection[0] if leaf.users_collection else bpy.context.collection)).objects.link(piv)
+    old = leaf.parent
+    piv.matrix_world = Matrix.Translation(hp) @ leaf.matrix_world.to_quaternion().to_matrix().to_4x4()
+    if old is not None:
+        mw = piv.matrix_world.copy()
+        piv.parent = old
+        piv.matrix_world = mw
+    bpy.context.view_layer.update()
+    mw = leaf.matrix_world.copy()
+    leaf.parent = piv
+    leaf.matrix_world = mw
+    z0 = piv.rotation_euler.z
+    loops.driver(piv, "rotation_euler", 2, N, f"{z0:.5f} + {angle:.4f}*{gate or 1}", start=start)
+    return piv
+
+
+def afloat(ob, N, start=1, seed=0, drift=0.25, bob=0.012, tilt=0.05, laps=(1, 2), bob_laps=11):
+    """Float `ob` on water: it drifts on its own closed path (up to `drift` m from where it is, `laps` per loop),
+    bobs `bob` m and rocks `tilt` radians, all periodic in `N` frames (drivers around its current place). Keep it
+    `drift` m from anything it must not cross. Returns ob."""
+    from . import loops
+    r = random.Random(seed)
+    ph = [r.uniform(0.0, 2 * math.pi) for _ in range(5)]
+    a, b = laps
+    ob.rotation_mode = "XYZ"
+    x0, y0, z0 = ob.location
+    rx, ry = ob.rotation_euler.x, ob.rotation_euler.y
+    loops.driver(ob, "location", 0, N, f"{x0:.4f} + {drift:.3f}*sin(p*{a} + {ph[0]:.3f})", start=start)
+    loops.driver(ob, "location", 1, N, f"{y0:.4f} + {drift:.3f}*sin(p*{b} + {ph[1]:.3f})", start=start)
+    loops.driver(ob, "location", 2, N, f"{z0:.4f} + {bob:.4f}*sin(p*{bob_laps} + {ph[2]:.3f})", start=start)
+    loops.driver(ob, "rotation_euler", 0, N, f"{rx:.4f} + {tilt:.3f}*sin(p*{bob_laps + 2} + {ph[3]:.3f})", start=start)
+    loops.driver(ob, "rotation_euler", 1, N, f"{ry:.4f} + {tilt:.3f}*sin(p*{bob_laps - 3} + {ph[4]:.3f})", start=start)
+    return ob
 
 
 def mote_material(name="wk_mote", colour=(0.95, 0.9, 0.8)):

@@ -207,8 +207,10 @@ def maps(asset_id, res="2k"):
 
 
 def box_layer(nt, asset_id, tile, res="2k", tint=(1, 1, 1), tint_mix=0.0, bright=1.0, sat=1.0, rough_add=0.0,
-              nor_strength=0.8, coord=None):
+              nor_strength=0.8, coord=None, wet=None):
     """Texture nodes for one Poly Haven set, box-projected in object space at `tile` metres (no UVs needed).
+    `wet` = (z, fade[, dark, roughness]): below world height z (blended over +-fade m) the surface is soaked,
+    darker (colour x dark, 0.45) and glossier (roughness 0.12): a tide mark, the foot of a wall in water.
     Returns (color socket, roughness socket, normal socket)."""
     N, L = nt.nodes, nt.links
     m = maps(asset_id, res)
@@ -247,6 +249,32 @@ def box_layer(nt, asset_id, tile, res="2k", tint=(1, 1, 1), tint_mix=0.0, bright
         ad.inputs[1].default_value = rough_add
         L.new(rough, ad.inputs[0])
         rough = ad.outputs[0]
+    if wet:
+        wz, fade = float(wet[0]), max(1e-3, float(wet[1]))
+        dark = float(wet[2]) if len(wet) > 2 else 0.45
+        wr = float(wet[3]) if len(wet) > 3 else 0.12
+        geo = N.new("ShaderNodeNewGeometry")
+        sep = N.new("ShaderNodeSeparateXYZ")
+        L.new(geo.outputs["Position"], sep.inputs["Vector"])
+        mr = N.new("ShaderNodeMapRange")                  # 0 above the band, 1 below it
+        mr.clamp = True
+        mr.inputs["From Min"].default_value, mr.inputs["From Max"].default_value = wz + fade, wz - fade
+        L.new(sep.outputs["Z"], mr.inputs["Value"])
+        dk = N.new("ShaderNodeMix")
+        dk.data_type, dk.blend_type = "RGBA", "MULTIPLY"
+        L.new(mr.outputs["Result"], dk.inputs["Factor"])
+        L.new(col, dk.inputs[6])
+        dk.inputs[7].default_value = (dark, dark, dark, 1)
+        col = dk.outputs[2]
+        rr = N.new("ShaderNodeMix")
+        rr.data_type = "FLOAT"
+        L.new(mr.outputs["Result"], rr.inputs["Factor"])
+        if rough is not None:
+            L.new(rough, rr.inputs[2])
+        else:
+            rr.inputs[2].default_value = 0.6
+        rr.inputs[3].default_value = wr
+        rough = rr.outputs[0]
     nor = None
     if "nor_gl" in m:
         nm = N.new("ShaderNodeNormalMap")

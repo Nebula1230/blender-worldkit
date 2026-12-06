@@ -328,6 +328,13 @@ I.cloud_drift(sun_light, N, laps=(3, 5), depth=0.25, sweep=0.04, seed=i,
               swell="(1 + 0.6*" + loops.window(c, w) + ")")                   # clouds passing a shaft_light
 I.review_cameras(room, collection=col)                                        # entry, centre, exit looking back (9:16)
 I.dust_motes(room, N, count=2500, z0=0.3, z1=4.8, start=START, clear=(0, 1.6, 1.0))  # lit, periodic, none by the lens
+I.steps(room, "+y", n=3, rise=0.2, tread=0.3, top=0.62, s0=-5.6, s1=3.3)      # a quay descending into the room
+I.swing_open(leaf, 1.65, N, gate=loops.window(c, w), hinge="min")            # a door leaf on its measured hinge
+I.afloat(lamp, N, seed=j, drift=0.18, bob=0.008, tilt=0.06)                   # drifting, bobbing, rocking on water
+room.air(z0=0.36, z1=0.95)                                                    # a slab of the room: mist on water
+lookdev.starfield("sky", density=14, size=0.12, strength=5)                   # a night sky on a vault
+ph.box_material("slate", "castle_wall_slates", 2.0, wet=(0.47, 0.08))        # soaked below a tide line
+water.pool(room, 0.35, water.pool_material("lake", N, rings=[(x, y)], ring_gate=loops.window(c, w)))
 ```
 `arch_height(x, half, rise)` is two-centred pointed when the rise reaches half the span, segmental when lower.
 The vault's web faces the room and its ribs hang under it (`prims.sweep_bm` takes one `up` per path point: the
@@ -336,7 +343,12 @@ panes are 2D Voronoi cells of an AgX-safe palette (`GLASS_PALETTE`) joined by le
 the asset QA checks its palette (`m["wk_emit_palette"]`) and its share of lead (`lookdev.came_cover`, stored in
 `m["wk_came_cover"]`: `glass_lead` above 30 %). `hang` measures the fixture (scans put their origin at the top or
 the bottom) and swings it from a pivot empty at its chain's anchor or its own top, never from the scan's origin;
-`candle` reads the wick from `top_of` (the top face of the highest mesh part). `dust_motes` are never emissive (diffuse + translucent): they show only where a beam catches them, and
+`candle` reads the wick from `top_of` (the top face of the highest mesh part).
+`steps` sweeps the flight's cross-section along the wall (`prims.sweep`'s profile x runs along the room's -y).
+`swing_open` hinges a leaf at its measured edge on a pivot empty under the leaf's own parent (scans put a leaf's
+origin anywhere). `afloat` keeps everything periodic: keep floating things `drift` m from what they must not
+cross. `water.pool_material` is a dark mirror tagged `wk_glossy` (the asset QA's flat/uniform checks treat a
+`wk_glossy` material as reflection, not colour) whose ripples and rings are periodic in the loop. `dust_motes` are never emissive (diffuse + translucent): they show only where a beam catches them, and
 stay inside their bounds wherever they drift; `clear` keeps a tube along the camera's path free (a speck by the
 lens renders as a faceted ball). Materials tagged `wk_hot` (flames, bulbs lit by `glow(match=)`) may go white.
 `polyhaven.maps` reads a map under any of `MAP_KEYS` (church_bricks_02 has its colour only as `diff_png`) and raises

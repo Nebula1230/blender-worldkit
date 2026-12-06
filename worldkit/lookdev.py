@@ -319,6 +319,56 @@ GLASS_PALETTE = [(0.04, 0.12, 0.75), (0.7, 0.04, 0.06), (0.95, 0.55, 0.06), (0.0
                  (0.85, 0.78, 0.55), (0.35, 0.06, 0.6), (0.05, 0.3, 0.75)]
 
 
+def starfield(name, base=(0.010, 0.014, 0.035), density=14.0, size=0.12, strength=4.0, colour=(0.85, 0.9, 1.0),
+              seed=0.0, rough=0.9):
+    """A night sky on a surface (a painted vault, a dome): stars at the points of a 3D Voronoi of `density` cells per
+    metre of the world position, each `size` of a cell across times its own random size, its brightness random (a few
+    bright, many faint) up to `strength`, over the `base` colour. In still water its reflection reads as the sky."""
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    N, L = m.node_tree.nodes, m.node_tree.links
+    b = N["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (*base, 1)
+    b.inputs["Roughness"].default_value = rough
+    geo = N.new("ShaderNodeNewGeometry")
+    off = N.new("ShaderNodeVectorMath")
+    off.operation = "ADD"
+    off.inputs[1].default_value = (seed * 7.31, seed * 3.17, seed * 1.93)
+    L.new(geo.outputs["Position"], off.inputs[0])
+    vor = N.new("ShaderNodeTexVoronoi")
+    vor.inputs["Scale"].default_value = density
+    L.new(off.outputs[0], vor.inputs["Vector"])
+    sep = N.new("ShaderNodeSeparateColor")
+    L.new(vor.outputs["Color"], sep.inputs["Color"])
+
+    def op(kind, a, bb=None):
+        n = N.new("ShaderNodeMath")
+        n.operation = kind
+        for i, v in enumerate((a, bb)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                n.inputs[i].default_value = v
+            else:
+                L.new(v, n.inputs[i])
+        return n.outputs[0]
+
+    r = op("MULTIPLY", op("ADD", op("MULTIPLY", sep.outputs[0], 0.7), 0.3), size / 2)   # this star's radius (cells)
+    star = N.new("ShaderNodeMapRange")                       # 1 at its point, 0 at its radius
+    star.clamp = True
+    star.inputs["From Min"].default_value, star.inputs["To Min"].default_value, star.inputs["To Max"].default_value = 0.0, 1.0, 0.0
+    L.new(vor.outputs["Distance"], star.inputs["Value"])
+    L.new(r, star.inputs["From Max"])
+    g = sep.outputs[1]
+    bright = op("MULTIPLY", op("ADD", op("MULTIPLY", op("POWER", g, 3.0), 0.85), 0.15), strength)
+    L.new(op("MULTIPLY", star.outputs["Result"], bright), b.inputs["Emission Strength"])
+    b.inputs["Emission Color"].default_value = (*colour, 1)
+    return m
+
+
 def came_cover(cells, lead, samples=4000, seed=0):
     """Share of a stained glass covered by its lead: 2D Voronoi panes, `cells` per metre (one random point per unit
     cell, as Blender's Voronoi at randomness 1), cames `lead` m wide centred on the pane edges. Pure Python: the

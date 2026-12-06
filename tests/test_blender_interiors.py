@@ -1,5 +1,6 @@
 """Interiors and paper in Blender: the corridor frame, wall runs, shelf boards and book filling, galleries and
 ceilings (closed meshes), gravity-off lifts that loop, and the paper crane's keys. Skipped without Blender."""
+import math
 import os
 
 from test_blender_motion import run_blender
@@ -799,3 +800,106 @@ def test_cloud_drift_and_review_cameras(tmp_path):
     assert abs(res["loop"][0]) < 1e-3 and abs(res["loop"][1]) < 1e-6 and res["z"][1] - res["z"][0] > 0.04
     assert all(d > 0.99 and abs(z - 1.6) < 1e-6 and tag for d, z, tag in res["cams"])
     assert res["names"] == ["r_review0", "r_review1", "r_review2"]
+
+
+def test_steps_swing_open_afloat_and_air_slab(tmp_path):
+    """steps descend from the wall into the room; swing_open turns a leaf about its measured edge (that edge stays,
+    the far one moves, it shuts again: periodic) under its own parent; afloat stays within its drift and loops;
+    air(z0, z1) is a slab."""
+    res = run_blender(tmp_path, """
+        import bmesh, math
+        from mathutils import Vector
+        from worldkit import interiors as I
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        st = I.steps(room, "+y", n=3, rise=0.2, tread=0.3, top=0.6)
+        bpy.context.view_layer.update()
+        rad = [(Vector((v.co.x, v.co.y, 0)).length - 15.3, v.co.z) for v in st.data.vertices]
+        root = bpy.data.objects.new("root", None); bpy.context.scene.collection.objects.link(root)
+        root.location = (2, 0, 0)
+        bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.scale(bm, vec=(1.0, 0.06, 2.0), verts=bm.verts)
+        bmesh.ops.translate(bm, vec=(0.4, 0, 1.0), verts=bm.verts)       # origin 10 cm inside the hinge edge
+        me = bpy.data.meshes.new("leaf"); bm.to_mesh(me)
+        leaf = bpy.data.objects.new("leaf", me); bpy.context.scene.collection.objects.link(leaf)
+        leaf.parent = root
+        piv = I.swing_open(leaf, 1.2, 240, gate="max(0, sin(p))", hinge="min", start=1)
+        sc = bpy.context.scene
+        def edges(f):
+            sc.frame_set(f)
+            mw = leaf.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world
+            return mw @ Vector((-0.1, 0, 1.0)), mw @ Vector((0.9, 0, 1.0))
+        h0, f0 = edges(1); h1, f1 = edges(61); hN, fN = edges(241); h3, f3 = edges(181)
+        ob = bpy.data.objects.new("lamp", None); bpy.context.scene.collection.objects.link(ob)
+        ob.location = (1, 2, 0.1)
+        I.afloat(ob, 240, seed=3, drift=0.2, bob=0.01, start=1)
+        pos = []
+        for f in range(1, 242, 8):
+            sc.frame_set(f); pos.append(tuple(ob.location))
+        slab = room.air(z0=0.12, z1=0.7, name="mist")
+        zs = [v.co.z for v in slab.data.vertices]
+        RESULT = {"steps": [min(r for r, _ in rad), max(r for r, _ in rad), max(z for _, z in rad), min(z for _, z in rad)],
+                  "hinge_move": (h1 - h0).length, "far_move": (f1 - f0).length, "shut": (f3 - f0).length,
+                  "loop": (fN - f0).length, "piv_parent": piv.parent.name if piv.parent else None,
+                  "drift": max(math.hypot(x - 1, y - 2) for x, y, _ in pos), "z": [min(p[2] for p in pos), max(p[2] for p in pos)],
+                  "float_loop": [abs(a - b) for a, b in zip(pos[0], pos[-1])], "slab": [min(zs), max(zs)], "slab_name": slab.name}
+    """)
+    lo, hi, ztop, zbot = res["steps"]
+    assert abs(hi - 2.2) < 1e-3 and abs(lo - (2.2 - 0.9)) < 1e-3 and abs(ztop - 0.6) < 1e-5 and abs(zbot) < 1e-5  # (mitred joints)
+    assert res["hinge_move"] < 1e-4 and res["far_move"] > 0.8 and res["shut"] < 1e-4 and res["loop"] < 1e-4
+    assert res["piv_parent"] == "root"
+    assert res["drift"] <= 0.2 * math.sqrt(2) + 1e-6 and 0.089 <= res["z"][0] and res["z"][1] <= 0.111
+    assert max(res["float_loop"]) < 1e-4
+    assert abs(res["slab"][0] - 0.12) < 1e-6 and abs(res["slab"][1] - 0.7) < 1e-6 and res["slab_name"] == "mist"
+
+
+def test_pool_water_rings_and_starfield(tmp_path):
+    """water.pool: a surface facing up across the room; pool_material's ring phase and gate are loop drivers; a
+    wk_glossy mirror. lookdev.starfield: emission driven by the star pattern (not a constant glow)."""
+    res = run_blender(tmp_path, """
+        from worldkit import interiors as I, water, lookdev
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        m = water.pool_material("pool", 240, start=1, rings=[(15.3, 0.0)], ring_gate="max(0, sin(p))")
+        w = water.pool(room, 0.12, m)
+        ns = [p.normal.z for p in w.data.polygons]
+        zs = [v.co.z for v in w.data.vertices]
+        drv = {d.data_path: d.driver.expression for d in m.node_tree.animation_data.drivers}
+        sc = bpy.context.scene
+        sc.frame_set(1); g0 = m.node_tree.nodes["wk_ring_gate"].outputs[0].default_value
+        sc.frame_set(61); g1 = m.node_tree.nodes["wk_ring_gate"].outputs[0].default_value
+        sf = lookdev.starfield("sky")
+        b = sf.node_tree.nodes["Principled BSDF"]
+        from worldkit import modeling
+        col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
+        for c in list(w.users_collection): c.objects.unlink(w)
+        col.objects.link(w)
+        qa = [r["kind"] for r in modeling.qa(col, {})["rows"] if r["kind"] in ("uniform_albedo", "flat_material")]
+        RESULT = {"up": min(ns), "z": [min(zs), max(zs)], "drivers": len(drv), "gate": [g0, g1], "glossy": bool(m.get("wk_glossy")), "qa": qa,
+                  "star_linked": b.inputs["Emission Strength"].is_linked, "n_faces": len(w.data.polygons)}
+    """)
+    assert res["up"] > 0.99 and abs(res["z"][0] - 0.12) < 1e-6 and abs(res["z"][1] - 0.12) < 1e-6
+    assert res["drivers"] == 2 and res["gate"][0] < 1e-6 and res["gate"][1] > 0.99 and res["glossy"]
+    assert res["star_linked"] and res["n_faces"] == 24 and res["qa"] == []        # a mirror is not a flat colour
+
+
+def test_polyhaven_wet_band(tmp_path):
+    """box_layer(wet=): colour darkened and roughness lowered below a world height (a soaked wall foot)."""
+    res = run_blender(tmp_path, """
+        from worldkit import polyhaven as ph
+        import os
+        paths = {}
+        for k in ("Diffuse", "Rough"):
+            im = bpy.data.images.new(k, 4, 4); im.filepath_raw = os.path.join(os.getcwd(), k + ".png")
+            im.file_format = "PNG"; im.save(); paths[k] = im.filepath_raw
+        ph.maps = lambda aid, res="2k": paths
+        m = ph.box_material("wall", "x", 1.0, wet=(0.3, 0.05, 0.4, 0.1))
+        nodes = m.node_tree.nodes
+        mr = [n for n in nodes if n.type == "MAP_RANGE"][0]
+        mixes = [n for n in nodes if n.type == "MIX"]
+        RESULT = {"from": [mr.inputs["From Min"].default_value, mr.inputs["From Max"].default_value],
+                  "dark": [tuple(n.inputs[7].default_value)[:3] for n in mixes if n.data_type == "RGBA"],
+                  "rough": [n.inputs[3].default_value for n in mixes if n.data_type == "FLOAT"],
+                  "linked": m.node_tree.nodes["Principled BSDF"].inputs["Roughness"].is_linked}
+    """)
+    assert [round(x, 3) for x in res["from"]] == [0.35, 0.25]
+    assert [round(x, 3) for x in res["dark"][-1]] == [0.4, 0.4, 0.4] and abs(res["rough"][0] - 0.1) < 1e-6
+    assert res["linked"]

@@ -21,6 +21,9 @@ Everything is shading on static geometry, so nothing is re-tessellated or re-sim
   are baked from the object's animated location into the decal material; a boat at rest only keeps its
   contact ring. The wake is computed in the object's local frame: +X forward, no roll or pitch on that
   object (put bob and roll on a child).
+- `pool()` lays still water across a room (a flooded crypt, a bath, a moat): `pool_material()` is a dark mirror
+  with slow ripples (loops.loop_noise, periodic in the loop) and rings spreading from given points while a
+  gate expression is open (a stone dropped, a door opening: periodic too).
 - `bank_strip()` adds a wet mud band on the land side of the banks (dark and glossy at the waterline,
   drying outward).
 
@@ -748,4 +751,105 @@ def wake(boat, *, surface=None, water_z=None, length=None, beam=None, frames=Non
     bounds = tuple(surface["wk_river"][:4]) if surface is not None and surface.get("wk_river") else None
     me.materials.append(_wake_material(f"wk_wake_{boat.name}", params, length, beam, speed_keys, trail_keys, bounds))
     ob["wk_wake"] = dict(length=length, beam=beam, vmax=vmax)
+    return ob
+
+
+def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, ripple=0.03, scale=1.2, rings=(),
+                  ring_gate=None, wavelength=0.45, laps=24, decay=1.6, ring_height=0.5):
+    """Still water for a room, loop-safe: a dark mirror (`body` colour, `rough`, IOR 1.33) whose slow ripples are
+    loops.loop_noise at `scale` (bump `ripple`), periodic in `N` frames from `start`; for each world point (x, y)
+    in `rings`, circular waves `wavelength` m apart running out `laps` times per loop and fading over `decay` m,
+    times the driver expression `ring_gate` (e.g. loops.window: they spread while a door opens). Tagged
+    wk_glossy (a mirror on purpose for the asset QA)."""
+    from . import loops
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    Nn, L = nt.nodes, nt.links
+    b = Nn["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (*body, 1)
+    b.inputs["Roughness"].default_value = rough
+    b.inputs["IOR"].default_value = 1.33
+    geo = Nn.new("ShaderNodeNewGeometry")
+    g = Nn.new("ShaderNodeGroup")
+    g.node_tree = loops.loop_noise(N, start=start)
+    g.inputs["Scale"].default_value, g.inputs["Detail"].default_value = scale, 3.0
+    L.new(geo.outputs["Position"], g.inputs["Vector"])
+    b1 = Nn.new("ShaderNodeBump")
+    b1.inputs["Strength"].default_value = ripple
+    L.new(g.outputs["Fac"], b1.inputs["Height"])
+    normal = b1.outputs["Normal"]
+    if rings:
+        def op(kind, a, bb=None):
+            n = Nn.new("ShaderNodeMath")
+            n.operation = kind
+            for i, v in enumerate((a, bb)):
+                if v is None:
+                    continue
+                if isinstance(v, (int, float)):
+                    n.inputs[i].default_value = v
+                else:
+                    L.new(v, n.inputs[i])
+            return n.outputs[0]
+        phase = Nn.new("ShaderNodeValue")
+        phase.name = phase.label = "wk_phase"
+        loops.driver(phase.outputs[0], "default_value", None, N, "p", start=start)
+        gate = Nn.new("ShaderNodeValue")
+        gate.name = gate.label = "wk_ring_gate"
+        gate.outputs[0].default_value = 1.0
+        if ring_gate:
+            loops.driver(gate.outputs[0], "default_value", None, N, ring_gate, start=start)
+        sep = Nn.new("ShaderNodeSeparateXYZ")
+        L.new(geo.outputs["Position"], sep.inputs["Vector"])
+        flat = Nn.new("ShaderNodeCombineXYZ")
+        L.new(sep.outputs["X"], flat.inputs["X"])
+        L.new(sep.outputs["Y"], flat.inputs["Y"])
+        total = None
+        for (cx, cy) in rings:
+            d = Nn.new("ShaderNodeVectorMath")
+            d.operation = "DISTANCE"
+            L.new(flat.outputs[0], d.inputs[0])
+            d.inputs[1].default_value = (cx, cy, 0.0)
+            dist = d.outputs["Value"]
+            wave = op("SINE", op("SUBTRACT", op("MULTIPLY", dist, 2 * math.pi / wavelength),
+                                 op("MULTIPLY", phase.outputs[0], float(laps))))
+            env = op("EXPONENT", op("MULTIPLY", dist, -1.0 / decay))
+            h = op("MULTIPLY", wave, env)
+            total = h if total is None else op("ADD", total, h)
+        b2 = Nn.new("ShaderNodeBump")
+        b2.inputs["Strength"].default_value = ring_height
+        b2.inputs["Distance"].default_value = 0.02
+        L.new(op("MULTIPLY", total, gate.outputs[0]), b2.inputs["Height"])
+        L.new(normal, b2.inputs["Normal"])
+        normal = b2.outputs["Normal"]
+    L.new(normal, b.inputs["Normal"])
+    m["wk_glossy"] = True
+    return m
+
+
+def pool(room, z, mat, s0=None, s1=None, y0=None, y1=None, steps=24, collection=None, name=None):
+    """A flat water surface across a room (interiors.Segment, or anything with frame(s, y, z) / length / width /
+    radius / name) at height `z`, from s0 to s1 and y0 to y1 (default: wall to wall, end to end), facing up.
+    Returns the object."""
+    s0 = -room.length / 2 if s0 is None else s0
+    s1 = room.length / 2 if s1 is None else s1
+    y0 = -room.width / 2 if y0 is None else y0
+    y1 = room.width / 2 if y1 is None else y1
+    n = steps if room.radius else 1
+    bm = bmesh.new()
+    rows = [[bm.verts.new(room.frame(s0 + (s1 - s0) * i / n, y, z)[0]) for i in range(n + 1)] for y in (y0, y1)]
+    for i in range(n):
+        f = bm.faces.new((rows[0][i], rows[0][i + 1], rows[1][i + 1], rows[1][i]))
+        f.normal_update()
+        if f.normal.z < 0:
+            f.normal_flip()
+    me = bpy.data.meshes.new(name or f"{room.name}_water")
+    bm.to_mesh(me)
+    bm.free()
+    me.materials.append(mat)
+    ob = bpy.data.objects.new(me.name, me)
+    (collection or bpy.context.collection).objects.link(ob)
     return ob
