@@ -279,6 +279,11 @@ I.practical(lamp, energy=30, temperature=2100)                  # a point light 
 I.lift(books, N, window, share=0.3, out=(0.2, 0.9), ceiling=5.5)   # gravity off: out of the shelf, then up
 I.flutter(pages, N, window)                                     # loose pages in an eddy
 I.vista(room, "+s", colour=(0.6, 0.72, 1.0))                    # built alone: a lit stand-in beyond the doorway
+I.panel_wall(room, "+y", 0.3, 4.95, panel=(1.25, 0.92), mat=plate, seam_mat=neon.material("seam", (0.2, 0.9, 1)))
+I.cable_run(room, "-y", 5.1, every=1.7, sag=0.16, n=3, mat=rubber)   # catenary cables between wall hooks
+I.dress(room, [{"asset": "power_box_01", "s": -1.9, "wall": "+y", "off": 0.26, "z": 1.05},
+               {"asset": "boombox", "s": 4.4, "wall": "+y", "on": "crate_b"}])   # a table of scanned props
+I.glow(fixture, 6.0, N, loops.flicker(seed=2), own=True)         # a scan's emissive glass lit, flickering alone
 ```
 Corridor coordinates: s along, y across (+ outer on a ring), z up; a placed object's local +X runs along +s and its
 `front` axis turns to `face`. `wall_slots` spaces units at the tighter of their back and front radii (never
@@ -289,6 +294,19 @@ slides each object `out` along its parent's front before it rises and caps the r
 `neighbour(room, end)` is the room continuing past an end; `vista` builds it as a closed, lit stand-in (tagged
 `wk_stand_in`) so a room reviewed alone frames a space through its doorway, not the void. `shell(..., ends="+")`
 closes an end. Books wear `lookdev.leather` covers (tanned blotches, pebbled grain and creases as bump).
+
+## neon: glowing tubes, halo rings, chasing pulses
+
+```python
+from worldkit import neon
+halo = neon.ring("halo0", radius=1.9, tube=0.045, colour=(1, 0.2, 0.6), mount=0.18)   # tube + U channel + mounts
+neon.pulse(halo.data.materials[0], N, i, base=3, peak=32, laps=8, lag=0.7, flash=(window, 60, 40, 0.9))
+seam = neon.material("seam", (0.25, 0.85, 1.0), strength=1.2)    # any emissive strip (whiter core, dark glass off)
+```
+A ring lies in its local YZ plane (place it with `Segment.place`: local X along the corridor); its tube material is
+its own (slot 0) so each ring pulses alone; `pulse_expr` chases along a row (unit i lags i*lag) and adds a fast
+sequential flash while a window is up. `loops.flicker(seed, depth)` is a periodic stutter to multiply a light or
+an emission by.
 
 ## paper: printed paper and an origami crane
 

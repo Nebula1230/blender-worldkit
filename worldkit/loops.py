@@ -124,6 +124,17 @@ def loop_expr(expr, N, start=1):
 phase_driver = driver
 
 
+def flicker(seed=0, depth=0.85, spikes=3, laps=(9, 31), sharp=80):
+    """Expression of the loop phase p for a failing fluorescent tube: 1 most of the time, dropping by up to `depth`
+    in `spikes` brief stutters per pass of each of a few integer frequencies (seeded, so every fixture differs;
+    integer laps: periodic). Multiply a light's energy or an emission strength by it."""
+    import random
+    rnd = random.Random(seed)
+    terms = [f"max(0, sin(p*{rnd.randint(*laps)} + {rnd.uniform(0, 6.283):.3f}))**{int(sharp)}"
+             for _ in range(int(spikes))]
+    return f"(1 - {depth:.3f}*min(1, {' + '.join(terms)}))"
+
+
 def loop_noise(N, start=1, name=None):
     """Shader node group "wk_loop_noise_<N>": inputs Vector, Scale, Detail, Roughness; outputs Fac, Color. Two 4D noise
     fields, W = t and W = t - 1 (t = loop position 0..1), cross-faded by t: equal at both ends of the loop, so the

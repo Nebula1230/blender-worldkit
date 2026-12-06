@@ -119,3 +119,12 @@ def test_sheet_renders_on_the_gpu():
                 t = open(os.path.join(dp, f)).read()
                 if "ops.render.render(" in t:
                     assert any(k in t for k in ("use_gpu(", "assert_on_gpu(", "def device(")), f
+
+
+def test_wet_names_are_words():
+    src = open(os.path.join(REPO, "worldkit", "worldqa.py")).read()
+    ns = {}
+    exec(src[src.index("def is_wet_name"):src.index("def wet_materials")], ns)
+    f = ns["is_wet_name"]
+    assert f("wet_floor") and f("Wet Sand") and f("river_wet.001") and f("wet")
+    assert not f("WetFloorSign_01") and not f("sweater") and not f("Wetland")

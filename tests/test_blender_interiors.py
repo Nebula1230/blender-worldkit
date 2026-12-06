@@ -332,3 +332,67 @@ def test_render_loops_refuse_the_cpu(tmp_path):
     """)
     assert res["refused"]
     assert res["device"] == ("GPU" if res["gpu"] else "CPU")
+
+
+def test_neon_ring_panels_cables_and_flicker(tmp_path):
+    """worldkit.neon rings (tube + channel + mounts reaching the walls), interiors.panel_wall (slabs off the wall,
+    seams in the gaps), interiors.cable_run (sagging between hooks, never through the floor), loops.flicker
+    (periodic, between 1 - depth and 1)."""
+    res = run_blender(tmp_path, """
+        import bmesh
+        from mathutils import Vector
+        from worldkit import interiors as I, loops, neon
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        halo = neon.ring("halo", radius=1.9, tube=0.045, colour=(1, 0.3, 0.7), mount=0.22)
+        room.place_across(halo, 0.0)
+        halo.location.z = 2.3
+        bpy.context.view_layer.update()
+        ys = [halo.matrix_world @ v.co for v in halo.data.vertices]
+        reach = max((p - halo.matrix_world.translation).length for p in ys)
+        e = neon.pulse(halo.data.materials[0], 240, 3, flash=("1", 50, 40, 0.9), start=0)
+        fc = halo.data.materials[0].node_tree.animation_data.drivers[0]
+        vals = [loops._driver_value(fc, f) for f in range(0, 241, 5)]
+        panels, seams = I.panel_wall(room, "+y", 0.3, 4.8, mat=None, seam_mat=neon.material("seam", (0.2, 0.9, 1)))
+        wy = room.wall_y("+y")
+        radial = [(Vector((v.co.x, v.co.y, 0)).length - 15.3) for v in panels.data.vertices]
+        cab = I.cable_run(room, "-y", 4.9, sag=0.2)
+        cz = [v.co.z for v in cab.data.vertices]
+        bm = bmesh.new(); bm.from_mesh(panels.data)
+        vol = bm.calc_volume(signed=True); bm.free()
+        fl = loops.flicker(seed=3, depth=0.8)
+        import math
+        fv = [eval(loops.loop_expr(fl, 240, 0), {"sin": math.sin, "max": max, "min": min, "frame": f})
+              for f in range(0, 241)]
+        RESULT = {"reach": reach, "mats": [m.name for m in halo.data.materials], "vals": vals,
+                  "radial": [min(radial), max(radial)], "seams": len(seams.data.polygons), "vol": vol,
+                  "cable_z": [min(cz), max(cz)], "flicker": [min(fv), max(fv), fv[0] - fv[-1]]}
+    """)
+    assert 2.15 < res["reach"] < 2.25, res["reach"]              # mounts end at the 2.2 m walls
+    assert len(res["mats"]) == 2
+    assert abs(res["vals"][0] - res["vals"][-1]) < 1e-4 and max(res["vals"]) > 10      # loops, pulses
+    assert 2.2 - 0.045 < res["radial"][0] and res["radial"][1] <= 2.2 + 1e-4       # proud of the outer wall only
+    assert res["seams"] > 50 and res["vol"] > 0
+    assert 4.9 - 0.2 * 1.3 * 1.5 - 0.1 < res["cable_z"][0] and res["cable_z"][1] < 4.95
+    assert 0.2 - 1e-6 <= res["flicker"][0] < 0.9 and res["flicker"][1] == 1.0 and abs(res["flicker"][2]) < 1e-9
+
+
+def test_glow_lights_a_models_emissive_glass(tmp_path):
+    res = run_blender(tmp_path, """
+        from worldkit import interiors as I, loops, prims
+        a = prims.cube("lamp_a", 0.3); b = prims.cube("lamp_b", 0.3)
+        b.data = a.data                                       # one shared mesh, like polyhaven.place copies
+        glass = bpy.data.materials.new("glass"); glass.use_nodes = True
+        tex = glass.node_tree.nodes.new("ShaderNodeTexNoise")
+        bsdf = glass.node_tree.nodes["Principled BSDF"]
+        glass.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Emission Color"])
+        body = bpy.data.materials.new("body"); body.use_nodes = True
+        a.data.materials.append(glass); a.data.materials.append(body)
+        lit_a = I.glow(a, 6.0)
+        lit_b = I.glow(b, 6.0, N=240, expr=loops.flicker(seed=1), start=0, own=True)
+        RESULT = {"a": [m.name for m in lit_a], "b_own": lit_b[0] is not glass,
+                  "shared_strength": glass.node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value,
+                  "b_driven": bool(lit_b[0].node_tree.animation_data and lit_b[0].node_tree.animation_data.drivers),
+                  "slot_link": b.material_slots[0].link}
+    """)
+    assert res["a"] == ["glass"] and res["shared_strength"] == 6.0          # the body is not lit
+    assert res["b_own"] and res["b_driven"] and res["slot_link"] == "OBJECT"

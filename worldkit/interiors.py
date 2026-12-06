@@ -255,6 +255,86 @@ def wall_band(room, side, z0, z1, depth=0.03, mat=None, collection=None, s0=None
                        collection=collection)
 
 
+def panel_wall(room, side, z0, z1, panel=(1.2, 0.9), gap=0.03, depth=0.04, mat=None, seam_mat=None, s0=None,
+               s1=None, collection=None, name=None):
+    """Cladding on the wall `side` from z0 to z1: panels about `panel` (along, up) m, `depth` proud of the wall,
+    `gap` apart, each a slab following the wall (box-mapped UVs); with `seam_mat`, a strip sunk in every gap (an
+    emissive seam: light lines between metal panels). Returns (panels, seams or None)."""
+    wy = room.wall_y(side)
+    sgn = 1 if wy > 0 else -1
+    s0 = -room.length / 2 if s0 is None else s0
+    s1 = room.length / 2 if s1 is None else s1
+    na = max(1, round((s1 - s0) / panel[0]))
+    nz = max(1, round((z1 - z0) / panel[1]))
+    da, dz = (s1 - s0) / na, (z1 - z0) / nz
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    yin, yout = wy - sgn * depth, wy
+
+    def slab(sa, sb, za, zb, y_in, y_out, at_bm):
+        vs = [at_bm.verts.new(room.frame(s_, y_, z_)[0]) for s_ in (sa, sb) for y_ in (y_in, y_out)
+              for z_ in (za, zb)]
+        quads = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
+        return [at_bm.faces.new([vs[i] for i in q]) for q in quads]
+    for i in range(na):
+        for j in range(nz):
+            slab(s0 + i * da + gap / 2, s0 + (i + 1) * da - gap / 2,
+                 z0 + j * dz + gap / 2, z0 + (j + 1) * dz - gap / 2, yin, yout, bm)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    prims.box_uv(bm, list(bm.faces), 1.0)
+    nm = name or f"{room.name}_panels{'+' if sgn > 0 else '-'}"
+    panels = _obj(nm, bm, [mat] if mat else [], collection)
+    seams = None
+    if seam_mat is not None:
+        bm = bmesh.new()
+        bm.loops.layers.uv.new("UVMap")
+        w, ys = gap * 0.5, wy - sgn * depth * 0.35
+        for i in range(na + 1):                                  # vertical seams at every joint
+            sa = s0 + i * da
+            slab(sa - w / 2, sa + w / 2, z0, z1, ys, yout, bm)
+        for j in range(nz + 1):                                  # horizontal seams between rows
+            zz = z0 + j * dz
+            slab(s0, s1, zz - w / 2, zz + w / 2, ys, yout, bm)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        prims.box_uv(bm, list(bm.faces), 1.0)
+        seams = _obj(f"{nm}_seams", bm, [seam_mat], collection)
+    return panels, seams
+
+
+def cable_run(room, side, z, every=1.6, sag=0.14, radius=0.012, n=3, spread=0.035, offset=0.08, mat=None, s0=None,
+              s1=None, collection=None, name=None, seed=0):
+    """`n` cables along the wall `side`, hung from hooks every `every` m at height z, `offset` off the wall, each
+    sagging between hooks (a catenary, its own depth: no two alike), plus the hooks. Returns the object."""
+    rnd = random.Random(seed)
+    wy = room.wall_y(side)
+    sgn = 1 if wy > 0 else -1
+    s0 = -room.length / 2 if s0 is None else s0
+    s1 = room.length / 2 if s1 is None else s1
+    spans = max(1, round((s1 - s0) / every))
+    step = (s1 - s0) / spans
+    prof = [(radius * math.cos(2 * math.pi * k / 8), radius * math.sin(2 * math.pi * k / 8)) for k in range(8)]
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    for c in range(n):
+        y = wy - sgn * (offset + c * spread)
+        dz = -c * radius * 2.2
+        pts = []
+        for i in range(spans):
+            sg = sag * rnd.uniform(0.75, 1.3) * (1 + 0.25 * c)
+            for t in range(0 if i == 0 else 1, 11):
+                u = t / 10
+                ch = math.cosh((u - 0.5) * 2.0)                   # a catenary, normalised to sag at mid-span
+                drop = sg * (math.cosh(1.0) - ch) / (math.cosh(1.0) - 1.0)
+                pts.append(room.frame(s0 + (i + u) * step, y, z + dz - drop)[0])
+        prims.sweep_bm(bm, prof, pts, up=None, smooth_angle=60.0)
+    for i in range(spans + 1):                                    # hooks: a bar from the wall under the cables
+        p_in, _ = room.frame(s0 + i * step, wy - sgn * (offset + n * spread), z - 0.02)
+        p_out, _ = room.frame(s0 + i * step, wy, z - 0.02)
+        prims.sweep_bm(bm, [(-0.012, -0.012), (0.012, -0.012), (0.012, 0.012), (-0.012, 0.012)], [p_out, p_in])
+    nm = name or f"{room.name}_cables{'+' if sgn > 0 else '-'}"
+    return _obj(nm, bm, [mat] if mat else [], collection)
+
+
 def shelf_boards(me, min_frac=0.3, top=False):
     """Board levels of a shelf mesh (in its frame): [(z of the board's top, clear height above it)], from the
     upward faces carrying at least min_frac of the largest board's area. The case's top is left out unless top."""
@@ -560,6 +640,71 @@ def practical(ob, energy=60.0, temperature=2700.0, radius=0.06, part=None, offse
     lo.parent = ob
     lo.matrix_parent_inverse = ob.matrix_world.inverted()
     return lo
+
+
+def dress(room, items, collection=None, prefix=None, log=print):
+    """Place a table of scanned props (polyhaven.place, shared meshes) in the room. items: dicts with "asset", "s",
+    "y" (or "wall": "+y"/"-y" with "off", the prop's depth off that wall), optional "z", "face" (corridor direction
+    its front turns to; default toward the room's axis for a wall prop), "front" (its front axis, default "-y"),
+    "yaw", "scale", "on" (the name of a placed item it stands on: z = that item's top), "expect" (dims for the size
+    check). Returns {name: object} (a missing scan is skipped and logged)."""
+    from . import polyhaven as ph
+    out = {}
+    for n, it in enumerate(items):
+        name = it.get("name") or f"{prefix or room.name}_{it['asset']}{n}"
+        ob = ph.place(it["asset"], collection=collection, scale=it.get("scale", 1.0), name=name,
+                      expect=it.get("expect"), log=log)
+        if ob is None:
+            continue
+        if "wall" in it:
+            wy = room.wall_y(it["wall"])
+            y = wy - (1 if wy > 0 else -1) * it.get("off", 0.25)
+            face = it.get("face") or ("-y" if wy > 0 else "+y")
+        else:
+            y, face = it.get("y", 0.0), it.get("face")
+        z = it.get("z", 0.0)
+        if it.get("on") in out:
+            bpy.context.view_layer.update()
+            base = out[it["on"]]
+            objs = [base] + [c for c in base.children_recursive if c.type == "MESH"]
+            z = max((o.matrix_world @ Vector(c)).z for o in objs if o.type == "MESH" for c in o.bound_box)
+        room.place(ob, it["s"], y, z, face=face, front=it.get("front", "-y"), yaw=it.get("yaw", 0.0))
+        out[it.get("name") or name] = ob
+    return out
+
+
+def glow(ob, strength=5.0, N=None, expr=None, start=1, own=False):
+    """Light a model's own emissive materials (scanned lamps ship their glass with an emission texture at strength 0):
+    every material of `ob` (and its child meshes) whose Emission Color is textured or a set colour gets `strength`,
+    times the loop expression `expr` when given (e.g. loops.flicker). own=True first gives this object its own
+    copies (object-level slots), so one fixture of a shared mesh can flicker alone. Returns the materials lit."""
+    from . import loops
+    obs = [o for o in [ob] + list(ob.children_recursive) if o.type == "MESH"]
+    lit = []
+    for o in obs:
+        for slot in o.material_slots:
+            m = slot.material
+            if m is None or not m.use_nodes:
+                continue
+            b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if b is None:
+                continue
+            ec = b.inputs["Emission Color"]
+            cv = ec.default_value[:3]                         # (Blender's default is white at strength 0: not lit)
+            if not ec.is_linked and (max(cv) < 1e-3 or min(cv) > 0.999):
+                continue
+            if own:
+                m = m.copy()
+                m.name = f"{ob.name}_{slot.material.name}"
+                slot.link = "OBJECT"
+                slot.material = m
+                b = next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+            b.inputs["Emission Strength"].default_value = strength
+            if expr is not None and N:
+                loops.driver(m.node_tree, f'nodes["{b.name}"].inputs["Emission Strength"].default_value', None, N,
+                             f"{strength:.3f}*{expr}", start)
+            lit.append(m)
+    return lit
 
 
 # ------------------------------------------------------------------ gravity off

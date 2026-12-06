@@ -259,13 +259,20 @@ def ground_under_camera(scene, add, frames, grid=(9, 5), band=(0.02, 0.35), min_
     scene.frame_set(keep)
 
 
+def is_wet_name(name):
+    """A wet surface by its name: "wet" as a word ("wet_floor", "Wet Sand"), not inside another word (a
+    "WetFloorSign_01" scan is a yellow sign, not wet ground: the loop-room tunnel, 2026-12-06)."""
+    import re
+    return re.search(r"(?:^|[^a-z])wet(?:$|[^a-z])", name.lower()) is not None
+
+
 def wet_materials(scene, add, max_lum=0.3):
     try:
         from . import lookdev
     except Exception:                                   # noqa: BLE001
         return
     for m in bpy.data.materials:
-        if not m.users or not ("wet" in m.name.lower() or m.get("wk_wet")):
+        if not m.users or not (is_wet_name(m.name) or m.get("wk_wet")):
             continue
         a = lookdev.mean_albedo(m)
         if a is None:
