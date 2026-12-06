@@ -887,6 +887,116 @@ def practical(ob, energy=60.0, temperature=2700.0, radius=0.06, part=None, offse
     return lo
 
 
+def hang(room, ob, s, y, bottom, ceiling=None, chain_mat=None, radius=0.012, yaw=0.0, collection=None, name=None):
+    """Hang a fixture (a chandelier, a lantern) at corridor (s, y) with its lowest point at `bottom` m, whatever
+    its origin: scans differ (lantern_chandelier_01's origin is its top, Chandelier_02's its bottom; the first
+    cathedral hung the second a whole height too high, into the vault, 2026-12-06). With `ceiling`, a chain of
+    `radius` from its measured top up to that height. Returns {"top": z of its top, "chain": object or None}."""
+    room.place(ob, s, y, bottom, yaw=yaw)
+    bpy.context.view_layer.update()
+    parts = [o for o in [ob] + list(ob.children_recursive) if o.type == "MESH" and o.data is not None]
+    zs = [(o.matrix_world @ Vector(c)).z for o in parts for c in o.bound_box]
+    lift = bottom - min(zs)
+    ob.location.z += lift
+    bpy.context.view_layer.update()
+    top = max(zs) + lift
+    chain = None
+    if ceiling is not None and ceiling > top:
+        p, _ = room.frame(s, y, top)
+        chain = prims.cylinder(name or f"{ob.name}_chain", p, (p.x, p.y, ceiling), radius, chain_mat,
+                               collection=collection)
+    return {"top": top, "chain": chain}
+
+
+def mote_material(name="wk_mote", colour=(0.95, 0.9, 0.8)):
+    """Dust: half diffuse, half translucent (bright when a beam is behind it), never emissive."""
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    N, L = m.node_tree.nodes, m.node_tree.links
+    N.remove(N["Principled BSDF"])
+    out = N["Material Output"]
+    dif, tra, mix = N.new("ShaderNodeBsdfDiffuse"), N.new("ShaderNodeBsdfTranslucent"), N.new("ShaderNodeMixShader")
+    dif.inputs["Color"].default_value = tra.inputs["Color"].default_value = (*colour, 1)
+    mix.inputs["Fac"].default_value = 0.5
+    L.new(dif.outputs[0], mix.inputs[1])
+    L.new(tra.outputs[0], mix.inputs[2])
+    L.new(mix.outputs[0], out.inputs["Surface"])
+    return m
+
+
+def dust_motes(room, N, count=2500, s0=None, s1=None, z0=0.3, z1=None, margin=0.3, radius=0.0025, drift=0.35,
+               start=1, seed=0, colour=(0.95, 0.9, 0.8), collection=None, name="dust"):
+    """Dust hanging in a room: `count` specks `radius` m that stay inside s0..s1, z0..z1 and `margin` from the walls
+    while each drifts up to `drift` m on its own closed path, periodic in `N` frames from `start` (Geometry Nodes on a point
+    cloud, one instanced speck). Lit, never emissive (mote_material): a mote shows only where a beam or a lamp
+    catches it. Glowing motes read as snow or stars in the dark (the first cathedral review, 2026-12-06; the
+    asset QA emissive_speck). Returns the point-cloud object (its speck is a hidden child)."""
+    rnd = random.Random(seed)
+    s0 = -room.length / 2 if s0 is None else s0
+    s1 = room.length / 2 if s1 is None else s1
+    z1 = room.height - 0.5 if z1 is None else z1
+    half = room.width / 2 - margin - drift                           # the bounds hold wherever a mote drifts
+    if half <= 0 or z1 - z0 <= 2 * drift or s1 - s0 <= 2 * drift:
+        raise ValueError(f"dust_motes {name}: the room leaves no space for a {drift} m drift")
+    me = bpy.data.meshes.new(name)
+    pts = [tuple(room.frame(rnd.uniform(s0 + drift, s1 - drift), rnd.uniform(-half, half),
+                            rnd.uniform(z0 + drift, z1 - drift))[0]) for _ in range(count)]
+    me.vertices.add(count)
+    me.vertices.foreach_set("co", [c for p in pts for c in p])
+    me.attributes.new("wk_seed", "FLOAT", "POINT").data.foreach_set("value", [rnd.random() for _ in range(count)])
+    me.update()
+    holder = bpy.data.objects.new(name, me)
+    (collection or bpy.context.collection).objects.link(holder)
+    bm = bmesh.new()
+    bmesh.ops.create_icosphere(bm, subdivisions=1, radius=radius)
+    speck = _obj(f"{name}_speck", bm, [mote_material(colour=colour)], collection)
+    speck.location = room.frame(0.0, 0.0, (z0 + z1) / 2)[0]      # (hidden, inside the room: the bounds stay true)
+    speck.hide_render = speck.hide_viewport = True
+    ng = bpy.data.node_groups.new(f"{name}_drift", "GeometryNodeTree")
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    n_, l_ = ng.nodes, ng.links
+    gi, go = n_.new("NodeGroupInput"), n_.new("NodeGroupOutput")
+
+    def op(kind, a, b):
+        m = n_.new("ShaderNodeMath")
+        m.operation = kind
+        for i, v in enumerate((a, b)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                m.inputs[i].default_value = v
+            else:
+                l_.new(v, m.inputs[i])
+        return m.outputs[0]
+
+    st = n_.new("GeometryNodeInputSceneTime")
+    t = op("MULTIPLY", op("SUBTRACT", st.outputs["Frame"], float(start)), 2 * math.pi / N)    # one lap per loop
+    sd = n_.new("GeometryNodeInputNamedAttribute")
+    sd.data_type = "FLOAT"
+    sd.inputs["Name"].default_value = "wk_seed"
+    off = n_.new("ShaderNodeCombineXYZ")
+    for (laps, ph, fn), axis in zip(((1, 6.28, "SINE"), (2, 3.0, "COSINE"), (1, 1.0, "SINE")), "XYZ"):
+        arg = op("ADD", op("MULTIPLY", t, float(laps)), op("MULTIPLY", sd.outputs["Attribute"], ph))
+        l_.new(op("MULTIPLY", op(fn, arg, None), drift / math.sqrt(3)), off.inputs[axis])   # |offset| <= drift
+    sp = n_.new("GeometryNodeSetPosition")
+    l_.new(gi.outputs[0], sp.inputs["Geometry"])
+    l_.new(off.outputs[0], sp.inputs["Offset"])
+    oi = n_.new("GeometryNodeObjectInfo")
+    oi.inputs["Object"].default_value = speck
+    oi.inputs["As Instance"].default_value = True
+    oi.transform_space = "ORIGINAL"
+    iop = n_.new("GeometryNodeInstanceOnPoints")
+    l_.new(sp.outputs[0], iop.inputs["Points"])
+    l_.new(oi.outputs["Geometry"], iop.inputs["Instance"])
+    l_.new(iop.outputs[0], go.inputs[0])
+    holder.modifiers.new("drift", "NODES").node_group = ng
+    return holder
+
+
 def flame(name, location, height=0.035, temperature=1850.0, strength=6.0, collection=None):
     """A candle flame: a small teardrop (tip up, base at `location`) of warm emissive light, one shared material per
     temperature, casting no shadow. Light it with a `practical` (and loops.waver on its energy). Returns it."""

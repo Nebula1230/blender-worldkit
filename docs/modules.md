@@ -220,7 +220,8 @@ modeling.apply_lod(scene)                                  # render.py runs it o
   material `wk_glossy`), `review_void` (a review camera whose view is > 10 % nothing: build what lies beyond, or
   `interiors.vista`), `neon_white` (a coloured emission whose camera strength, value or pulse (85th percentile over
 its loop), displays under `neon.MIN_SAT` saturation through the scene's own view transform: error for a tagged
-neon, warning for another emission such as a hot lamp), `review_stand_in` (> 60 % of a review view is a stand-in: move the camera). Meshes tagged `wk_folded` (paper, sheet metal) keep their creases: no bevel, no razor
+neon, warning for another emission such as a hot lamp), `emissive_speck` (a glowing mesh under 2 cm, instanced
+prototypes included: reads as snow or stars), `glass_lead` (a stained glass over 30 % lead), `review_stand_in` (> 60 % of a review view is a stand-in: move the camera). Meshes tagged `wk_folded` (paper, sheet metal) keep their creases: no bevel, no razor
   warning. Verdict ok / warn / fail per asset.
 - **Review:** a set seen from inside brings cameras tagged `wk_review_cam` (rendered 9:16); a library of ≥ 8 pieces
   gets one view per piece (≤ 48); otherwise `job.py --assets` renders 6 views per asset (4 orbits, a high one, a close-up) in a neutral studio on
@@ -317,12 +318,17 @@ I.shaft_light(room, "+y", 0.0, 2.1, energy=700, pitch=40, skew=22)           # t
 I.floor_strip(room, 1.05, -5.9, 5.9, mat=carpet)                              # an aisle runner
 I.flame("flame", (x, y, z)); loops.waver(seed)                                # a candle flame; its light's soft beat
 I.glow(chandelier, 1.5, match=("bulb",), temperature=2500)                    # light a scan's plain bulbs by name
+I.hang(room, chandelier, s=0.0, y=0.0, bottom=3.55, ceiling=5.3, chain_mat=iron) # by its measured bottom + a chain
+I.dust_motes(room, N, count=2500, z0=0.3, z1=4.8, start=START)               # lit specks drifting on closed paths
 ```
 `arch_height(x, half, rise)` is two-centred pointed when the rise reaches half the span, segmental when lower.
 The vault's web faces the room and its ribs hang under it (`prims.sweep_bm` takes one `up` per path point: the
 web's normals). A lancet cuts no hole: its glass is lit and `shaft_light` throws the beam. `lookdev.stained_glass`
-panes are Voronoi cells of an AgX-safe palette (`GLASS_PALETTE`) joined by lead cames; the asset QA checks its
-palette (`m["wk_emit_palette"]`). Materials tagged `wk_hot` (flames, bulbs lit by `glow(match=)`) may go white.
+panes are 2D Voronoi cells of an AgX-safe palette (`GLASS_PALETTE`) joined by lead cames `lead` m wide (8 mm);
+the asset QA checks its palette (`m["wk_emit_palette"]`) and its share of lead (`lookdev.came_cover`, stored in
+`m["wk_came_cover"]`: `glass_lead` above 30 %). `hang` measures the fixture (scans put their origin at the top or
+the bottom). `dust_motes` are never emissive (diffuse + translucent): they show only where a beam catches them, and
+stay inside their bounds wherever they drift. Materials tagged `wk_hot` (flames, bulbs lit by `glow(match=)`) may go white.
 `polyhaven.maps` reads a map under any of `MAP_KEYS` (church_bricks_02 has its colour only as `diff_png`) and raises
 when a set has no colour map.
 

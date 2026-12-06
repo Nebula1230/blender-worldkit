@@ -619,3 +619,89 @@ def test_polyhaven_maps_read_aliased_colour_keys(tmp_path):
         RESULT = {"a": sorted(a), "diff": a["Diffuse"].endswith("a_diff.jpg"), "err": err}
     """)
     assert res["a"] == ["Diffuse", "Rough", "nor_gl"] and res["diff"] and "no colour map" in res["err"]
+
+
+def test_stained_glass_lead_share_and_qa(tmp_path):
+    """The first cathedral glass (full came width as the threshold, 3D Voronoi sliced by the pane) rendered shards of
+    colour on black lead (2026-12-06). The panes are 2D cells, the threshold is half the came, the share of lead is
+    measured (lookdev.came_cover) and the asset QA flags a glass that is mostly lead."""
+    res = run_blender(tmp_path, """
+        from worldkit import interiors as I, lookdev, modeling
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        good = lookdev.stained_glass("sg_good")
+        bad = lookdev.stained_glass("sg_bad", lead=0.06)
+        col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
+        for s, m in ((-2.0, good), (2.0, bad)):
+            ob = I.lancet(room, "+y", s, 1.0, 0.8, 1.85, glass_mat=m)["glass"]
+            for c in list(ob.users_collection): c.objects.unlink(ob)
+            col.objects.link(ob)
+        vor = [n for n in good.node_tree.nodes if n.type == "TEX_VORONOI"]
+        came = [n for n in good.node_tree.nodes if n.type == "MATH" and n.operation == "LESS_THAN"][0]
+        RESULT = {"cover": [good["wk_came_cover"], bad["wk_came_cover"]], "dims": [n.voronoi_dimensions for n in vor],
+                  "threshold": came.inputs[1].default_value, "flagged": [n for n, _ in modeling.glass_lead(col)]}
+    """)
+    assert 0.08 < res["cover"][0] < 0.2 and res["cover"][1] > 0.6
+    assert res["dims"] == ["2D", "2D"] and abs(res["threshold"] - 0.008 * 9 / 2) < 1e-6
+    assert res["flagged"] == ["sg_bad"]
+
+
+def test_dust_motes_lit_periodic_and_speck_qa(tmp_path):
+    """Emissive motes read as snow and stars in the dark cathedral (2026-12-06): interiors.dust_motes are lit specks
+    drifting on closed paths (the same at frame start and start + N), inside the room; the asset QA flags a glowing
+    speck, instanced from outside the set too."""
+    res = run_blender(tmp_path, """
+        from mathutils import Vector
+        from worldkit import interiors as I, modeling
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
+        h = I.dust_motes(room, 240, count=300, start=1, seed=3, collection=col)
+        def pts(f):
+            bpy.context.scene.frame_set(f)
+            dg = bpy.context.evaluated_depsgraph_get()
+            return [tuple(i.matrix_world.translation) for i in dg.object_instances
+                    if i.is_instance and i.parent and i.parent.original == h]
+        a, b, c = pts(1), pts(241), pts(121)
+        every = [p for f in range(1, 241, 20) for p in pts(f)]
+        loop = max((Vector(x) - Vector(y)).length for x, y in zip(a, b))
+        moved = max((Vector(x) - Vector(y)).length for x, y in zip(a, c))
+        ys = [Vector((p[0], p[1], 0)).length - 15.3 for p in every]
+        zs = [p[2] for p in every]
+        clean = modeling.emissive_specks(col)
+        glow = bpy.data.materials.new("glow_speck"); glow.use_nodes = True
+        bsdf = glow.node_tree.nodes["Principled BSDF"]
+        bsdf.inputs["Emission Color"].default_value = (1, 0.9, 0.7, 1); bsdf.inputs["Emission Strength"].default_value = 0.4
+        h.modifiers[0].node_group.nodes["Object Info"].inputs["Object"].default_value.data.materials[0] = glow
+        speck = h.modifiers[0].node_group.nodes["Object Info"].inputs["Object"].default_value
+        col.objects.unlink(speck)                            # a prototype kept outside the set is still checked
+        bpy.context.scene.collection.objects.link(speck)
+        RESULT = {"n": len(a), "loop": loop, "moved": moved, "y": [min(ys), max(ys)], "z": [min(zs), max(zs)],
+                  "clean": clean, "flagged": modeling.emissive_specks(col)}
+    """)
+    assert res["n"] == 300 and res["loop"] < 1e-4 and res["moved"] > 0.1
+    assert -1.9 <= res["y"][0] and res["y"][1] <= 1.9 and 0.3 <= res["z"][0] and res["z"][1] <= 5.0   # all loop long
+    assert res["clean"] == [] and res["flagged"] == [["dust_speck", "glow_speck"]]
+
+
+def test_hang_by_measured_bottom(tmp_path):
+    """interiors.hang puts a fixture's lowest point at `bottom` whatever its origin (top or bottom of the scan) and
+    runs the chain from its measured top to the ceiling."""
+    res = run_blender(tmp_path, """
+        import bmesh
+        from worldkit import interiors as I
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        out = []
+        for i, dz in enumerate((-0.8, 0.0)):                   # origin at the top / at the bottom
+            bm = bmesh.new(); bmesh.ops.create_cube(bm, size=0.8)
+            bmesh.ops.translate(bm, verts=bm.verts, vec=(0, 0, 0.4 + dz))
+            me = bpy.data.meshes.new(f"fx{i}"); bm.to_mesh(me)
+            ob = bpy.data.objects.new(f"fx{i}", me); bpy.context.scene.collection.objects.link(ob)
+            h = I.hang(room, ob, 1.0 + i, 0.0, 3.5, ceiling=5.3)
+            bpy.context.view_layer.update()
+            zs = [(ob.matrix_world @ v.co).z for v in ob.data.vertices]
+            cz = [(h["chain"].matrix_world @ v.co).z for v in h["chain"].data.vertices]
+            out.append([min(zs), max(zs), h["top"], min(cz), max(cz)])
+        RESULT = out
+    """)
+    for lo, hi, top, c0, c1 in res:
+        assert abs(lo - 3.5) < 1e-5 and abs(hi - 4.3) < 1e-5 and abs(top - 4.3) < 1e-5
+        assert abs(c0 - 4.3) < 1e-4 and abs(c1 - 5.3) < 1e-4

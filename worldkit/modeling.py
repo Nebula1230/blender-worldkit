@@ -836,6 +836,63 @@ def floor_gloss(col, min_area=3.0, max_rough=0.2):
     return out
 
 
+def _instanced(col):
+    """Objects outside `col` that its Geometry Nodes instance (Object Info nodes): hidden prototypes count too."""
+    out = {}
+    for o in col.all_objects:
+        for md in o.modifiers:
+            if md.type != "NODES" or md.node_group is None:
+                continue
+            for n in md.node_group.nodes:
+                if n.type == "OBJECT_INFO" and not n.inputs["Object"].is_linked:
+                    ob = n.inputs["Object"].default_value
+                    if ob is not None and ob.type == "MESH" and ob.name not in col.all_objects:
+                        out[ob.name] = ob
+    return list(out.values())
+
+
+def _emits(m):
+    """True when a material emits light (a Principled emission or an Emission shader, strength and colour > 0)."""
+    if m is None or not m.use_nodes or m.get("wk_hot"):
+        return False
+    for n in m.node_tree.nodes:
+        if n.type == "BSDF_PRINCIPLED":
+            st, c = n.inputs["Emission Strength"], n.inputs["Emission Color"]
+        elif n.type == "EMISSION":
+            st, c = n.inputs["Strength"], n.inputs["Color"]
+        else:
+            continue
+        if (st.is_linked or st.default_value > 0) and (c.is_linked or max(c.default_value[:3]) > 0):
+            return True
+    return False
+
+
+def emissive_specks(col, size=0.02):
+    """[(object, material)] of specks (largest dimension under `size` m, instanced ones included) that glow: dust,
+    sparks or motes that emit read as snow or stars wherever the room is dark (the first cathedral review,
+    2026-12-06). A speck should be lit (worldkit.interiors.dust_motes), or tagged wk_hot if it burns."""
+    out = []
+    for o in _meshes(col) + _instanced(col):
+        if max(o.dimensions) >= size:
+            continue
+        for slot in o.material_slots:
+            if _emits(slot.material):
+                out.append((o.name, slot.material.name))
+    return out
+
+
+def glass_lead(col, most=0.3):
+    """[(material, share)] of stained glass whose lead covers more than `most` of it (m["wk_came_cover"], from
+    lookdev.stained_glass): panes shrunk to shards on black (the first cathedral review, 2026-12-06)."""
+    seen = {}
+    for o in _meshes(col):
+        for slot in o.material_slots:
+            m = slot.material
+            if m is not None and m.get("wk_came_cover") is not None and m.name not in seen:
+                seen[m.name] = float(m["wk_came_cover"])
+    return [(n, c) for n, c in sorted(seen.items()) if c > most]
+
+
 def qa(col, entry):
     """[{kind, object, value, hint, severity}] for one asset collection (LOD0)."""
     import numpy as np
@@ -940,6 +997,13 @@ def qa(col, entry):
             "the view transform turns it white: lower its camera strength under neon.fit_strength(colour) and light "
             "the room with spill (a flash may go white on purpose; a hot lamp may be white)",
             "error" if is_neon else "warn")
+    for ob, name in emissive_specks(col):
+        add("emissive_speck", ob, f"a speck under 2 cm glows ({name})",
+            "glowing dust reads as snow or stars in the dark: light it (interiors.dust_motes), or tag the material "
+            "wk_hot if it burns", "warn")
+    for name, c in glass_lead(col):
+        add("glass_lead", name, f"lead covers {c:.0%} of the glass",
+            "the panes shrink to shards: thinner cames or larger panes (lookdev.stained_glass lead, cells)", "warn")
     for name, a, r in floor_gloss(col):
         add("mirror_floor", name, f"{a} m2 of floor at roughness {r}",
             "it mirrors every light like glass: raise its roughness (polyhaven rough_add) or tag the material "

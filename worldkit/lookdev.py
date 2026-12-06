@@ -319,11 +319,34 @@ GLASS_PALETTE = [(0.04, 0.12, 0.75), (0.7, 0.04, 0.06), (0.95, 0.55, 0.06), (0.0
                  (0.85, 0.78, 0.55), (0.35, 0.06, 0.6), (0.05, 0.3, 0.75)]
 
 
-def stained_glass(name, palette=None, cells=9.0, lead=0.03, strength=1.0, seed=0.0, thickness=0.25):
+def came_cover(cells, lead, samples=4000, seed=0):
+    """Share of a stained glass covered by its lead: 2D Voronoi panes, `cells` per metre (one random point per unit
+    cell, as Blender's Voronoi at randomness 1), cames `lead` m wide centred on the pane edges. Pure Python: the
+    distance from a point to its pane's edge is the least distance to a bisector with a neighbouring point."""
+    import math
+    import random
+    rnd = random.Random(seed)
+    k = 8
+    pts = {(i, j): (i + rnd.random(), j + rnd.random()) for i in range(-2, k + 2) for j in range(-2, k + 2)}
+    half, hit = lead * cells / 2, 0
+    for _ in range(samples):
+        px, py = rnd.uniform(0, k), rnd.uniform(0, k)
+        near = [pts[(int(px) + a, int(py) + b)] for a in range(-2, 3) for b in range(-2, 3)]
+        c = min(near, key=lambda q: (q[0] - px) ** 2 + (q[1] - py) ** 2)
+        d = min(((q[0] - c[0]) * ((q[0] + c[0]) / 2 - px) + (q[1] - c[1]) * ((q[1] + c[1]) / 2 - py))
+                / math.hypot(q[0] - c[0], q[1] - c[1]) for q in near if q is not c)
+        hit += d < half
+    return hit / samples
+
+
+def stained_glass(name, palette=None, cells=9.0, lead=0.008, strength=1.0, seed=0.0, thickness=0.25):
     """Backlit stained glass: Voronoi panes (`cells` per metre of UV) in the `palette` colours, joined by dark lead
     cames `lead` wide (UV metres), each pane a little uneven (`thickness`: +-tone, blown glass), emissive at
     `strength`. Keep strength near 1: brighter colour turns white under AgX (worldkit.neon.saturation; the asset
-    QA neon_white reads the palette from m["wk_emit_palette"]). `seed` shifts the pane layout."""
+    QA neon_white reads the palette from m["wk_emit_palette"]). `seed` shifts the pane layout. The panes are 2D
+    cells (a 3D Voronoi sliced by the glass gives slivers) and the came threshold is half its width: the first
+    cathedral glass used the full width on 3D cells and showed shards of colour on black lead (2026-12-06); the
+    share of lead (came_cover) is stored in m["wk_came_cover"] for the asset QA (glass_lead)."""
     import bpy
     m = bpy.data.materials.get(name)
     if m is not None:
@@ -341,9 +364,11 @@ def stained_glass(name, palette=None, cells=9.0, lead=0.03, strength=1.0, seed=0
     mp.inputs["Location"].default_value = (seed * 7.31, seed * 3.17, 0.0)
     L.new(tc.outputs["UV"], mp.inputs["Vector"])
     cellv = N.new("ShaderNodeTexVoronoi")
+    cellv.voronoi_dimensions = "2D"
     cellv.inputs["Scale"].default_value = cells
     L.new(mp.outputs["Vector"], cellv.inputs["Vector"])
     edge = N.new("ShaderNodeTexVoronoi")
+    edge.voronoi_dimensions = "2D"
     edge.feature = "DISTANCE_TO_EDGE"
     edge.inputs["Scale"].default_value = cells
     L.new(mp.outputs["Vector"], edge.inputs["Vector"])
@@ -374,7 +399,7 @@ def stained_glass(name, palette=None, cells=9.0, lead=0.03, strength=1.0, seed=0
     L.new(comb.outputs[0], shade.inputs[7])
     came = N.new("ShaderNodeMath")                           # 1 on the lead lines
     came.operation = "LESS_THAN"
-    came.inputs[1].default_value = lead * cells
+    came.inputs[1].default_value = lead * cells / 2        # half the came on each side of the edge
     L.new(edge.outputs["Distance"], came.inputs[0])
     out = N.new("ShaderNodeMix")
     out.data_type = "RGBA"
@@ -384,6 +409,7 @@ def stained_glass(name, palette=None, cells=9.0, lead=0.03, strength=1.0, seed=0
     L.new(out.outputs[2], b.inputs["Emission Color"])
     b.inputs["Emission Strength"].default_value = strength
     m["wk_emit_palette"] = [list(c) for c in palette]
+    m["wk_came_cover"] = came_cover(cells, lead)
     return m
 
 
