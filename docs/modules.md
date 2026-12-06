@@ -215,11 +215,16 @@ modeling.apply_lod(scene)                                  # render.py runs it o
 - **QA by numbers** (`ASSETS.md`; emissive, mirror-like and glass/water materials are exempt from the flat-colour
   checks: light, reflection and refraction are their look; `lookdev.varied` gives the others a colour variation): scale vs dims, triangles vs role budget, inverted solids, open meshes (info), razor
   edges left (edges ≥ 1 % of the size), image textures reading UVs without a UV map, flat materials on > 20 % of the
-  surface, missing or placeholder images, texture density (px/m) vs the asset's on-screen size. Verdict ok / warn /
-  fail per asset.
+  surface, missing or placeholder images, texture density (px/m) vs the asset's on-screen size, `mirror_floor`
+  (≥ 3 m² of floor under roughness 0.2, read from constants or the roughness map's median: raise it or tag the
+  material `wk_glossy`), `review_void` (a review camera whose view is > 10 % nothing: build what lies beyond, or
+  `interiors.vista`). Meshes tagged `wk_folded` (paper, sheet metal) keep their creases: no bevel, no razor
+  warning. Verdict ok / warn / fail per asset.
 - **Review:** a set seen from inside brings cameras tagged `wk_review_cam` (rendered 9:16); a library of ≥ 8 pieces
   gets one view per piece (≤ 48); otherwise `job.py --assets` renders 6 views per asset (4 orbits, a high one, a close-up) in a neutral studio on
-  the GPU and lays out `ASSET_SHEET.png`; the run's library units come back with the results.
+  the GPU and lays out `ASSET_SHEET.png`; the run's library units come back with the results. A rendered view with a
+  luminance spread under `FLAT_STD` (one colour edge to edge) is logged `FLAT VIEW` and listed in
+  `views_flat.json`.
 - **Approval:** `<project>/assets.lock.json` pins `model/<name>@v`; `place()` uses the pinned unit, or builds the
   asset live (logged) when it is not approved yet.
 - **Live deepening** (shots that build kit objects with their own parameters: boats of every length, the hero block
@@ -268,13 +273,19 @@ books = I.fill_shelves(cases, I.book_variants(32, seed=11), seed=4)   # boards f
 I.wall_band(room, "+y", 0, 2.25, mat=panel); I.gallery(room, "+y", 2.25, 1.05, mat=oak)
 I.coffered_ceiling(room, mat=oak); I.cornice(room, "-y", mat=oak)
 I.practical(lamp, energy=30, temperature=2100)                  # a point light inside a lamp / candle / chandelier
-I.lift(books, N, window, share=0.45); I.flutter(pages, N, window)   # gravity off, loose pages in an eddy
+I.lift(books, N, window, share=0.3, out=(0.2, 0.9), ceiling=5.5)   # gravity off: out of the shelf, then up
+I.flutter(pages, N, window)                                     # loose pages in an eddy
+I.vista(room, "+s", colour=(0.6, 0.72, 1.0))                    # built alone: a lit stand-in beyond the doorway
 ```
 Corridor coordinates: s along, y across (+ outer on a ring), z up; a placed object's local +X runs along +s and its
 `front` axis turns to `face`. `wall_slots` spaces units at the tighter of their back and front radii (never
 overlapping on a curve); `shelf_boards` finds the boards of any shelf mesh (upward faces) and their clear height;
 `fill_shelf` fills them with upright runs, leaning books, stacks and gaps (spines out, `reserve` keeps room for a
-scanned set). `lift` / `flutter` drive objects by a loop window (simple expressions, periodic: loops.check).
+scanned set). `lift` / `flutter` drive objects by a loop window (simple expressions, periodic: loops.check); `lift`
+slides each object `out` along its parent's front before it rises and caps the rise under `ceiling`.
+`neighbour(room, end)` is the room continuing past an end; `vista` builds it as a closed, lit stand-in (tagged
+`wk_stand_in`) so a room reviewed alone frames a space through its doorway, not the void. `shell(..., ends="+")`
+closes an end. Books wear `lookdev.leather` covers (tanned blotches, pebbled grain and creases as bump).
 
 ## paper: printed paper and an origami crane
 
@@ -285,6 +296,10 @@ c = paper.crane("crane", 0.26, mat=m)                            # shape keys "s
 paper.drive_crane(c, N, sheet="max(0, cos(p))**60", flap_laps=100)   # a page at p = 0, folded within ~2 s
 paper.sheet("page", 0.15, 0.21, curl=0.015, mat=m)
 ```
+The crane is a crease pattern (`paper._CRANE`: points of the square sheet and where each lands on the bird),
+triangulated with the folds as constraints: flat facets, sharp creases (`wk_folded`), a keel of body flaps, wings
+with a valley crease hinged along the back (the "flap" key turns them 40°), a thin neck, a head bent down, a
+raised tail. Its UVs are the sheet's.
 
 ## loops: seamless replays (Reels / TikTok auto-loop)
 

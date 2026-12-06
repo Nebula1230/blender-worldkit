@@ -313,3 +313,53 @@ def varied(name, rgb, rough=0.6, var=0.3, scale=6.0, detail=6.0, rough_var=0.15,
     L.new(nz.outputs["Fac"], mr.inputs["Value"])
     L.new(mr.outputs["Result"], b.inputs["Roughness"])
     return m
+
+
+def leather(name, rgb, rough=0.48, var=0.35, grain=700.0, grain_depth=0.25, crease=0.12):
+    """Leather (book covers, saddles, chairs): tanned blotches in tone (+-var) over the base colour, a fine pebbled
+    grain (Voronoi, `grain` cells per metre) and soft creases as bump, a satin roughness that varies with the
+    blotches. A noise-only colour with no grain read as felt on the library's books (2026-12-06 review)."""
+    import bpy
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    N, L = nt.nodes, nt.links
+    b = N["Principled BSDF"]
+    tc = N.new("ShaderNodeTexCoord")
+    blot = N.new("ShaderNodeTexNoise")
+    blot.inputs["Scale"].default_value, blot.inputs["Detail"].default_value = 9.0, 8.0
+    blot.inputs["Roughness"].default_value = 0.62
+    L.new(tc.outputs["Object"], blot.inputs["Vector"])
+    ramp = N.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].position, ramp.color_ramp.elements[1].position = 0.3, 0.72
+    ramp.color_ramp.elements[0].color = (*[max(0.0, c * (1 - var)) for c in rgb], 1)
+    ramp.color_ramp.elements[1].color = (*[min(1.0, c * (1 + var * 0.6) + 0.006) for c in rgb], 1)
+    L.new(blot.outputs["Fac"], ramp.inputs["Fac"])
+    L.new(ramp.outputs["Color"], b.inputs["Base Color"])
+    mr = N.new("ShaderNodeMapRange")
+    mr.inputs["To Min"].default_value, mr.inputs["To Max"].default_value = rough + 0.12, rough - 0.1
+    L.new(blot.outputs["Fac"], mr.inputs["Value"])
+    L.new(mr.outputs["Result"], b.inputs["Roughness"])
+    vor = N.new("ShaderNodeTexVoronoi")
+    vor.feature, vor.distance = "SMOOTH_F1", "EUCLIDEAN"
+    vor.inputs["Scale"].default_value = grain
+    L.new(tc.outputs["Object"], vor.inputs["Vector"])
+    cr = N.new("ShaderNodeTexNoise")
+    cr.inputs["Scale"].default_value, cr.inputs["Detail"].default_value = 40.0, 4.0
+    cr.inputs["Distortion"].default_value = 1.5
+    L.new(tc.outputs["Object"], cr.inputs["Vector"])
+    bp1 = N.new("ShaderNodeBump")
+    bp1.inputs["Strength"].default_value = grain_depth
+    bp1.inputs["Distance"].default_value = 0.0004
+    L.new(vor.outputs["Distance"], bp1.inputs["Height"])
+    bp2 = N.new("ShaderNodeBump")
+    bp2.inputs["Strength"].default_value = crease
+    bp2.inputs["Distance"].default_value = 0.001
+    L.new(cr.outputs["Fac"], bp2.inputs["Height"])
+    L.new(bp1.outputs["Normal"], bp2.inputs["Normal"])
+    L.new(bp2.outputs["Normal"], b.inputs["Normal"])
+    b.inputs["Specular IOR Level"].default_value = 0.45
+    return m

@@ -91,6 +91,35 @@ def test_books_fill_real_shelf_boards_and_lift_loops(tmp_path):
     assert res["check"] == []
 
 
+def test_lift_slides_out_and_stays_under_the_ceiling(tmp_path):
+    """Books on a high shelf: lifted, they leave the shelf's front first and stop under the ceiling (the library
+    review's books rose straight up through the boards and piled into the ceiling, 2026-12-06)."""
+    res = run_blender(tmp_path, """
+        from mathutils import Vector
+        from worldkit import interiors as I, loops, prims
+        shelf = bpy.data.objects.new("shelf", None); bpy.context.scene.collection.objects.link(shelf)
+        shelf.location = (0, 0, 3.2)
+        books = []
+        for i in range(30):
+            b = prims.cube(f"b{i}", 0.05); b.parent = shelf; b.location = (i * 0.06 - 0.9, 0.0, 0.1 + (i % 3) * 0.3)
+            books.append(b)
+        N = 240
+        sc = bpy.context.scene
+        sc.frame_set(120); bpy.context.view_layer.update()
+        rest = {b.name: b.matrix_world.translation.copy() for b in books}
+        I.lift(books, N, loops.window(0.0, 0.6), start=0, seed=4, height=(1.0, 2.5), out=(0.4, 0.9), ceiling=4.5,
+               margin=0.3)
+        sc.frame_set(0); bpy.context.view_layer.update()
+        top = max(b.matrix_world.translation.z for b in books)
+        outs = [rest[b.name].y - b.matrix_world.translation.y for b in books]
+        loops.mark(sc, N, start=0)
+        RESULT = {"top": top, "out": [min(outs), max(outs)], "check": [list(map(str, r)) for r in loops.check(sc)]}
+    """)
+    assert res["top"] <= 4.5 - 0.3 + 1e-3, res
+    assert 0.39 < res["out"][0] and res["out"][1] < 0.91, res     # out of the front (-y), by its own distance
+    assert res["check"] == []
+
+
 def test_gallery_ceiling_cornice_build(tmp_path):
     res = run_blender(tmp_path, """
         from worldkit import interiors as I
@@ -130,13 +159,26 @@ def test_paper_crane_keys(tmp_path):
         sc.frame_set(0); s0, f0 = keys["sheet"].value, keys["flap"].value
         sc.frame_set(60); s1 = keys["sheet"].value
         loops.mark(sc, 240, start=0)
-        RESULT = {"span": span, "flat": zs, "diag": side, "s0": s0, "f0": f0, "s1": s1,
+        # its silhouette reads as a crane: beak forward-most, tail tip back-most and highest, neck and tail thin
+        # blades, wing tips the widest points, raised by the flap key; every crease sharp, facets flat (triangles)
+        beak = max(base, key=lambda v: v.y)
+        tail = min(base, key=lambda v: v.y)
+        tip = max(base, key=lambda v: v.x)
+        blades = [abs(v.x) for v in base if abs(v.y) > 0.09]
+        flap = keys["flap"].data[[i for i, v in enumerate(base) if v == tip][0]].co
+        shape = {"beak_fwd": beak.y > 0.14, "tail_back": tail.y < -0.15, "tail_high": tail.z == max(v.z for v in base),
+                 "head_down": beak.z < max(v.z for v in base if v.y > 0.09), "thin": max(blades) < 0.006,
+                 "tip_wide": abs(tip.y) < 0.05, "flap_up": flap.z > tip.z + 0.05,
+                 "sharp": all(e.use_edge_sharp for e in c.data.edges),
+                 "tris": all(len(p.vertices) == 3 for p in c.data.polygons), "folded": bool(c.data.get("wk_folded"))}
+        RESULT = {"span": span, "flat": zs, "diag": side, "s0": s0, "f0": f0, "s1": s1, "shape": shape,
                   "check": [list(map(str, r)) for r in loops.check(sc)][:5],
                   "nan": any(v != v for co in base for v in co)}
     """)
     assert 0.22 < res["span"] < 0.3 and res["flat"] < 1e-6 and not res["nan"]
     assert abs(res["diag"] - 0.8 * 0.26 * 2 ** 0.5) < 1e-3        # the square sheet seen corner to corner
     assert res["s0"] > 0.99 and res["f0"] < 1e-3 and res["s1"] < 0.01
+    assert all(res["shape"].values()), res["shape"]
     assert res["check"] == []
 
 
@@ -207,3 +249,60 @@ def test_camera_inside_means_inside_the_mesh_not_its_box(tmp_path):
                   "crate": sceneqa._inside_solid(box, Vector((0.2, 50.1, 1.3)))}
     """)
     assert res == {"in_box": True, "gallery": False, "crate": True}, res
+
+
+def test_review_void_and_vista(tmp_path):
+    """A review camera looking out of a room built alone sees the void (the library's grey exit view, 2026-12-06);
+    interiors.vista puts a lit stand-in beyond the doorway and the view is full again; haze does not count."""
+    res = run_blender(tmp_path, """
+        import math
+        from worldkit import interiors as I, modeling, volumes
+        col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        room.shell([None, None, None], collection=col)
+        volumes.haze_mesh(room.air(collection=col), density=0.01)
+        cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); col.objects.link(cam)
+        cam.data.lens, cam.data.sensor_fit = 24.0, "VERTICAL"
+        p, _ = room.frame(5.0, 0.0, 1.6); q, _ = room.frame(8.0, 0.0, 1.6)
+        cam.location = p; cam.rotation_euler = (q - p).to_track_quat("-Z", "Y").to_euler()
+        cam["wk_review_cam"] = True
+        before = modeling.review_void(col)["cam"]
+        objs = I.vista(room, "+s", collection=col)
+        after = modeling.review_void(col)["cam"]
+        RESULT = {"before": before, "after": after, "tags": [bool(o.get("wk_stand_in")) for o in objs]}
+    """)
+    assert res["before"] > 0.3, res
+    assert res["after"] < 0.02, res
+    assert all(res["tags"])
+
+
+def test_floor_gloss_and_flat_image(tmp_path):
+    res = run_blender(tmp_path, """
+        import numpy as np
+        from worldkit import modeling, prims
+        col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
+        out = {}
+        for name, rough, tag in (("glass_floor", 0.1, False), ("waxed", 0.4, False), ("wet_street", 0.05, True)):
+            bpy.ops.mesh.primitive_plane_add(size=3.0)
+            ob = bpy.context.active_object
+            for c in list(ob.users_collection): c.objects.unlink(ob)
+            col.objects.link(ob)
+            m = bpy.data.materials.new(name); m.use_nodes = True
+            b = m.node_tree.nodes["Principled BSDF"]
+            add = m.node_tree.nodes.new("ShaderNodeMath"); add.operation = "ADD"
+            add.inputs[0].default_value, add.inputs[1].default_value = rough / 2, rough / 2
+            m.node_tree.links.new(add.outputs[0], b.inputs["Roughness"])
+            if tag: m["wk_glossy"] = True
+            ob.data.materials.append(m)
+        out["gloss"] = [g[0] for g in modeling.floor_gloss(col)]
+        for name, arr in (("flat", np.full((64, 36, 4), 0.13, np.float32)),
+                          ("room", np.random.default_rng(1).random((64, 36, 4)).astype(np.float32))):
+            img = bpy.data.images.new(name, 36, 64); img.pixels.foreach_set(arr.ravel())
+            img.filepath_raw = f"{__import__('tempfile').gettempdir()}/wk_{name}.png"
+            img.file_format = "PNG"; img.save()
+            out[name] = modeling.flat_image(img.filepath_raw)
+        out["limit"] = modeling.FLAT_STD
+        RESULT = out
+    """)
+    assert res["gloss"] == ["glass_floor"], res
+    assert res["flat"] < res["limit"] < res["room"], res

@@ -6,9 +6,10 @@
     paper.drive_crane(crane, N=1680, sheet="max(0, cos(p))**60", flap_laps=100)   # a page at p=0 that folds up
     sheet = paper.sheet("page", 0.15, 0.21, curl=0.02, mat=m)
 
-The crane is a 16 x 16 grid over a square sheet folded by a smooth map (keel, wings, neck, head, tail): its basis
-is the folded crane, the "sheet" key the flat square, so a key at 1 is a page and 0 a crane, with every facet in
-between a believable fold. UVs are the sheet's, so printed lines stay on the paper through the fold.
+The crane is a crease pattern: landmark points of the square sheet and where each lands on the folded bird, joined
+by flat triangles (a keel of body flaps, wings with a valley crease, a thin neck, a head bent down, a raised tail),
+every edge a sharp fold. Its basis is the folded crane, the "sheet" key the flat square (1 = a page, 0 = a crane).
+UVs are the sheet's, so printed lines stay on the paper through the fold.
 """
 import math
 
@@ -119,65 +120,92 @@ def sheet(name, w=0.15, h=0.21, curl=0.015, mat=None, collection=None, segs=6):
     return _finish(name, bm, mat, collection)
 
 
-def _smooth(a, b, x):
-    t = max(0.0, min(1.0, (x - a) / (b - a)))
-    return t * t * (3 - 2 * t)
+# The folded crane, as a crease pattern: points of the square sheet (diamond coordinates x, y with |x| + |y| <= 1;
+# x toward the wing tips, y toward the head (+) and the tail (-)) and where each lands on the folded bird (metres
+# for a 0.26 m wingspan; +Y forward, Z up). Right half only (x >= 0); the left half mirrors it. Every facet between
+# them is flat (a triangle), so the paper reads as folded, not modelled: a keel of two body flaps, two wings with a
+# valley crease, a thin neck ending in a head bent down, and a thin raised tail.
+_CRANE = [
+    # wing: tip, leading / trailing edges, the valley crease, the root along the back
+    ((1.0, 0.0), (0.130, -0.030, 0.066)), ((0.65, 0.35), (0.072, 0.012, 0.040)),
+    ((0.65, -0.35), (0.066, -0.052, 0.036)), ((0.65, 0.0), (0.070, -0.018, 0.030)),
+    ((0.3, 0.7), (0.010, 0.040, 0.014)), ((0.3, 0.35), (0.010, 0.020, 0.016)), ((0.3, 0.0), (0.010, -0.003, 0.017)),
+    ((0.3, -0.35), (0.010, -0.025, 0.016)), ((0.3, -0.7), (0.010, -0.045, 0.014)),
+    # body: the keel and its sides
+    ((0.0, 0.0), (0.0, -0.002, -0.048)), ((0.0, 0.2), (0.0, 0.025, -0.036)), ((0.0, -0.2), (0.0, -0.030, -0.036)),
+    ((0.15, 0.0), (0.024, -0.002, -0.014)), ((0.15, 0.25), (0.018, 0.024, -0.008)),
+    ((0.15, -0.25), (0.018, -0.028, -0.008)), ((0.0, 0.4), (0.0, 0.052, -0.020)), ((0.0, -0.4), (0.0, -0.058, -0.020)),
+    # neck and head (the beak at the sheet's corner)
+    ((0.15, 0.55), (0.005, 0.060, 0.010)), ((0.0, 0.6), (0.0, 0.078, 0.012)), ((0.2, 0.8), (0.004, 0.090, 0.068)),
+    ((0.08, 0.8), (0.003, 0.108, 0.075)), ((0.0, 0.8), (0.0, 0.118, 0.076)), ((0.1, 0.9), (0.003, 0.128, 0.104)),
+    ((0.0, 0.9), (0.0, 0.130, 0.090)), ((0.0, 1.0), (0.0, 0.158, 0.074)),
+    # tail
+    ((0.15, -0.55), (0.005, -0.066, 0.010)), ((0.0, -0.6), (0.0, -0.084, 0.014)), ((0.2, -0.8), (0.004, -0.100, 0.070)),
+    ((0.08, -0.8), (0.003, -0.118, 0.080)), ((0.0, -0.8), (0.0, -0.122, 0.080)), ((0.1, -0.9), (0.003, -0.140, 0.112)),
+    ((0.0, -0.9), (0.0, -0.142, 0.104)), ((0.0, -1.0), (0.0, -0.160, 0.128)),
+]
+_WING_ROOT = (0.010, 0.016)          # (X, Z) of the hinge along the back the wings flap about
+_FOLDS = [((0.3, -0.7), (0.3, 0.7)), ((0.3, 0.0), (0.65, 0.0)), ((0.65, 0.0), (1.0, 0.0)),   # wing root, crease
+          ((0.0, 0.4), (0.0, 1.0)), ((0.0, -0.4), (0.0, -1.0)), ((0.0, -0.4), (0.0, 0.4))]   # neck, tail, keel
 
 
-def _crane_point(x, y):
-    """The folded crane (wingspan ~0.26 m, +Y forward, Z up) at sheet point (x, y), |x| + |y| <= 1: x toward the
-    wing tips, y toward head (+) and tail (-)."""
-    ax, sx = abs(x), (1.0 if x >= 0 else -1.0)
-    if ax < 0.25:                                                # the keel: two flaps hanging under the back
-        X, Z, tw = x * 0.15, -(0.25 - ax) * 0.22, 0.0
-    else:
-        tw = (ax - 0.25) / 0.75
-        X, Z = sx * (0.0375 + tw * 0.095), 0.05 * tw ** 1.3      # wings, a slight dihedral
-    Y = y * 0.09 * (1 - 0.55 * tw) - 0.018 * tw                  # wings taper and sweep back
-    ay, sy = abs(y), (1.0 if y >= 0 else -1.0)
-    n = _smooth(0.3, 0.62, ay) * (1 - _smooth(0.12, 0.33, ax))  # neck and tail: the narrow ends of the diamond
-    u = max(0.0, min(1.0, (ay - 0.3) / 0.7))
-    NY, NZ, NX = sy * (0.035 + u * 0.1), -0.035 + u * (0.115 if sy > 0 else 0.1), x * 0.06
-    if sy > 0 and u > 0.8:                                       # the head folds down at the neck's tip
-        NZ -= (u - 0.8) * 0.18
-        NY += (u - 0.8) * 0.03
-    return (X + (NX - X) * n, Y + (NY - Y) * n, Z + (NZ - Z) * n), tw * (1 - n)
+def _crane_pattern():
+    """(sheet points, folded points) of both halves: mirrored across x = 0, the centre line shared."""
+    pts = []
+    for (x, y), (X, Y, Z) in _CRANE:
+        pts.append(((x, y), (X, Y, Z)))
+        if x > 0:
+            pts.append(((-x, y), (-X, Y, Z)))
+    return pts
 
 
-def crane(name="crane", size=0.26, mat=None, collection=None, grid=16, sheet_size=None):
-    """An origami crane (wingspan ~size) with shape keys "sheet" (the flat square it is folded from, side
-    `sheet_size`, default 0.8 * size) and "flap" (wings raised). Origin at its centre of mass, +Y forward."""
+def crane(name="crane", size=0.26, mat=None, collection=None, sheet_size=None):
+    """An origami crane (wingspan ~size) folded from a square sheet along a crease pattern (flat facets, sharp
+    folds), with shape keys "sheet" (the flat square, side `sheet_size`, default 0.8 * size) and "flap" (wings
+    raised 40 deg about the back). Origin at the middle of its back, +Y forward (the head)."""
+    from mathutils import Vector
+    from mathutils.geometry import delaunay_2d_cdt
     k = size / 0.26
     side = sheet_size or 0.8 * size
+    pts = _crane_pattern()
+    index = {p[0]: i for i, p in enumerate(pts)}
+    edges = []
+    for a, b in _FOLDS:
+        for sx in ((1, -1) if a[0] or b[0] else (1,)):
+            edges.append((index[(a[0] * sx, a[1])], index[(b[0] * sx, b[1])]))
+    co, _e, faces, orig, _oe, _of = delaunay_2d_cdt([Vector(p[0]) for p in pts], edges, [], 0, 1e-6, True)
+    to_in = [o[0] if o else None for o in orig]
+    if any(i is None for i in to_in):
+        raise ValueError("crane crease pattern: the triangulation added points (crossing folds)")
     bm = bmesh.new()
     uv = bm.loops.layers.uv.new("UVMap")
-    wing, flat, vs = [], [], []
-    for i in range(grid + 1):
-        row = []
-        for j in range(grid + 1):
-            a, b = 2 * i / grid - 1, 2 * j / grid - 1                 # the square sheet ...
-            x, y = (a - b) / 2, (a + b) / 2                           # ... turned 45 deg: a diamond
-            p, w = _crane_point(x, y)
-            row.append(bm.verts.new((p[0] * k, p[1] * k, p[2] * k)))
-            wing.append(w)
-            flat.append((x * side / math.sqrt(2), y * side / math.sqrt(2), 0.0))   # the square, turned 45 deg
-        vs.append(row)
-    for i in range(grid):
-        for j in range(grid):
-            f = bm.faces.new((vs[i][j], vs[i + 1][j], vs[i + 1][j + 1], vs[i][j + 1]))
-            for lp, (a, b) in zip(f.loops, ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))):
-                lp[uv].uv = (a / grid, b / grid)
+    vs = [bm.verts.new(Vector(pts[i][1]) * k) for i in to_in]
+    for f in faces:
+        face = bm.faces.new([vs[i] for i in f])
+        for lp, i in zip(face.loops, f):
+            x, y = pts[to_in[i]][0]
+            lp[uv].uv = ((x + y + 1) / 2, (y - x + 1) / 2)          # the sheet's own UVs: print stays on the paper
+        face.smooth = False
+    bm.normal_update()
     ob = _finish(name, bm, mat, collection)
     me = ob.data
+    for e in me.edges:
+        e.use_edge_sharp = True                                    # paper: every crease is a crease
+    me["wk_folded"] = True                                         # (asset QA: sharp on purpose, never bevelled)
     ob.shape_key_add(name="Basis")
     ks = ob.shape_key_add(name="sheet", from_mix=False)
     kf = ob.shape_key_add(name="flap", from_mix=False)
-    for v, fl, w in zip(me.vertices, flat, wing):
-        ks.data[v.index].co = fl
+    hx, hz = _WING_ROOT[0] * k, _WING_ROOT[1] * k
+    ang = math.radians(40.0)
+    for v, i in zip(me.vertices, to_in):
+        x, y = pts[i][0]
+        ks.data[v.index].co = (x * side / math.sqrt(2), y * side / math.sqrt(2), 0.0)   # the square, turned 45 deg
         c = v.co.copy()
-        if w > 0:                                                    # wings up: tips rise, span narrows a little
-            c.z += 0.09 * k * w
-            c.x *= 1 - 0.25 * w
+        if abs(x) >= 0.3 - 1e-6 and abs(v.co.x) > hx - 1e-6:       # a wing point: turn about the hinge on its side
+            sg = 1.0 if c.x > 0 else -1.0
+            dx, dz = abs(c.x) - hx, c.z - hz
+            c.x = sg * (hx + dx * math.cos(ang) - dz * math.sin(ang))
+            c.z = hz + dx * math.sin(ang) + dz * math.cos(ang)
         kf.data[v.index].co = c
     ob["wk_paper_crane"] = True
     return ob

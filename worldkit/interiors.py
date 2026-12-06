@@ -8,7 +8,8 @@ ceilings and cornices, practical lights, and the "gravity off" lift of a surreal
     cases = I.wall_run(room, "-y", lambda i: ph.place("wooden_bookshelf_worn"), width=1.37, depth=0.58)
     books = I.fill_shelves(cases, I.book_variants(24, seed=3), seed=4)
     I.gallery(room, "+y", z=2.25, depth=1.05, mat=oak); I.coffered_ceiling(room, mat=oak)
-    I.lift(books, N=1680, window=lambda ob: loops.window(0.0, 0.5), seed=5)      # books float, periodic
+    I.lift(books, N=1680, window=lambda ob: loops.window(0.0, 0.5), seed=5, out=(0.3, 1.2), ceiling=5.5)
+    I.vista(room, "+s", colour=(0.6, 0.72, 1.0))             # a room built alone: a lit space beyond its doorway
 
 Conventions: an object placed by `Segment.place` has its local +X along +s and its local -Y toward +y; `face`
 names the corridor direction its front (`front`, a local axis, "-y" for most Poly Haven furniture) turns to.
@@ -97,9 +98,9 @@ class Segment:
         return self.width / 2 * (1 if side in ("+y", "+", 1) else -1)
 
     # ---- shell and air
-    def shell(self, mats, steps=24, collection=None):
+    def shell(self, mats, steps=24, collection=None, ends=""):
         """Floor, ceiling and both walls (mats: floor, wall, ceiling), faces toward the inside; tagged wk_enclosure
-        (the camera travels inside it)."""
+        (the camera travels inside it). ends: "-", "+" or "-+" closes those ends of the room with a wall."""
         bm = bmesh.new()
         n = steps if self.radius else 1
         L, Wh, H = self.length, self.width / 2, self.height
@@ -111,6 +112,10 @@ class Segment:
             for quad, mi in (((fi[i], fo[i], fo[i + 1], fi[i + 1]), 0), ((ci[i], ci[i + 1], co[i + 1], co[i]), 2),
                              ((fi[i], fi[i + 1], ci[i + 1], ci[i]), 1), ((fo[i], co[i], co[i + 1], fo[i + 1]), 1)):
                 bm.faces.new(quad).material_index = mi
+        if "-" in ends:
+            bm.faces.new((fi[0], ci[0], co[0], fo[0])).material_index = 1
+        if "+" in ends:
+            bm.faces.new((fi[-1], fo[-1], co[-1], ci[-1])).material_index = 1
         bm.normal_update()
         for f in bm.faces:                                       # every face toward the room's axis
             c = f.calc_center_median()
@@ -145,6 +150,42 @@ class Segment:
         bm.faces.new([r[-1] for r in reversed(rows)])
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
         return _obj(f"{self.name}_air", bm, [], collection)
+
+
+def neighbour(room, end="+s", length=None, name=None):
+    """The room continuing beyond one end of `room` (same corridor: same ring, or same straight line)."""
+    length = length or room.length
+    sg = 1.0 if end in ("+s", "+") else -1.0
+    off = sg * (room.length + length) / 2
+    if room.radius:
+        return Segment(length, room.width, room.height, room.radius, room.centre + off / room.radius, room.origin,
+                       name=name or f"{room.name}_next{'+' if sg > 0 else '-'}")
+    d = Vector((math.cos(room.heading), math.sin(room.heading), 0.0))
+    return Segment(length, room.width, room.height, None, origin=room.origin + d * off, heading=room.heading,
+                   name=name or f"{room.name}_next{'+' if sg > 0 else '-'}")
+
+
+def vista(room, end="+s", colour=(0.62, 0.74, 1.0), energy=300.0, length=6.0, mats=None, collection=None):
+    """A stand-in for the room beyond a doorway when a room is built alone (an asset review, a test shot): the
+    corridor continues `length` m past `end`, closed at its far end, in a plain material tinted `colour` and lit
+    by a soft area light of that colour, so a portal frames a lit space instead of the void. Every object is
+    tagged wk_stand_in (never part of a finished set: the full build has the real neighbour). Returns them."""
+    from . import lookdev
+    nb = neighbour(room, end, length)
+    if mats is None:
+        base = tuple(0.25 + 0.35 * c for c in colour)
+        m = lookdev.varied(f"{nb.name}_standin", base, 0.7, var=0.25, scale=2.0)
+        mats = (m, m, m)
+    sh = nb.shell(mats, collection=collection, ends="+" if end in ("+s", "+") else "-")
+    ld = bpy.data.lights.new(f"{nb.name}_light", "AREA")
+    ld.shape, ld.size, ld.size_y = "RECTANGLE", length * 0.7, room.width * 0.7
+    ld.energy, ld.color = energy, colour
+    lo = bpy.data.objects.new(ld.name, ld)
+    (collection or bpy.context.collection).objects.link(lo)
+    nb.place(lo, 0.0, 0.0, room.height - 0.05)                # an area light points down (-Z) by default
+    for o in (sh, lo):
+        o["wk_stand_in"] = True
+    return [sh, lo]
 
 
 def _obj(name, bm, mats, col=None):
@@ -242,9 +283,9 @@ def shelf_boards(me, min_frac=0.3, top=False):
 
 
 def book_variants(n=24, seed=0, palette=None, covers=None, heights=(0.17, 0.33), name="book"):
-    """n book meshes (shared by every copy): a leather or cloth cover, an inset page block with page lines, raised
-    bands and a label on the spine (gold or blind). Spine toward local -Y, origin at the bottom centre; dims in
-    me["wk_book"] = (thickness, depth, height). palette: cover colours; covers: optional {material: weight}."""
+    """n book meshes (shared by every copy): a grained leather cover (lookdev.leather), an inset page block with
+    page lines, raised bands and a label on the spine (gold or blind). Spine toward local -Y, origin at the bottom
+    centre; dims in me["wk_book"] = (thickness, depth, height). palette: cover colours; covers: optional {material: weight}."""
     from . import lookdev
     rnd = random.Random(seed)
     palette = palette or [(0.33, 0.06, 0.05), (0.07, 0.16, 0.1), (0.05, 0.08, 0.2), (0.42, 0.24, 0.1),
@@ -252,8 +293,7 @@ def book_variants(n=24, seed=0, palette=None, covers=None, heights=(0.17, 0.33),
     gold = bpy.data.materials.get(f"{name}_gold") or lookdev.varied(f"{name}_gold", (0.83, 0.62, 0.3), 0.32,
                                                                      var=0.2, scale=60.0, Metallic=1.0)
     pages = _pages_material(f"{name}_pages")
-    covers_m = [lookdev.varied(f"{name}_cover{i}", c, 0.5, var=0.3, scale=30.0, rough_var=0.18)
-                for i, c in enumerate(palette)]
+    covers_m = [lookdev.leather(f"{name}_cover{i}", c) for i, c in enumerate(palette)]
     out = []
     for i in range(n):
         mname = f"{name}_v{seed}_{i}"
@@ -302,8 +342,8 @@ def _pages_material(name):
     wv.inputs["Scale"].default_value, wv.inputs["Distortion"].default_value = 900.0, 2.0
     nt.links.new(tc.outputs["Object"], wv.inputs["Vector"])
     ramp = nt.nodes.new("ShaderNodeValToRGB")
-    ramp.color_ramp.elements[0].color = (0.62, 0.55, 0.42, 1)
-    ramp.color_ramp.elements[1].color = (0.86, 0.8, 0.66, 1)
+    ramp.color_ramp.elements[0].color = (0.42, 0.36, 0.26, 1)      # aged page edges: never paper-white under
+    ramp.color_ramp.elements[1].color = (0.66, 0.59, 0.45, 1)      # a warm key (they glared on the review sheet)
     nt.links.new(wv.outputs["Fac"], ramp.inputs["Fac"])
     nt.links.new(ramp.outputs["Color"], b.inputs["Base Color"])
     b.inputs["Roughness"].default_value = 0.85
@@ -523,14 +563,22 @@ def practical(ob, energy=60.0, temperature=2700.0, radius=0.06, part=None, offse
 
 
 # ------------------------------------------------------------------ gravity off
-def lift(objs, N, window, start=1, seed=0, height=(0.3, 1.8), tumble=1.0, bob=0.05, laps=(30, 60), share=1.0):
+def lift(objs, N, window, start=1, seed=0, height=(0.3, 1.8), tumble=1.0, bob=0.05, laps=(30, 60), share=1.0,
+         out=(0.0, 0.0), direction=(0.0, -1.0, 0.0), ceiling=None, margin=0.35):
     """Surreal levitation, periodic in N: each object (a share of them) rises by a random height while `window`
     (a driver expression of the loop phase p, 0..1, or a callable(obj) -> expression, e.g. delayed by height)
     is up, turns over by up to `tumble` rad and bobs `bob` m at `laps` cycles per loop. Values are relative to the
-    object's own (local) transform, so books parented to a shelf float out of it. Returns the objects driven."""
+    object's own (local) transform, so books parented to a shelf float out of it.
+    out: a random distance (min, max) each object first slides along `direction` (in its parent's frame: (0, -1, 0)
+    is out of the front of a case placed with front "-y") before it rises, so things leave their shelf instead of
+    rising through the boards above. ceiling: world height nothing rises above (less `margin`): a high shelf's
+    books stop under the ceiling instead of piling into it. Returns the objects driven."""
     from . import loops
     rnd = random.Random(seed)
-    out = []
+    if ceiling is not None:
+        bpy.context.view_layer.update()
+    dvec = Vector(direction).normalized() if any(direction) else Vector()
+    drove = []
     for ob in objs:
         if rnd.random() > share:
             continue
@@ -538,13 +586,22 @@ def lift(objs, N, window, start=1, seed=0, height=(0.3, 1.8), tumble=1.0, bob=0.
         hgt = rnd.uniform(*height)
         k = rnd.randint(*laps)
         ph_ = rnd.uniform(0, 6.283)
+        d = rnd.uniform(*out)
+        if ceiling is not None:
+            room = ceiling - margin - ob.matrix_world.translation.z - bob
+            hgt = max(0.0, min(hgt, room))
         z0 = ob.location.z
         loops.driver(ob, "location", 2, N, f"{z0:.4f} + ({w})*({hgt:.3f} + {bob:.3f}*sin(p*{k} + {ph_:.3f}))", start)
+        if d > 0 and dvec.length:
+            for ax in (0, 1):
+                if abs(dvec[ax]) > 1e-6:                          # out first: done by half the window
+                    loops.driver(ob, "location", ax, N,
+                                 f"{ob.location[ax]:.4f} + min(1, 2*({w}))*{d * dvec[ax]:.3f}", start)
         for ax in (0, 1):
             r0 = ob.rotation_euler[ax]
             loops.driver(ob, "rotation_euler", ax, N, f"{r0:.4f} + ({w})*{rnd.uniform(-tumble, tumble):.3f}", start)
-        out.append(ob)
-    return out
+        drove.append(ob)
+    return drove
 
 
 def flutter(objs, N, window, start=1, seed=0, radius=(0.4, 1.4), height=(0.6, 2.4), laps=(2, 5), spin=(3, 9)):

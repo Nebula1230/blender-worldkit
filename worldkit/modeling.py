@@ -382,7 +382,7 @@ def bevel(ob, cfg, size):
     me = ob.data
     if any(m.type in ("ARMATURE", "NODES", "BEVEL", "SUBSURF", "MULTIRES") for m in ob.modifiers):
         return False
-    if me.shape_keys is not None or me.get("wk_bevelled"):     # keys would be lost; a builder's own bevel kept
+    if me.shape_keys is not None or me.get("wk_bevelled") or me.get("wk_folded"):   # keys lost; own bevel; creases
         return False
     if len(me.polygons) > MAX_BEVEL_FACES or hard_share(me) < 0.05:
         return False
@@ -643,6 +643,141 @@ def uniform_albedo(mat):
     return link is None
 
 
+_MEDIAN = {}
+
+
+def _image_median(img):
+    """Median of an image's first channel (a roughness map), sampled; cached per image."""
+    import numpy as np
+    if img.name in _MEDIAN:
+        return _MEDIAN[img.name]
+    if img.colorspace_settings.name != "Non-Color":
+        img.colorspace_settings.name = "Non-Color"
+    px = np.empty(len(img.pixels), np.float32)
+    img.pixels.foreach_get(px)
+    v = float(np.median(px[0::4][::7])) if px.size else 0.5
+    _MEDIAN[img.name] = v
+    return v
+
+
+def _socket_value(sock, depth=0):
+    """The typical value reaching a float socket: its constant, an image map's median, an Add / Multiply of those,
+    our wear pass's base; None when unknown (procedural)."""
+    if not sock.is_linked:
+        v = sock.default_value
+        return float(v) if isinstance(v, float) else float(v[0])
+    if depth > 6:
+        return None
+    n = sock.links[0].from_node
+    if n.type == "TEX_IMAGE" and n.image is not None:
+        return _image_median(n.image)
+    if n.type == "MATH":
+        if n.label == "wk_wear":
+            return float(n.inputs[2].default_value)
+        a, b = (_socket_value(i, depth + 1) for i in n.inputs[:2])
+        if a is None or b is None:
+            return None
+        r = {"ADD": a + b, "MULTIPLY": a * b, "SUBTRACT": a - b, "MAXIMUM": max(a, b),
+             "MINIMUM": min(a, b)}.get(n.operation)
+        return None if r is None else (max(0.0, min(1.0, r)) if n.use_clamp else r)
+    if n.type in ("SEPARATE_COLOR", "SEPRGB", "RGBTOBW"):
+        return _socket_value(n.inputs[0], depth + 1)
+    if n.type == "MAP_RANGE":
+        return None
+    return None
+
+
+def roughness(mat):
+    """The material's typical roughness (see _socket_value), None if unknown."""
+    if mat is None or not mat.use_nodes:
+        return None
+    b = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    return None if b is None else _socket_value(b.inputs["Roughness"])
+
+
+def _volume_only(mat):
+    """A material with a volume and no surface (haze, mist): rays and eyes pass through it."""
+    if mat is None or not mat.use_nodes:
+        return False
+    out = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+    return out is not None and not out.inputs["Surface"].is_linked and out.inputs["Volume"].is_linked
+
+
+def review_void(col, rows=9, cols=16, far=200.0):
+    """{camera: share of its view that looks into nothing} for a set's review cameras (wk_review_cam): rays through
+    a grid of the frame against everything in the scene but volumes (haze is no surface). A view into the void
+    renders the world colour (the loop-room library's exit view: a flat grey frame through a doorway whose next
+    room was not built, 2026-12-06)."""
+    import bpy
+    from mathutils import Vector
+    sc = bpy.context.scene
+    cams = [o for o in col.all_objects if o.type == "CAMERA" and o.get("wk_review_cam")]
+    if not cams:
+        return {}
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    out = {}
+    for cam in cams:
+        r = sc.render
+        aspect = 9 / 16 if cam.data.sensor_fit == "VERTICAL" else r.resolution_x / max(1, r.resolution_y)
+        frame = cam.data.view_frame(scene=sc)                       # corners at z = -d in camera space
+        xs = [v.x for v in frame]
+        ys = [v.y for v in frame]
+        d = -frame[0].z
+        hw, hh = (max(xs) - min(xs)) / 2, (max(ys) - min(ys)) / 2
+        if cam.data.sensor_fit == "VERTICAL":
+            hw = hh * aspect
+        mw = cam.matrix_world
+        o = mw.translation
+        miss = tot = 0
+        for i in range(rows):
+            for j in range(cols):
+                v = Vector(((2 * (i + 0.5) / rows - 1) * hw, (2 * (j + 0.5) / cols - 1) * hh, -d))
+                dr = (mw.to_3x3() @ v).normalized()
+                p, left, hit = o.copy(), far, False
+                for _ in range(8):                                # look through volumes
+                    ok, loc, _n, _i, ob, _m = sc.ray_cast(dg, p, dr, distance=left)
+                    if not ok:
+                        break
+                    mats = [ms.material for ms in ob.material_slots] if ob else []
+                    if mats and all(_volume_only(m) for m in mats):
+                        left -= (loc - p).length + 1e-3
+                        p = loc + dr * 1e-3
+                        continue
+                    hit = True
+                    break
+                tot += 1
+                miss += not hit
+        out[cam.name] = miss / max(1, tot)
+    return out
+
+
+def floor_gloss(col, min_area=3.0, max_rough=0.2):
+    """[(material, upward area m2, roughness)] of large floor-like surfaces whose roughness is under max_rough: they
+    mirror every light like glass (the library's parquet scan, roughness 0.1, 2026-12-06). Glass, water and metals
+    (self-evident) and materials tagged wk_glossy (a wet street, a polished stage, on purpose) are left out."""
+    area = {}
+    for o in _meshes(col):
+        if o.get("wk_stand_in"):
+            continue
+        n3 = o.matrix_world.to_3x3()
+        sc_ = abs(o.matrix_world.determinant()) ** (2 / 3)
+        for p in o.data.polygons:
+            if (n3 @ p.normal).normalized().z < 0.9:
+                continue
+            mat = o.material_slots[p.material_index].material if o.material_slots else None
+            if mat is not None:
+                area[mat] = area.get(mat, 0.0) + p.area * sc_
+    out = []
+    for mat, a in area.items():
+        if a < min_area or mat.get("wk_glossy") or self_evident(mat):
+            continue
+        r = roughness(mat)
+        if r is not None and r < max_rough:
+            out.append((mat.name, round(a, 1), round(r, 3)))
+    return out
+
+
 def qa(col, entry):
     """[{kind, object, value, hint, severity}] for one asset collection (LOD0)."""
     import numpy as np
@@ -693,8 +828,8 @@ def qa(col, entry):
             if vol < 0:
                 add("inverted", o.name, f"signed volume {vol:.3f} m3", "normals point inside: recalculate outside",
                     "error")
-        hs = hard_share(me)
-        if hs > 0.25 and len(me.polygons) <= MAX_BEVEL_FACES:
+        hs = hard_share(me)                                # (folded paper / sheet metal: its creases are the design)
+        if hs > 0.25 and len(me.polygons) <= MAX_BEVEL_FACES and not me.get("wk_folded"):
             add("razor_edges", o.name, f"{hs:.0%} of edge length is razor sharp (> {HARD_DEG:.0f} deg)",
                 "bevel the hard edges (enhance bevel)", "warn")
         if not me.uv_layers and any(_uv_images(ms.material) for ms in o.material_slots):
@@ -735,6 +870,14 @@ def qa(col, entry):
         if d < 0.7 * need:
             add("texture_soft", name, f"{d:.0f} px/m < {need:.0f} px/m needed at {entry.get('screen_px') or role_of(entry)['screen_px']} px on screen",
                 "a larger texture or tighter UVs (it blurs up close)", "warn")
+    for cam, share in review_void(col).items():
+        if share > 0.1:
+            add("review_void", cam, f"{share:.0%} of the view looks into nothing",
+                "build what lies beyond (the next room) or a stand-in (worldkit.interiors.vista)", "error")
+    for name, a, r in floor_gloss(col):
+        add("mirror_floor", name, f"{a} m2 of floor at roughness {r}",
+            "it mirrors every light like glass: raise its roughness (polyhaven rough_add) or tag the material "
+            "wk_glossy if it is wet or polished on purpose", "warn")
     verdict = "fail" if any(r["severity"] == "error" for r in rows) else "warn" if any(r["severity"] == "warn" for r in rows) else "ok"
     return {"rows": rows, "dims": dims, "tris": tris, "texel_need": round(need, 1), "verdict": verdict,
             "density": {k: round(v, 1) for k, v in dens.items()}}
@@ -1161,7 +1304,33 @@ def stage_sheet(out, only=None, dry=False):
             views[name] += render_views(name, os.path.join(out, "views"), dry=dry,
                                         prefix=f"f{int(f)}_" if len(frames) > 1 else "")
     json.dump(views, open(os.path.join(out, "views.json"), "w"), indent=1)
+    if not dry:
+        flat = {p: s for ps in views.values() for p in ps if (s := flat_image(p)) is not None and s < FLAT_STD}
+        for p, s_ in flat.items():
+            log(f"FLAT VIEW {p}: luminance spread {s_:.4f} (a camera inside a solid, or looking into nothing)")
+        json.dump(flat, open(os.path.join(out, "views_flat.json"), "w"), indent=1)
     return views
+
+
+FLAT_STD = 0.02
+
+
+def flat_image(path):
+    """Standard deviation of a rendered image's luminance (0..1); None if unreadable. A review view under FLAT_STD
+    shows nothing: one colour edge to edge."""
+    import bpy
+    import numpy as np
+    if not os.path.exists(path):
+        return None
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        px = np.empty(len(img.pixels), np.float32)
+        img.pixels.foreach_get(px)
+        px = px.reshape(-1, 4)[::5]
+        lum = 0.2126 * px[:, 0] + 0.7152 * px[:, 1] + 0.0722 * px[:, 2]
+        return float(lum.std())
+    finally:
+        bpy.data.images.remove(img)
 
 
 def main(argv):

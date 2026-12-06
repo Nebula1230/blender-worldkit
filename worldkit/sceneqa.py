@@ -159,21 +159,21 @@ def _emissive(m):
 
 def _inside_solid(o, p, rays=6):
     """The point is inside the mesh itself, not only its bounds: rays along the six axes all leave through a face
-    seen from behind (an arc-shaped gallery or a ring of columns has the camera inside its box, never inside it)."""
-    import bpy
+    seen from behind (an arc-shaped gallery or a ring of columns has the camera inside its box, never inside it).
+    World-space tree through worldkit.groundbvh (numpy; tests/test_groundbvh.py)."""
     from mathutils import Vector
-    from mathutils.bvhtree import BVHTree
+    from . import groundbvh
     try:
-        dg = bpy.context.evaluated_depsgraph_get()
-        tree = BVHTree.FromObject(o, dg)
+        v, t = groundbvh.collect([o], instances=False, max_tris=None, min_area=0.0)
+        tree = groundbvh.tree(v, t)
     except Exception:                                    # noqa: BLE001 (no mesh to test: trust the bounds)
         return True
-    mi = o.matrix_world.inverted()
-    q = mi @ p
+    if tree is None:
+        return True
     behind = 0
     for d in (Vector((1, 0, 0)), Vector((-1, 0, 0)), Vector((0, 1, 0)), Vector((0, -1, 0)), Vector((0, 0, 1)),
               Vector((0, 0, -1)))[:rays]:
-        loc, nrm, _i, _dist = tree.ray_cast(q, d)
+        loc, nrm, _i, _dist = tree.ray_cast(Vector(p), d)
         if loc is None or nrm.dot(d) <= 0:
             return False
         behind += 1
