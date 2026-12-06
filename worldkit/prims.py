@@ -121,6 +121,7 @@ def _frames(path, up, closed):
     n = len(path)
     out = []
     prev_side = None
+    per = up is not None and len(up) == n and hasattr(up[0], "__len__")      # one up vector per path point
     for i, p in enumerate(path):
         if closed:
             a, b = path[(i - 1) % n], path[(i + 1) % n]
@@ -131,7 +132,8 @@ def _frames(path, up, closed):
         t = (t_in + t_out)
         t = t.normalized() if t.length > 1e-6 else t_out
         if up is not None:
-            u = Vector(up) - t * Vector(up).dot(t)
+            ui = Vector(up[i]) if per else Vector(up)
+            u = ui - t * ui.dot(t)
             if u.length < 1e-6:                              # the path runs along `up` here: keep the last frame
                 u = t.cross(prev_side) if prev_side is not None else t.orthogonal()
         else:                                                # parallel transport (no twist, any direction)
@@ -155,7 +157,8 @@ def _frames(path, up, closed):
 def sweep_bm(bm, profile, path, up=(0.0, 0.0, 1.0), closed=False, closed_profile=True, caps=True, mat_index=0,
              smooth_angle=35.0):
     """Add to `bm` the 2D `profile` [(u, v)] swept along `path` [3D points]: u across (to the path's left), v up
-    (`up`, default world Z; None = parallel transport for paths that turn vertical, like vault ribs). Corners are
+    (`up`, default world Z; a list of one vector per path point, e.g. a surface's normals for a rib that must hang
+    off a vault; None = parallel transport for paths that turn vertical). Corners are
     mitred (the section stretched across the turn, so a cornice keeps its depth round a corner). UVs: u along the
     path (metres), v along the profile. Returns the new faces."""
     import math

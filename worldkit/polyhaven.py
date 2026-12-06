@@ -183,16 +183,26 @@ def material(asset_id, res="1k", scale=1.0, displacement=0.0):
     return mat
 
 
+# keys a texture set may publish a map under, first found wins (church_bricks_02 has its colour only as
+# "diff_png": a plain grey brick wall was built in its place, 2026-12-06)
+MAP_KEYS = {"Diffuse": ("Diffuse", "diff_png", "Color", "albedo"), "Rough": ("Rough", "rough_png"),
+            "nor_gl": ("nor_gl",), "Displacement": ("Displacement", "disp_png")}
+
+
 def maps(asset_id, res="2k"):
-    """Local paths of a texture set's maps: {"Diffuse", "Rough", "nor_gl", "Displacement"} (downloaded once)."""
+    """Local paths of a texture set's maps: {"Diffuse", "Rough", "nor_gl", "Displacement"} (downloaded once), each
+    read under any of its MAP_KEYS. Raises KeyError when the set has no colour map at all (never a silent grey)."""
     f = files(asset_id)
     out = {}
-    for key in ("Diffuse", "Rough", "nor_gl", "Displacement"):
-        if key in f:
+    for want, keys in MAP_KEYS.items():
+        key = next((k for k in keys if k in f), None)
+        if key is not None:
             r = res if res in f[key] else ("2k" if "2k" in f[key] else next(iter(f[key])))
             fmt = "jpg" if "jpg" in f[key][r] else next(iter(f[key][r]))
             url = f[key][r][fmt]["url"]
-            out[key] = _fetch(url, os.path.join(ROOT, asset_id, r, os.path.basename(url)))
+            out[want] = _fetch(url, os.path.join(ROOT, asset_id, r, os.path.basename(url)))
+    if "Diffuse" not in out:
+        raise KeyError(f"{asset_id}: no colour map among {sorted(f)}")
     return out
 
 

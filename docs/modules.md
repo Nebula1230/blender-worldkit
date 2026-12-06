@@ -306,6 +306,26 @@ slides each object `out` along its parent's front before it rises and caps the r
 `wk_stand_in`) so a room reviewed alone frames a space through its doorway, not the void. `shell(..., ends="+")`
 closes an end. Books wear `lookdev.leather` covers (tanned blotches, pebbled grain and creases as bump).
 
+### Vaults, windows, light through them (interiors)
+
+```python
+v = I.vault(room, spring=3.0, rise=2.45, bay=2.4, mat=plaster, rib_mat=stone)   # pointed web + transverse/diagonal/ridge ribs
+I.wall_shafts(room, v["bays"][1:-1], 3.0, mat=stone)                          # responds carrying the ribs
+w = I.lancet(room, "+y", s=0.0, z0=0.95, width=0.8, height=1.85, lights=2, mat=stone,
+             glass_mat=lookdev.stained_glass("glass", strength=1.0))          # frame, glazing, tracery + oculus
+I.shaft_light(room, "+y", 0.0, 2.1, energy=700, pitch=40, skew=22)           # the sun's beam through it (in haze)
+I.floor_strip(room, 1.05, -5.9, 5.9, mat=carpet)                              # an aisle runner
+I.flame("flame", (x, y, z)); loops.waver(seed)                                # a candle flame; its light's soft beat
+I.glow(chandelier, 1.5, match=("bulb",), temperature=2500)                    # light a scan's plain bulbs by name
+```
+`arch_height(x, half, rise)` is two-centred pointed when the rise reaches half the span, segmental when lower.
+The vault's web faces the room and its ribs hang under it (`prims.sweep_bm` takes one `up` per path point: the
+web's normals). A lancet cuts no hole: its glass is lit and `shaft_light` throws the beam. `lookdev.stained_glass`
+panes are Voronoi cells of an AgX-safe palette (`GLASS_PALETTE`) joined by lead cames; the asset QA checks its
+palette (`m["wk_emit_palette"]`). Materials tagged `wk_hot` (flames, bulbs lit by `glow(match=)`) may go white.
+`polyhaven.maps` reads a map under any of `MAP_KEYS` (church_bricks_02 has its colour only as `diff_png`) and raises
+when a set has no colour map.
+
 ## neon: glowing tubes, halo rings, chasing pulses
 
 ```python

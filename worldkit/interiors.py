@@ -535,10 +535,17 @@ POST = [(0.11, 0.0), (0.11, 0.12), (0.085, 0.16), (0.075, 0.3), (0.07, 1.6), (0.
 
 
 def _lathe_into(bm, profile, matrix, segments=12, mi=0):
-    n0 = len(bm.verts)
-    prims.lathe_bm(bm, profile, segments, mi)
-    bm.verts.ensure_lookup_table()
-    bmesh.ops.transform(bm, matrix=matrix, verts=bm.verts[n0:])
+    """Add a lathed piece to `bm`, transformed by `matrix`. Built in its own bmesh and appended: lathe_bm welds
+    points on the axis, which renumbers bm.verts, so transforming bm.verts[n0:] moved earlier pieces again (wall
+    shafts thrown 14 m off the wall, 2026-12-06)."""
+    tmp = bmesh.new()
+    prims.lathe_bm(tmp, profile, segments, mi)
+    bmesh.ops.transform(tmp, matrix=matrix, verts=tmp.verts)
+    me = bpy.data.meshes.new("_lathe_tmp")
+    tmp.to_mesh(me)
+    tmp.free()
+    bm.from_mesh(me)
+    bpy.data.meshes.remove(me)
 
 
 def balustrade(room, y, z, s0=None, s1=None, height=0.95, step=0.2, mat=None, rail_mat=None, collection=None,
@@ -622,6 +629,244 @@ def cornice(room, side, profile="cornice", k=1.0, mat=None, collection=None, z=N
     return prims.sweep(f"{room.name}_cornice{'+' if sgn > 0 else '-'}", prof, pts, mat=mat, collection=collection)
 
 
+# ------------------------------------------------------------------ vaults and windows
+def arch_height(x, half, rise):
+    """Height above the springing line of an arch of span 2*half and `rise` at offset x from its middle: two-centred
+    pointed (gothic) when rise >= half, a segmental arc when lower (a pointed arch cannot be lower than half its
+    span). 0 at |x| >= half."""
+    a, h, x = float(half), float(rise), min(abs(float(x)), float(half))
+    if h >= a:
+        r = (a * a + h * h) / (2 * a)
+        return math.sqrt(max(0.0, r * r - (x - (a - r)) ** 2))
+    r = (a * a + h * h) / (2 * h)
+    return max(0.0, math.sqrt(max(0.0, r * r - x * x)) - (r - h))
+
+
+def _arch_normal(x, half, rise):
+    """Unit (dx, dz) normal of the arch at offset x, pointing into the space under it."""
+    a, h = float(half), float(rise)
+    z = arch_height(x, a, h)
+    sg = 1.0 if x >= 0 else -1.0
+    if h >= a:
+        r = (a * a + h * h) / (2 * a)
+        cx, cz = sg * (a - r), 0.0                  # the centre of this half's arc (on the springing line)
+    else:
+        r = (a * a + h * h) / (2 * h)
+        cx, cz = 0.0, h - r
+    dx, dz = cx - x, cz - z
+    n = math.hypot(dx, dz) or 1.0
+    return dx / n, dz / n
+
+
+def vault(room, spring, rise=None, bay=2.4, mat=None, rib_mat=None, rib="rib", rib_k=0.8, diagonal=True,
+          ridge=True, s0=None, s1=None, collection=None, name=None, steps=24):
+    """A vault over the room from wall to wall, springing at height `spring` with `rise` above it (default up to
+    5 cm under the ceiling): pointed (gothic) when the rise reaches half the width, segmental when lower
+    (arch_height). Its web is one surface facing down; ribs (`rib`: a prims.PROFILES name or points, scaled by
+    rib_k) hang under it: transverse at every bay boundary (bays about `bay` m), diagonal across each bay
+    (quadripartite) and a ridge rib along the crown. Returns {"web", "ribs", "bays": [s of the bay boundaries]}.
+    The shell's ceiling stays above, hidden; close the room's ends with portals or walls."""
+    s0 = -room.length / 2 if s0 is None else s0
+    s1 = room.length / 2 if s1 is None else s1
+    a = room.width / 2
+    rise = (room.height - spring - 0.05) if rise is None else rise
+    nb = max(1, round((s1 - s0) / bay))
+    bays = [s0 + (s1 - s0) * i / nb for i in range(nb + 1)]
+    ns = max(8, int(abs(s1 - s0) / 0.25))
+    ys = [-a + 2 * a * j / steps for j in range(steps + 1)]
+
+    def P(s, y, lift=0.0):
+        return room.frame(s, y, spring + arch_height(y, a, rise) + lift)[0]
+
+    def inward(s, y):                                          # the web's normal toward the room, in world space
+        dx, dz = _arch_normal(y, a, rise)
+        p0 = room.frame(s, 0.0, 0.0)[0]
+        across = (room.frame(s, 1.0, 0.0)[0] - p0).normalized()
+        return (across * dx + Vector((0.0, 0.0, dz))).normalized()
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    grid = [[bm.verts.new(P(s0 + (s1 - s0) * i / ns, y)) for y in ys] for i in range(ns + 1)]
+    for i in range(ns):
+        for j in range(steps):
+            f = bm.faces.new((grid[i][j], grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]))
+            f.smooth = True
+    bm.normal_update()
+    for f in bm.faces:                                         # every face toward the room under it
+        c = f.calc_center_median()
+        s = room._s_of(c)
+        if f.normal.dot(room.frame(s, 0.0, spring)[0] - c) < 0:
+            f.normal_flip()
+    prims.box_uv(bm, None, 1.0)
+    web = _obj(name or f"{room.name}_vault", bm, [mat] if mat else [], collection)
+    prof = prims.section(rib, rib_k)
+    rb = bmesh.new()
+    rb.loops.layers.uv.new("UVMap")
+    for s in bays:                                             # transverse arches
+        prims.sweep_bm(rb, prof, [P(s, y) for y in ys], up=[inward(s, y) for y in ys])
+    if diagonal:
+        for sa, sb in zip(bays[:-1], bays[1:]):
+            for sg in (1, -1):
+                pts, ups = [], []
+                for j in range(steps + 1):
+                    t = j / steps
+                    s, y = sa + (sb - sa) * t, sg * (-a + 2 * a * t)
+                    pts.append(P(s, y))
+                    ups.append(inward(s, y))
+                prims.sweep_bm(rb, prof, pts, up=ups)
+    if ridge:
+        line = [P(s0 + (s1 - s0) * i / ns, 0.0) for i in range(ns + 1)]
+        prims.sweep_bm(rb, prof, line, up=[Vector((0.0, 0.0, -1.0))] * len(line))
+    ribs = _obj(f"{web.name}_ribs", rb, [rib_mat or mat] if (rib_mat or mat) else [], collection)
+    return {"web": web, "ribs": ribs, "bays": bays}
+
+
+def wall_shafts(room, s_list, z1, radius=0.11, mat=None, capital=0.16, sides=("-y", "+y"), collection=None,
+                name=None):
+    """Engaged columns (responds) against the walls at each s of s_list, from the floor to z1 (a vault's springing):
+    a round shaft half sunk in the wall, a moulded base and a capital `capital` m tall that carries the ribs."""
+    r = radius
+    prof = [(0.0, 0.0), (r * 1.55, 0.0), (r * 1.55, 0.08), (r * 1.3, 0.12), (r * 1.15, 0.2), (r, 0.24),
+            (r, z1 - capital), (r * 1.15, z1 - capital + 0.03), (r * 1.25, z1 - capital * 0.45),
+            (r * 1.6, z1 - capital * 0.25), (r * 1.6, z1), (0.0, z1)]
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    for side in sides:
+        wy = room.wall_y(side)
+        y = wy - (1 if wy > 0 else -1) * r * 0.45
+        for s in s_list:
+            p, yaw = room.frame(s, y, 0.0)
+            m = Matrix.Translation(p) @ Matrix.Rotation(yaw, 4, "Z")
+            _lathe_into(bm, prof, m, segments=16)
+    prims.box_uv(bm, None, 1.0)
+    return _obj(name or f"{room.name}_shafts", bm, [mat] if mat else [], collection)
+
+
+def _lancet_outline(w, z0, z_spring, rise, n=14, x0=0.0):
+    """Closed outline [(x, z)] of a pointed opening of span w: sill at z0, jambs up to z_spring, then the head."""
+    a = w / 2
+    pts = [(x0 - a, z0), (x0 - a, z_spring)]
+    for i in range(1, n):
+        x = -a + 2 * a * i / n
+        pts.append((x0 + x, z_spring + arch_height(x, a, rise)))
+    pts += [(x0 + a, z_spring), (x0 + a, z0)]
+    return pts
+
+
+def lancet(room, side, s, z0, width, height, lights=2, frame=0.14, depth=0.22, mat=None, glass_mat=None,
+           tracery_mat=None, bar=0.05, collection=None, name=None):
+    """A gothic lancet window on the wall `side` centred at s: an opening `width` x `height` from the sill z0, its
+    head an equilateral pointed arch; a stone frame `frame` m wide standing `depth` proud of the wall; glazing in
+    the opening; tracery of `lights` lights (mullions, a pointed head to each light and an oculus over them) in
+    bars `bar` m. No hole is cut: the glass is lit (an emissive or stained glass material) and a shaft_light
+    beside it throws its beam. Returns {"stone", "glass", "tracery" (None for one light), "centre": (s, z of the
+    opening's middle), "normal": "+y"/"-y" toward the room}."""
+    wy = room.wall_y(side)
+    sg = 1 if wy > 0 else -1
+    rise = width * math.sqrt(3) / 2
+    zs = z0 + height - rise
+    k = room.scale_at(wy)
+
+    def W(x, z, d):                                           # wall coords (x along the wall, z, d off it)
+        return room.frame(s + x / k, wy - sg * d, z)[0]
+    inner = _lancet_outline(width, z0, zs, rise)
+    outer = _lancet_outline(width + 2 * frame, z0 - frame * 0.6, zs, rise + frame * 1.1)
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    rings = {}
+    for key, pts, d in (("if", inner, depth), ("of", outer, depth), ("ib", inner, -0.01), ("ob", outer, -0.01)):
+        rings[key] = [bm.verts.new(W(x, z, d)) for x, z in pts]
+    m = len(inner)
+
+    def band(ra, rb, closed=False):
+        for i in range(m - 1 + (1 if closed else 0)):
+            j = (i + 1) % m
+            try:
+                bm.faces.new((ra[i], ra[j], rb[j], rb[i]))
+            except ValueError:
+                pass
+    band(rings["of"], rings["if"])                            # the frame's face
+    band(rings["if"], rings["ib"])                            # the reveal
+    band(rings["ob"], rings["of"])                            # the outer edge
+    for ra, rb in ((rings["if"], rings["of"]), (rings["ib"], rings["ob"])):   # sill ends (open outline: close it)
+        try:
+            bm.faces.new((ra[-1], ra[0], rb[0], rb[-1]))
+        except ValueError:
+            pass
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    prims.box_uv(bm, None, 1.0)
+    nm = name or f"{room.name}_lancet{'+' if sg > 0 else '-'}{s:.1f}"
+    stone = _obj(nm, bm, [mat] if mat else [], collection)
+    gb = bmesh.new()
+    gb.loops.layers.uv.new("UVMap")
+    gv = [gb.verts.new(W(x, z, 0.02)) for x, z in inner]
+    f = gb.faces.new(gv)
+    f.normal_update()
+    if f.normal.dot(room.frame(s, 0.0, z0)[0] - gv[0].co) < 0:
+        f.normal_flip()
+    prims.box_uv(gb, None, 1.0)
+    glass = _obj(f"{nm}_glass", gb, [glass_mat] if glass_mat else [], collection)
+    tracery = None
+    if lights > 1:
+        tb = bmesh.new()
+        tb.loops.layers.uv.new("UVMap")
+        td = 0.06
+        prof = [(-bar / 2, 0.0), (bar / 2, 0.0), (bar / 2, td), (-bar / 2, td)]
+        ws = (width - bar * (lights - 1)) / lights
+        rs = ws * math.sqrt(3) / 2
+        normal = (room.frame(s, wy - sg, zs)[0] - room.frame(s, wy, zs)[0]).normalized()
+
+        def run(pts2):
+            pts = [W(x, z, 0.025) for x, z in pts2]
+            prims.sweep_bm(tb, prof, pts, up=[normal] * len(pts))
+        for i in range(lights - 1):                           # mullions
+            x = -width / 2 + (i + 1) * (ws + bar) - bar / 2
+            run([(x, z0), (x, zs)])
+        for i in range(lights):                               # each light's pointed head
+            xc = -width / 2 + i * (ws + bar) + ws / 2
+            run([(xc + x, zs + arch_height(x, ws / 2, rs)) for x in [-ws / 2 + ws * j / 12 for j in range(13)]])
+        ro = (rise - 1.7 * bar - rs) / 2                      # the oculus between the heads and the main arch
+        if ro > bar:
+            cz = zs + rs + 0.5 * bar + ro
+            run([(ro * math.cos(t), cz + ro * math.sin(t)) for t in [2 * math.pi * j / 24 for j in range(25)]])
+        prims.box_uv(tb, None, 1.0)
+        tracery = _obj(f"{nm}_tracery", tb, [tracery_mat or mat] if (tracery_mat or mat) else [], collection)
+    return {"stone": stone, "glass": glass, "tracery": tracery, "centre": (s, z0 + height / 2),
+            "normal": "-y" if sg > 0 else "+y"}
+
+
+def floor_strip(room, width, s0=None, s1=None, y=0.0, thickness=0.012, mat=None, collection=None, name=None):
+    """A strip lying on the floor along the room (an aisle runner, a carpet, a painted line): `width` across,
+    centred at offset y, `thickness` thick."""
+    w = width / 2
+    prof = [(-w, 0.0), (w, 0.0), (w, thickness), (-w, thickness)]
+    return prims.sweep(name or f"{room.name}_strip{y:+.1f}", prof, room.line(y, 0.0, s0, s1), mat=mat,
+                       collection=collection)
+
+
+def shaft_light(room, side, s, z, energy=400.0, colour=(1.0, 0.86, 0.66), pitch=35.0, skew=0.0, size=28.0,
+                blend=0.35, radius=0.2, collection=None, name=None):
+    """A beam into the room from a window on the wall `side` at (s, z): a spot just inside the wall aimed across
+    the room, `pitch` degrees down and `skew` degrees along +s (a low sun from one side), cone `size` degrees. In a
+    haze (volumes.haze_mesh) it draws the shaft and lays a bright patch on the floor. Returns the light object."""
+    wy = room.wall_y(side)
+    sg = 1 if wy > 0 else -1
+    p, yaw = room.frame(s, wy - sg * 0.12, z)
+    across = (room.frame(s, wy - sg * 1.12, z)[0] - p).normalized()
+    along = Vector((math.cos(yaw), math.sin(yaw), 0.0))
+    pr, sk = math.radians(pitch), math.radians(skew)
+    d = (across * math.cos(pr) * math.cos(sk) + along * math.cos(pr) * math.sin(sk)
+         + Vector((0.0, 0.0, -math.sin(pr)))).normalized()
+    ld = bpy.data.lights.new(name or f"{room.name}_shaft{'+' if sg > 0 else '-'}{s:.1f}", "SPOT")
+    ld.energy, ld.color = energy, colour
+    ld.spot_size, ld.spot_blend, ld.shadow_soft_size = math.radians(size), blend, radius
+    ob = bpy.data.objects.new(ld.name, ld)
+    (collection or bpy.context.collection).objects.link(ob)
+    ob.location = p
+    ob.rotation_mode = "XYZ"
+    ob.rotation_euler = d.to_track_quat("-Z", "Y").to_euler("XYZ")
+    return ob
+
+
 # ------------------------------------------------------------------ light
 def practical(ob, energy=60.0, temperature=2700.0, radius=0.06, part=None, offset=(0.0, 0.0, 0.0), name=None):
     """A point light inside a practical (a lamp, a chandelier, a candle): at the centre of `ob`'s bounds (or of its
@@ -640,6 +885,30 @@ def practical(ob, energy=60.0, temperature=2700.0, radius=0.06, part=None, offse
     lo.parent = ob
     lo.matrix_parent_inverse = ob.matrix_world.inverted()
     return lo
+
+
+def flame(name, location, height=0.035, temperature=1850.0, strength=6.0, collection=None):
+    """A candle flame: a small teardrop (tip up, base at `location`) of warm emissive light, one shared material per
+    temperature, casting no shadow. Light it with a `practical` (and loops.waver on its energy). Returns it."""
+    h = height
+    prof = [(0.0, 0.0), (h * 0.16, h * 0.1), (h * 0.24, h * 0.3), (h * 0.19, h * 0.58), (h * 0.08, h * 0.86),
+            (0.0, h)]
+    mname = f"wk_flame_{int(temperature)}"
+    m = bpy.data.materials.get(mname)
+    if m is None:
+        m = bpy.data.materials.new(mname)
+        m.use_nodes = True
+        b = m.node_tree.nodes["Principled BSDF"]
+        b.inputs["Base Color"].default_value = (0.0, 0.0, 0.0, 1)
+        b.inputs["Emission Color"].default_value = (*kelvin(temperature), 1)
+        b.inputs["Emission Strength"].default_value = strength
+        m["wk_hot"] = True                                     # a flame's core is white-hot (asset QA neon_white)
+    bm = bmesh.new()
+    prims.lathe_bm(bm, prof, segments=10)
+    ob = _obj(name, bm, [m], collection)
+    ob.location = Vector(location)
+    ob.visible_shadow = False
+    return ob
 
 
 def dress(room, items, collection=None, prefix=None, log=print):
@@ -673,11 +942,13 @@ def dress(room, items, collection=None, prefix=None, log=print):
     return out
 
 
-def glow(ob, strength=5.0, N=None, expr=None, start=1, own=False):
+def glow(ob, strength=5.0, N=None, expr=None, start=1, own=False, match=None, temperature=2700.0):
     """Light a model's own emissive materials (scanned lamps ship their glass with an emission texture at strength 0):
     every material of `ob` (and its child meshes) whose Emission Color is textured or a set colour gets `strength`,
-    times the loop expression `expr` when given (e.g. loops.flicker). own=True first gives this object its own
-    copies (object-level slots), so one fixture of a shared mesh can flicker alone. Returns the materials lit."""
+    times the loop expression `expr` when given (e.g. loops.flicker). match: also light the materials whose name
+    contains one of these words (a scan's "bulb" or "candle" left with no emission: Chandelier_02's bulbs are
+    plain white), in an emission of `temperature` K. own=True first gives this object its own copies (object-level
+    slots), so one fixture of a shared mesh can flicker alone. Returns the materials lit."""
     from . import loops
     obs = [o for o in [ob] + list(ob.children_recursive) if o.type == "MESH"]
     lit = []
@@ -691,7 +962,8 @@ def glow(ob, strength=5.0, N=None, expr=None, start=1, own=False):
                 continue
             ec = b.inputs["Emission Color"]
             cv = ec.default_value[:3]                         # (Blender's default is white at strength 0: not lit)
-            if not ec.is_linked and (max(cv) < 1e-3 or min(cv) > 0.999):
+            named = bool(match) and any(w.lower() in m.name.lower() for w in match)
+            if not named and not ec.is_linked and (max(cv) < 1e-3 or min(cv) > 0.999):
                 continue
             if own:
                 m = m.copy()
@@ -699,6 +971,10 @@ def glow(ob, strength=5.0, N=None, expr=None, start=1, own=False):
                 slot.link = "OBJECT"
                 slot.material = m
                 b = next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+            if named and not b.inputs["Emission Color"].is_linked:
+                b.inputs["Emission Color"].default_value = (*kelvin(temperature), 1)
+                b.inputs["Base Color"].default_value = (*kelvin(temperature), 1)   # lit glass, not default grey
+                m["wk_hot"] = True                             # a bulb is white-hot (asset QA neon_white)
             b.inputs["Emission Strength"].default_value = strength
             if expr is not None and N:
                 loops.driver(m.node_tree, f'nodes["{b.name}"].inputs["Emission Strength"].default_value', None, N,

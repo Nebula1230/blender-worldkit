@@ -389,13 +389,21 @@ def test_glow_lights_a_models_emissive_glass(tmp_path):
         a.data.materials.append(glass); a.data.materials.append(body)
         lit_a = I.glow(a, 6.0)
         lit_b = I.glow(b, 6.0, N=240, expr=loops.flicker(seed=1), start=0, own=True)
+        c = prims.cube("lamp_c", 0.3)
+        bulb = bpy.data.materials.new("Fixture_bulb"); bulb.use_nodes = True
+        c.data.materials.append(bulb)
+        lit_c = I.glow(c, 4.0, match=("bulb",), temperature=2500)
+        bb = bulb.node_tree.nodes["Principled BSDF"]
         RESULT = {"a": [m.name for m in lit_a], "b_own": lit_b[0] is not glass,
                   "shared_strength": glass.node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value,
                   "b_driven": bool(lit_b[0].node_tree.animation_data and lit_b[0].node_tree.animation_data.drivers),
-                  "slot_link": b.material_slots[0].link}
+                  "slot_link": b.material_slots[0].link,
+                  "bulb": [len(lit_c), bb.inputs["Emission Strength"].default_value,
+                           tuple(bb.inputs["Emission Color"].default_value)[:3] != (1.0, 1.0, 1.0)]}
     """)
     assert res["a"] == ["glass"] and res["shared_strength"] == 6.0          # the body is not lit
     assert res["b_own"] and res["b_driven"] and res["slot_link"] == "OBJECT"
+    assert res["bulb"] == [1, 4.0, True]                                     # a plain bulb lit by name
 
 
 def test_neon_white_out_is_caught(tmp_path):
@@ -481,3 +489,133 @@ def test_build_stamp_lists_what_the_blend_reads_from_disk(tmp_path):
     assert res["external"] == ["/somewhere/tex.jpg"]
     assert res["assets"] == ["a", "b"] and res["built"] == ["a"] and res["only"] == ["a"]
     assert res["engine"]["commit"] and "dirty" in res["engine"] and res["blender"]
+
+
+def test_arch_height_pointed_and_segmental():
+    import importlib.util
+    import math
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "worldkit",
+                            "interiors.py")).read()
+    ns = {"math": math}
+    exec(src[src.index("def arch_height"):src.index("def vault(")], ns)
+    ah, an = ns["arch_height"], ns["_arch_normal"]
+    for half, rise in ((2.2, 2.45), (2.2, 1.2), (0.45, 0.78)):
+        assert abs(ah(0.0, half, rise) - rise) < 1e-9 and ah(half, half, rise) < 1e-9
+        hs = [ah(half * i / 50, half, rise) for i in range(51)]
+        assert all(a >= b - 1e-12 for a, b in zip(hs, hs[1:]))           # falls from the crown to the springing
+        nx, nz = an(half * 0.5, half, rise)
+        assert nz < 0 and nx < 0                                         # into the space under the right half
+    # pointed: a crease at the crown (slopes do not meet flat); segmental: flat at the crown
+    eps = 1e-4
+    assert (ah(0, 2.2, 2.45) - ah(eps, 2.2, 2.45)) / eps > 0.05
+    assert (ah(0, 2.2, 1.2) - ah(eps, 2.2, 1.2)) / eps < 0.01
+
+
+def test_vault_lancet_strip_and_shaft(tmp_path):
+    """interiors.vault (web facing the room, ribs hanging under it), wall_shafts, lancet (frame proud of the wall,
+    glass inside its outline, tracery inside the opening), floor_strip, shaft_light (aimed into the room and down),
+    lookdev.stained_glass (its palette read by the asset QA)."""
+    res = run_blender(tmp_path, """
+        import math
+        from mathutils import Vector
+        from worldkit import interiors as I, lookdev, modeling, neon
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        v = I.vault(room, 3.0, rise=2.45, bay=2.4)
+        web, ribs = v["web"], v["ribs"]
+        bpy.context.view_layer.update()
+        down = 0
+        for f in web.data.polygons:
+            c = web.matrix_world @ f.center
+            s = room._s_of(c)
+            down += f.normal.dot(room.frame(s, 0.0, 3.0)[0] - c) > 0
+        wz = [v_.co.z for v_ in web.data.vertices]
+        rz = [v_.co.z for v_ in ribs.data.vertices]
+        rr = [(Vector((v_.co.x, v_.co.y, 0)).length - 15.3) for v_ in ribs.data.vertices]
+        sh = I.wall_shafts(room, v["bays"], 3.0, radius=0.11)
+        sy = [(Vector((v_.co.x, v_.co.y, 0)).length - 15.3) for v_ in sh.data.vertices]
+        win = I.lancet(room, "+y", 1.0, 1.0, 0.9, 1.9, lights=2, frame=0.14, depth=0.22)
+        def wc(ob):
+            out = []
+            for v_ in ob.data.vertices:
+                p = ob.matrix_world @ v_.co
+                out.append((room._s_of(p), Vector((p.x, p.y, 0)).length - 15.3, p.z))
+            return out
+        st, gl, tr = wc(win["stone"]), wc(win["glass"]), wc(win["tracery"])
+        strip = I.floor_strip(room, 1.1, -5, 5)
+        lz = [v_.co.z for v_ in strip.data.vertices]
+        ly = [Vector((v_.co.x, v_.co.y, 0)).length - 15.3 for v_ in strip.data.vertices]
+        lt = I.shaft_light(room, "+y", 1.0, 2.0, pitch=35.0, skew=20.0)
+        bpy.context.view_layer.update()
+        d = lt.matrix_world.to_quaternion() @ Vector((0, 0, -1))
+        inward = room.frame(1.0, 0.0, 2.0)[0] - room.frame(1.0, 2.2, 2.0)[0]
+        g = lookdev.stained_glass("sg", strength=1.0)
+        g2 = lookdev.stained_glass("sg_hot", strength=9.0)
+        col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
+        for name, m in (("a", g), ("b", g2)):
+            ob = I.lancet(room, "-y", -2.0 if name == "a" else 2.0, 1.0, 0.9, 1.9, glass_mat=m)["glass"]
+            for c in list(ob.users_collection): c.objects.unlink(ob)
+            col.objects.link(ob)
+        washed = sorted(n for n, *_ in modeling.emission_white_out(col))
+        RESULT = {"down": [down, len(web.data.polygons)], "web_z": [min(wz), max(wz)], "rib_z": [min(rz), max(rz)],
+                  "rib_r": [min(rr), max(rr)], "bays": v["bays"], "shaft_y": [min(sy), max(sy)],
+                  "stone": [min(p[1] for p in st), max(p[1] for p in st)],
+                  "glass": [min(p[0] for p in gl), max(p[0] for p in gl), min(p[2] for p in gl), max(p[2] for p in gl),
+                            min(p[1] for p in gl)],
+                  "tracery": [min(p[0] for p in tr), max(p[0] for p in tr), min(p[2] for p in tr), max(p[2] for p in tr)],
+                  "strip": [min(lz), max(lz), min(ly), max(ly)], "light": [d.z, d.dot(inward.normalized())],
+                  "washed": washed}
+    """)
+    assert res["down"][0] == res["down"][1]                             # every web face toward the room
+    assert abs(res["web_z"][0] - 3.0) < 1e-3 and abs(res["web_z"][1] - 5.45) < 1e-3
+    assert res["rib_z"][1] < 5.45 + 0.01 and res["rib_z"][0] > 2.6            # ribs under the web, from the springing
+    assert -2.2 - 0.2 < res["rib_r"][0] and res["rib_r"][1] < 2.2 + 0.2       # inside the walls (a rib's half width)
+    assert len(res["bays"]) == 6
+    assert res["shaft_y"][1] <= 2.2 + 0.11 * 1.6 + 1e-3 and res["shaft_y"][0] >= -2.2 - 0.11 * 1.6 - 1e-3
+    assert 2.2 - 0.22 - 1e-3 < res["stone"][0] and res["stone"][1] <= 2.2 + 0.011    # proud of the +y wall by 0.22
+    g = res["glass"]
+    assert 0.5 < g[0] < 1.0 < g[1] < 1.5 and abs(g[2] - 1.0) < 1e-3 and abs(g[3] - 2.9) < 1e-3 and g[4] < 2.2
+    t = res["tracery"]
+    assert g[0] - 0.03 <= t[0] and t[1] <= g[1] + 0.03 and t[2] >= 1.0 - 1e-3 and t[3] <= 2.9 + 1e-3
+    assert res["strip"][0] == 0.0 and abs(res["strip"][1] - 0.012) < 1e-6 and abs(res["strip"][3] - 0.55) < 1e-3
+    assert res["light"][0] < -0.4 and res["light"][1] > 0.6                  # down, into the room
+    assert any(n.startswith("sg_hot") for n in res["washed"]) and not any(n == "sg" for n in res["washed"])
+
+
+def test_flame_and_waver(tmp_path):
+    res = run_blender(tmp_path, """
+        import math
+        from worldkit import interiors as I, loops
+        f = I.flame("f", (1, 2, 3), height=0.04)
+        bpy.context.view_layer.update()
+        zs = [(f.matrix_world @ v.co).z for v in f.data.vertices]
+        e = loops.waver(seed=4, depth=0.2)
+        vals = [eval(loops.loop_expr(e, 240, 0), {"sin": math.sin, "frame": fr}) for fr in range(241)]
+        from worldkit import modeling
+        col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col); col.objects.link(f)
+        RESULT = {"z": [min(zs), max(zs)], "shadow": f.visible_shadow, "w": [min(vals), max(vals), vals[0] - vals[-1]],
+                  "hot_ok": modeling.emission_white_out(col) == [],
+                  "emit": f.data.materials[0].node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value}
+    """)
+    assert abs(res["z"][0] - 3.0) < 1e-6 and abs(res["z"][1] - 3.04) < 1e-6 and not res["shadow"] and res["emit"] > 0
+    assert res["hot_ok"]                                                  # a flame is white-hot on purpose
+    assert 0.8 - 1e-9 <= res["w"][0] < 0.85 and 0.95 < res["w"][1] <= 1.0 and abs(res["w"][2]) < 1e-9
+
+
+def test_polyhaven_maps_read_aliased_colour_keys(tmp_path):
+    """church_bricks_02 publishes its colour only as "diff_png": maps() found no "Diffuse" and the room got a plain
+    grey wall (2026-12-06). Aliases are read; a set with no colour map raises instead of degrading silently."""
+    res = run_blender(tmp_path, """
+        from worldkit import polyhaven as ph
+        u = lambda n: {"2k": {"jpg": {"url": "https://x/" + n}}}
+        sets = {"a": {"diff_png": u("a_diff.jpg"), "Rough": u("a_rough.jpg"), "nor_gl": u("a_nor.jpg")},
+                "b": {"Rough": u("b_rough.jpg")}}
+        ph.files = lambda aid: sets[aid]
+        ph._fetch = lambda url, dest: dest
+        a = ph.maps("a")
+        try:
+            ph.maps("b"); err = None
+        except KeyError as e:
+            err = str(e)
+        RESULT = {"a": sorted(a), "diff": a["Diffuse"].endswith("a_diff.jpg"), "err": err}
+    """)
+    assert res["a"] == ["Diffuse", "Rough", "nor_gl"] and res["diff"] and "no colour map" in res["err"]

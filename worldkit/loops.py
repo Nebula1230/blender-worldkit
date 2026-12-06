@@ -135,6 +135,17 @@ def flicker(seed=0, depth=0.85, spikes=3, laps=(9, 31), sharp=80):
     return f"(1 - {depth:.3f}*min(1, {' + '.join(terms)}))"
 
 
+def waver(seed=0, depth=0.18, laps=(11, 29)):
+    """Expression of the loop phase p for a living flame (a candle, an oil lamp): between 1 - depth and 1, a soft
+    beat of two integer frequencies (seeded phases, so every flame differs; integer laps: periodic). Multiply a
+    light's energy by it. (flicker is a failing tube's stutter: sharp drops, not this.)"""
+    import random
+    r = random.Random(seed)
+    a, b = laps
+    return (f"(1 - {depth:.4f}*(0.5 + 0.5*sin(p*{int(a)} + {r.uniform(0, 6.283):.3f})"
+            f"*sin(p*{int(b)} + {r.uniform(0, 6.283):.3f})))")
+
+
 def loop_noise(N, start=1, name=None):
     """Shader node group "wk_loop_noise_<N>": inputs Vector, Scale, Detail, Roughness; outputs Fac, Color. Two 4D noise
     fields, W = t and W = t - 1 (t = loop position 0..1), cross-faded by t: equal at both ends of the loop, so the

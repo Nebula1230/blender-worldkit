@@ -315,6 +315,78 @@ def varied(name, rgb, rough=0.6, var=0.3, scale=6.0, detail=6.0, rough_var=0.15,
     return m
 
 
+GLASS_PALETTE = [(0.04, 0.12, 0.75), (0.7, 0.04, 0.06), (0.95, 0.55, 0.06), (0.06, 0.34, 0.09),
+                 (0.85, 0.78, 0.55), (0.35, 0.06, 0.6), (0.05, 0.3, 0.75)]
+
+
+def stained_glass(name, palette=None, cells=9.0, lead=0.03, strength=1.0, seed=0.0, thickness=0.25):
+    """Backlit stained glass: Voronoi panes (`cells` per metre of UV) in the `palette` colours, joined by dark lead
+    cames `lead` wide (UV metres), each pane a little uneven (`thickness`: +-tone, blown glass), emissive at
+    `strength`. Keep strength near 1: brighter colour turns white under AgX (worldkit.neon.saturation; the asset
+    QA neon_white reads the palette from m["wk_emit_palette"]). `seed` shifts the pane layout."""
+    import bpy
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    palette = palette or GLASS_PALETTE
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    N, L = nt.nodes, nt.links
+    b = N["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (0.02, 0.02, 0.025, 1)
+    b.inputs["Roughness"].default_value = 0.25
+    tc = N.new("ShaderNodeTexCoord")
+    mp = N.new("ShaderNodeMapping")
+    mp.inputs["Location"].default_value = (seed * 7.31, seed * 3.17, 0.0)
+    L.new(tc.outputs["UV"], mp.inputs["Vector"])
+    cellv = N.new("ShaderNodeTexVoronoi")
+    cellv.inputs["Scale"].default_value = cells
+    L.new(mp.outputs["Vector"], cellv.inputs["Vector"])
+    edge = N.new("ShaderNodeTexVoronoi")
+    edge.feature = "DISTANCE_TO_EDGE"
+    edge.inputs["Scale"].default_value = cells
+    L.new(mp.outputs["Vector"], edge.inputs["Vector"])
+    sep = N.new("ShaderNodeSeparateColor")
+    L.new(cellv.outputs["Color"], sep.inputs["Color"])
+    ramp = N.new("ShaderNodeValToRGB")
+    ramp.color_ramp.interpolation = "CONSTANT"
+    els = ramp.color_ramp.elements
+    while len(els) < len(palette):
+        els.new(0.5)
+    for i, c in enumerate(palette):
+        els[i].position = i / len(palette)
+        els[i].color = (*c, 1)
+    L.new(sep.outputs[0], ramp.inputs["Fac"])
+    tone = N.new("ShaderNodeMath")                            # each pane's own thickness
+    tone.operation = "MULTIPLY_ADD"
+    tone.inputs[1].default_value = 2 * thickness
+    tone.inputs[2].default_value = 1 - thickness
+    L.new(sep.outputs[1], tone.inputs[0])
+    shade = N.new("ShaderNodeMix")
+    shade.data_type = "RGBA"
+    shade.blend_type = "MULTIPLY"
+    shade.inputs["Factor"].default_value = 1.0
+    L.new(ramp.outputs["Color"], shade.inputs[6])
+    comb = N.new("ShaderNodeCombineColor")
+    for i in range(3):
+        L.new(tone.outputs[0], comb.inputs[i])
+    L.new(comb.outputs[0], shade.inputs[7])
+    came = N.new("ShaderNodeMath")                           # 1 on the lead lines
+    came.operation = "LESS_THAN"
+    came.inputs[1].default_value = lead * cells
+    L.new(edge.outputs["Distance"], came.inputs[0])
+    out = N.new("ShaderNodeMix")
+    out.data_type = "RGBA"
+    L.new(came.outputs[0], out.inputs["Factor"])
+    L.new(shade.outputs[2], out.inputs[6])
+    out.inputs[7].default_value = (0.0, 0.0, 0.0, 1)
+    L.new(out.outputs[2], b.inputs["Emission Color"])
+    b.inputs["Emission Strength"].default_value = strength
+    m["wk_emit_palette"] = [list(c) for c in palette]
+    return m
+
+
 def leather(name, rgb, rough=0.48, var=0.35, grain=700.0, grain_depth=0.25, crease=0.12):
     """Leather (book covers, saddles, chairs): tanned blotches in tone (+-var) over the base colour, a fine pebbled
     grain (Voronoi, `grain` cells per metre) and soft creases as bump, a satin roughness that varies with the

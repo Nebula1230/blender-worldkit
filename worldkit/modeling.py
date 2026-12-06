@@ -757,14 +757,15 @@ def review_void(col, rows=9, cols=16, far=200.0):
 
 def emission_white_out(col, frames=120, pct=0.85, scene=None):
     """[(material, strength, displayed saturation, is_neon)] of coloured emissive materials in `col` (a neon colour, or an
-    unlinked emission colour of input saturation 0.5+, displaying 0.55+ when dim) that the camera sees washed out:
+    unlinked emission colour of input saturation 0.5+, displaying 0.55+ when dim; a stained glass's palette; not a
+    material tagged wk_hot, white-hot on purpose like a flame) that the camera sees washed out:
     displayed saturation under neon.MIN_SAT through the scene's own view transform (neon.saturation, OCIO) at the
     camera strength (neon.strength_path: its value, or its loop driver's `pct` percentile over one period, what
     each pulse shows, not a brief flash). The first neon tunnel passed a strength rule at 2.5..9.5 and rendered
     white (2026-12-06): the measure is the displayed colour, not a number."""
     import re
     from . import loops, neon
-    out, seen = [], set()
+    out, seen, fit_cache = [], set(), {}
     for o in _meshes(col):
         for slot in o.material_slots:
             m = slot.material
@@ -772,13 +773,18 @@ def emission_white_out(col, frames=120, pct=0.85, scene=None):
                 continue
             seen.add(m.name)
             b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
-            if b is None:
+            if b is None or m.get("wk_hot"):                           # white-hot on purpose: a flame, a filament
                 continue
             ec = b.inputs["Emission Color"]
             c = m.get("wk_neon") or (None if ec.is_linked else ec.default_value[:3])
+            core = float(m.get("wk_neon_core", 0.0))
+            pal = [tuple(x) for x in (m.get("wk_emit_palette") or [])]      # a textured emission's colours
+            if pal:                                                    # judged by its palest-turning saturated one
+                cand = [x for x in pal if max(x) > 0 and 1 - min(x) / max(x) >= 0.5
+                        and neon.saturation(x, 0.05, 0.0, scene) >= 0.55]
+                c = min(cand, key=lambda x: fit_cache.setdefault(x, neon.fit_strength(x, scene=scene)), default=None)
             if not c or max(c) <= 0 or 1 - min(c) / max(c) < 0.5:
                 continue
-            core = float(m.get("wk_neon_core", 0.0))
             if neon.saturation(c, 0.05, core, scene) < 0.55:           # pale on purpose: not a neon colour
                 continue
             path = neon.strength_path(m)
