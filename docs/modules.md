@@ -218,8 +218,9 @@ modeling.apply_lod(scene)                                  # render.py runs it o
   surface, missing or placeholder images, texture density (px/m) vs the asset's on-screen size, `mirror_floor`
   (≥ 3 m² of floor under roughness 0.2, read from constants or the roughness map's median: raise it or tag the
   material `wk_glossy`), `review_void` (a review camera whose view is > 10 % nothing: build what lies beyond, or
-  `interiors.vista`), `neon_white` (a saturated emission whose value or pulse (85th percentile over its loop) is
-above `neon.WHITE_OUT`: AgX bleaches it white), `review_stand_in` (> 60 % of a review view is a stand-in: move the camera). Meshes tagged `wk_folded` (paper, sheet metal) keep their creases: no bevel, no razor
+  `interiors.vista`), `neon_white` (a coloured emission whose camera strength, value or pulse (85th percentile over
+its loop), displays under `neon.MIN_SAT` saturation through the scene's own view transform: error for a tagged
+neon, warning for another emission such as a hot lamp), `review_stand_in` (> 60 % of a review view is a stand-in: move the camera). Meshes tagged `wk_folded` (paper, sheet metal) keep their creases: no bevel, no razor
   warning. Verdict ok / warn / fail per asset.
 - **Review:** a set seen from inside brings cameras tagged `wk_review_cam` (rendered 9:16); a library of ≥ 8 pieces
   gets one view per piece (≤ 48); otherwise `job.py --assets` renders 6 views per asset (4 orbits, a high one, a close-up) in a neutral studio on
@@ -300,15 +301,23 @@ closes an end. Books wear `lookdev.leather` covers (tanned blotches, pebbled gra
 
 ```python
 from worldkit import neon
-halo = neon.ring("halo0", radius=1.9, tube=0.045, colour=(1, 0.2, 0.6), mount=0.18)   # tube + U channel + mounts
-neon.pulse(halo.data.materials[0], N, i, base=3, peak=32, laps=8, lag=0.7, flash=(window, 60, 40, 0.9))
-seam = neon.material("seam", (0.25, 0.85, 1.0), strength=1.2)    # any emissive strip (whiter core, dark glass off)
+halo = neon.ring("halo0", radius=1.9, tube=0.045, colour=(1, 0, 0.42), mount=0.18, spill=10)  # tube, sleeve, channel
+neon.pulse(halo.data.materials[0], N, i, base=0.45, peak=0.55, flash=(window, 5, 40, 0.9), of_fit=True)
+seam = neon.material("seam", (0.0, 0.6, 1.0), strength=0.4)     # any emissive strip (whiter core, dark glass off)
+neon.fit_strength((1, 0, 0.42))           # brightest camera strength still reading as the colour (OCIO, scene view)
+neon.saturation((1, 0, 0.42), 2.0)        # displayed saturation at a strength
 ```
 A ring lies in its local YZ plane (place it with `Segment.place`: local X along the corridor); its tube material is
 its own (slot 0) so each ring pulses alone; `pulse_expr` chases along a row (unit i lags i*lag) and adds a fast
 sequential flash while a window is up. `loops.flicker(seed, depth)` is a periodic stutter to multiply a light or
-an emission by. Neon reads as colour only in the dark and under `neon.WHITE_OUT` (12): light a neon room with its
-tubes, not fill lights, and keep its haze thin.
+an emission by.
+
+Colour survives the view transform only at low radiance: under AgX a magenta tube is nearly white by strength 2
+(the loop room's first tunnel, 2026-12-06). So a neon material has two strengths: camera, glossy and transmission
+rays see the DRIVE value (what `pulse` drives; keep it under `fit_strength`, or pulse with `of_fit=True` and
+fractions), every other ray sees it times `spill`, which lights the walls and the haze in the tube's colour. A
+ring wraps its tube in a glow sleeve (faces tagged `neon.SLEEVE`, `glow=` thickness): the pure colour, fading to
+its silhouette, seen by the camera only: the halo a lens gives real neon. Keep the room dark and its haze thin.
 
 ## paper: printed paper and an origami crane
 

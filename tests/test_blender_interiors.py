@@ -399,17 +399,66 @@ def test_glow_lights_a_models_emissive_glass(tmp_path):
 
 
 def test_neon_white_out_is_caught(tmp_path):
-    """Saturated emission above neon.WHITE_OUT turns white under AgX (the first neon tunnel: strength 32 pulses,
-    white rings, 2026-12-06): the asset QA reads the value or the loop driver's steady glow over one period."""
+    """A coloured tube the view transform turns white is caught by its displayed saturation (OCIO, the scene's own
+    view), not by a strength number: the first neon tunnel passed a "strength under 12" rule at 2.5..9.5 and
+    rendered white rings (2026-12-06). The QA reads the camera strength (value or the loop driver's steady glow);
+    a tagged neon is an error, another coloured emission (a hot lamp) a warning; pale colours are left alone."""
     res = run_blender(tmp_path, """
         from worldkit import modeling, neon, prims
         col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
-        out = {}
-        for name, colour, kw in (("hot", (1, 0.2, 0.6), dict(base=4, peak=30)), ("ok", (1, 0.2, 0.6), {}),
+        for name, colour, kw in (("hot", (1, 0.02, 0.45), dict(base=2.5, peak=7)), ("ok", (1, 0.02, 0.45), {}),
                                  ("white", (1, 1, 1), dict(base=20, peak=30)),
-                                 ("flash", (0.1, 0.5, 1), dict(flash=("max(0, cos(p))**40", 40, 40, 0.9)))):
+                                 ("flash", (0.0, 0.6, 1), dict(flash=("max(0, cos(p))**40", 40, 40, 0.9)))):
             ob = neon.ring(name, 1.0, 0.03, colour, collection=col)
             neon.pulse(ob.data.materials[0], 240, 0, start=0, **kw)
-        RESULT = sorted(n for n, _s, _c in modeling.emission_white_out(col))
+        lamp = prims.cube("lamp", 0.2); col.objects.link(lamp)
+        for c in list(lamp.users_collection):
+            if c is not col: c.objects.unlink(lamp)
+        m = bpy.data.materials.new("amber"); m.use_nodes = True
+        b = m.node_tree.nodes["Principled BSDF"]
+        b.inputs["Emission Color"].default_value = (1, 0.35, 0.05, 1); b.inputs["Emission Strength"].default_value = 30
+        lamp.data.materials.append(m)
+        RESULT = sorted((n, neon_) for n, _s, _c, neon_ in modeling.emission_white_out(col))
     """)
-    assert res == ["hot_tube"], res
+    assert res == [["amber", False], ["hot_tube", True]], res
+
+
+def test_neon_camera_strength_and_spill(tmp_path):
+    """The camera sees a neon tube at its driven strength (saturated), every other ray at strength * spill (the
+    light it throws); a ring wraps its tube in a glow sleeve (SLEEVE faces, same material and drive);
+    fit_strength finds the brightest camera strength still reading as the colour."""
+    res = run_blender(tmp_path, """
+        from worldkit import neon
+        m = neon.material("t", (1, 0.02, 0.45), strength=0.5, spill=9.0)
+        nt = m.node_tree
+        st = nt.nodes["Principled BSDF"].inputs["Emission Strength"].links[0].from_node
+        gain = [l.from_node for l in st.inputs[1].links][0]
+        drive = [l.from_node for l in st.inputs[0].links][0]
+        neon.pulse(m, 240, 0, start=0)
+        fs = neon.fit_strength((1, 0.02, 0.45))
+        fc_ = neon.fit_strength((1, 0.02, 0.45), core=0.08)
+        m2 = neon.material("t2", (1, 0.02, 0.45))
+        e2 = neon.pulse(m2, 240, 0, base=0.5, peak=0.5, start=0, of_fit=True)
+        r = neon.ring("halo", 1.0, 0.04, (0, 0.6, 1))
+        tags = [d.value for d in r.data.attributes[neon.SLEEVE].data]
+        rn = neon.ring("bare", 1.0, 0.04, (0, 0.6, 1), glow=0)
+        out = nt.nodes["Material Output"].inputs["Surface"].links[0].from_node
+        RESULT = {"of_fit": [e2, round(0.5 * fc_, 3)], "sleeve": [tags.count(0.0), tags.count(1.0), len(tags)], "bare": len(rn.data.polygons),
+                  "out_fac": out.inputs[0].links[0].from_node.type,
+                  "sleeve_r": max(v.co.x for v in r.data.vertices),"drive": drive.name, "unseen": gain.inputs[2].default_value, "seen": gain.inputs[3].default_value,
+                  "factor_from": gain.inputs["Factor"].links[0].from_node.type,
+                  "driven": nt.animation_data.drivers[0].data_path,
+                  "fit": fs, "sat_fit": neon.saturation((1, 0.02, 0.45), fs),
+                  "sat_hot": neon.saturation((1, 0.02, 0.45), 2 * fs), "sat_dim": neon.saturation((1, 0.02, 0.45), 0.3),
+                  "white_display": neon.display((1, 1, 1))}
+    """)
+    assert res["of_fit"][0].startswith(f"{res['of_fit'][1]:.3f} + {res['of_fit'][1]:.3f}*")     # scaled to fit
+    tube_faces = 96 * 12
+    assert res["sleeve"][1] == tube_faces and res["sleeve"][0] == res["sleeve"][2] - tube_faces    # tube + sleeve
+    assert res["bare"] == res["sleeve"][2] - tube_faces and res["out_fac"] == "ATTRIBUTE"
+    assert abs(res["sleeve_r"] - 0.04 * 1.8) < 1e-4
+    assert res["drive"] == "neon_drive" and res["unseen"] == 9.0 and res["seen"] == 1.0
+    assert res["factor_from"] == "MATH" and res["driven"] == 'nodes["neon_drive"].outputs[0].default_value'
+    assert 0.3 < res["fit"] < 3.0 and abs(res["sat_fit"] - 0.4) < 0.01
+    assert res["sat_hot"] < 0.4 < res["sat_dim"]
+    assert all(abs(x - res["white_display"][0]) < 1e-3 for x in res["white_display"])

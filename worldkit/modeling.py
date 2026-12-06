@@ -755,10 +755,13 @@ def review_void(col, rows=9, cols=16, far=200.0):
     return out
 
 
-def emission_white_out(col, frames=120, pct=0.85):
-    """[(material, strength, saturation)] of saturated emissive materials in `col` whose emission strength (its
-    value, or its loop driver's `pct` percentile over one period: what each pulse shows, not a brief flash) is
-    above neon.WHITE_OUT."""
+def emission_white_out(col, frames=120, pct=0.85, scene=None):
+    """[(material, strength, displayed saturation, is_neon)] of coloured emissive materials in `col` (a neon colour, or an
+    unlinked emission colour of input saturation 0.5+, displaying 0.55+ when dim) that the camera sees washed out:
+    displayed saturation under neon.MIN_SAT through the scene's own view transform (neon.saturation, OCIO) at the
+    camera strength (neon.strength_path: its value, or its loop driver's `pct` percentile over one period, what
+    each pulse shows, not a brief flash). The first neon tunnel passed a strength rule at 2.5..9.5 and rendered
+    white (2026-12-06): the measure is the displayed colour, not a number."""
     import re
     from . import loops, neon
     out, seen = [], set()
@@ -775,17 +778,29 @@ def emission_white_out(col, frames=120, pct=0.85):
             c = m.get("wk_neon") or (None if ec.is_linked else ec.default_value[:3])
             if not c or max(c) <= 0 or 1 - min(c) / max(c) < 0.5:
                 continue
-            strength = b.inputs["Emission Strength"].default_value
+            core = float(m.get("wk_neon_core", 0.0))
+            if neon.saturation(c, 0.05, core, scene) < 0.55:           # pale on purpose: not a neon colour
+                continue
+            path = neon.strength_path(m)
+            drv = m.node_tree.nodes.get(neon.DRIVE)
+            if drv is not None:
+                strength = drv.outputs[0].default_value
+            else:
+                st = b.inputs["Emission Strength"]
+                if st.is_linked:
+                    continue
+                strength = st.default_value
             ad = m.node_tree.animation_data
-            fc = next((d for d in (ad.drivers if ad else []) if "Emission Strength" in d.data_path), None)
+            fc = next((d for d in (ad.drivers if ad else []) if d.data_path == path), None)
             per = re.search(r"\(frame-(-?\d+)\)/(\d+)\)", fc.driver.expression) if fc is not None else None
             if per:                                                    # a loop driver: one period, sampled
                 start, N = int(per.group(1)), int(per.group(2))
                 vals = [v for i in range(frames) if (v := loops._driver_value(fc, start + i * N / frames)) is not None]
                 if vals:
                     strength = sorted(vals)[min(len(vals) - 1, int(pct * len(vals)))]
-            if strength > neon.WHITE_OUT:
-                out.append((m.name, strength, 1 - min(c) / max(c)))
+            sat = neon.saturation(c, strength, core, scene)
+            if strength > 0 and sat < neon.MIN_SAT:
+                out.append((m.name, strength, sat, bool(m.get("wk_neon"))))
     return out
 
 
@@ -914,9 +929,11 @@ def qa(col, entry):
         if sh["stand_in"] > 0.6:
             add("review_stand_in", cam, f"{sh['stand_in']:.0%} of the view is a stand-in, not the set",
                 "move or turn the review camera toward the set", "error")
-    for name, strength, sat in emission_white_out(col):
-        add("neon_white", name, f"a saturated emission ({sat:.0%}) at strength {strength:.1f}",
-            "AgX bleaches it white: keep it under worldkit.neon.WHITE_OUT (a flash may go white on purpose)", "warn")
+    for name, strength, sat, is_neon in emission_white_out(col):
+        add("neon_white", name, f"a coloured emission displays at {sat:.0%} saturation (strength {strength:.2f})",
+            "the view transform turns it white: lower its camera strength under neon.fit_strength(colour) and light "
+            "the room with spill (a flash may go white on purpose; a hot lamp may be white)",
+            "error" if is_neon else "warn")
     for name, a, r in floor_gloss(col):
         add("mirror_floor", name, f"{a} m2 of floor at roughness {r}",
             "it mirrors every light like glass: raise its roughness (polyhaven rough_add) or tag the material "
