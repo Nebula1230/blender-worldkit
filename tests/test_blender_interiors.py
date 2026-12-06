@@ -709,3 +709,93 @@ def test_hang_by_measured_bottom(tmp_path):
     for lo, hi, top, c0, c1 in res:
         assert abs(lo - 3.5) < 1e-5 and abs(hi - 4.3) < 1e-5 and abs(top - 4.3) < 1e-5
         assert abs(c0 - 4.3) < 1e-4 and abs(c1 - 5.3) < 1e-4
+
+
+def test_candle_on_measured_top(tmp_path):
+    """interiors.candle: the flame on the measured top (origin in the middle here), the light in the flame, both
+    following the candlestick; with N, a periodic flicker driver."""
+    res = run_blender(tmp_path, """
+        from mathutils import Vector
+        from worldkit import interiors as I, prims
+        st = prims.cylinder("stick", (0, 0, 1.0), (0, 0, 1.3), 0.02)        # its origin at the middle
+        c = I.candle(st, energy=5.0, N=240, start=1, seed=2)
+        bpy.context.view_layer.update()
+        fz = [(c["flame"].matrix_world @ v.co).z for v in c["flame"].data.vertices]
+        lz = c["light"].matrix_world.translation.z
+        st.location.x += 1.0
+        bpy.context.view_layer.update()
+        moved = [c["flame"].matrix_world.translation.x, c["light"].matrix_world.translation.x]
+        fc = c["light"].data.animation_data.drivers[0].driver.expression
+        RESULT = {"top": list(c["top"]), "flame": [min(fz), max(fz)], "light": lz, "moved": moved, "drv": fc}
+    """)
+    assert abs(res["top"][2] - 1.3) < 1e-5 and abs(res["top"][0]) < 1e-5
+    assert abs(res["flame"][0] - 1.304) < 1e-4 and 1.3 < res["light"] < 1.33
+    assert res["moved"][1] > 0.9 and "frame" in res["drv"]
+
+
+def test_hang_sway_pivots(tmp_path):
+    """hang(sway=): a pendulum swings about its ceiling anchor (chain and fixture together), a bell about its own
+    top; the gate expression silences the swing; the motion is periodic."""
+    res = run_blender(tmp_path, """
+        import bmesh
+        from mathutils import Vector
+        from worldkit import interiors as I
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        def fixture(nm):
+            bm = bmesh.new(); bmesh.ops.create_cube(bm, size=0.6)
+            me = bpy.data.meshes.new(nm); bm.to_mesh(me)
+            ob = bpy.data.objects.new(nm, me); bpy.context.scene.collection.objects.link(ob)
+            return ob
+        sc = bpy.context.scene
+        a, b, g = fixture("chand"), fixture("bell"), fixture("still")
+        ha = I.hang(room, a, 0.0, 0.0, 3.0, ceiling=5.3, sway=(0.1, 3), N=240, start=1)
+        hb = I.hang(room, b, 2.0, 0.0, 3.6, ceiling=5.3, sway=(0.3, 3), pivot="top", N=240, start=1)
+        hg = I.hang(room, g, -2.0, 0.0, 3.0, ceiling=5.3, sway=(0.3, 3), N=240, start=1, gate="0")
+        def pts(f):
+            sc.frame_set(f)
+            dg = bpy.context.evaluated_depsgraph_get()
+            def lohi(o):                                   # fixed local points: bottom and top centres
+                h = max(c[2] for c in o.bound_box)
+                mw = o.evaluated_get(dg).matrix_world
+                return mw @ Vector((0, 0, -h)), mw @ Vector((0, 0, h))
+            return {"a": lohi(a), "chain": lohi(ha["chain"]), "b": lohi(b), "g": lohi(g)}
+        f0, fq, fN = pts(1), pts(21), pts(241)
+        d = lambda x, y: (x - y).length
+        RESULT = {"piv_z": [ha["pivot"].location.z, hb["pivot"].location.z],
+                  "a_moves": d(fq["a"][0], f0["a"][0]), "chain_top": d(fq["chain"][1], f0["chain"][1]),
+                  "chain_bottom": d(fq["chain"][0], f0["chain"][0]),
+                  "b_top": d(fq["b"][1], f0["b"][1]), "b_bottom": d(fq["b"][0], f0["b"][0]),
+                  "still": d(fq["g"][0], f0["g"][0]), "loop": max(d(fN[k][0], f0[k][0]) for k in f0)}
+    """)
+    assert abs(res["piv_z"][0] - 5.3) < 1e-5 and abs(res["piv_z"][1] - 4.2) < 1e-5
+    assert res["a_moves"] > 0.1 and res["chain_bottom"] > 0.1 and res["chain_top"] < 1e-4
+    assert res["b_bottom"] > 0.1 and res["b_top"] < 1e-4 and res["still"] < 1e-6 and res["loop"] < 1e-4
+
+
+def test_cloud_drift_and_review_cameras(tmp_path):
+    res = run_blender(tmp_path, """
+        import math
+        from mathutils import Vector
+        from worldkit import interiors as I, loops
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        lt = I.shaft_light(room, "+y", 0.0, 2.0, energy=700)
+        I.cloud_drift(lt, 240, seed=1, swell="1.5", start=1)
+        sc = bpy.context.scene
+        def ev(f):
+            sc.frame_set(f)
+            return lt.data.energy, lt.rotation_euler.z
+        e = [ev(f) for f in range(1, 242, 12)]
+        cams = I.review_cameras(room)
+        bpy.context.view_layer.update()
+        looks = []
+        for cam, (s, look) in zip(cams, ((-5.0, 1), (0.0, 1), (4.5, -1))):
+            fwd = cam.matrix_world.to_quaternion() @ Vector((0, 0, -1))
+            ahead = (room.frame(s + 0.5 * look, 0, 1.6)[0] - room.frame(s, 0, 1.6)[0]).normalized()
+            looks.append([fwd.dot(ahead), cam.matrix_world.translation.z, bool(cam.get("wk_review_cam"))])
+        RESULT = {"e": [min(x for x, _ in e), max(x for x, _ in e)], "loop": [e[0][0] - e[-1][0], e[0][1] - e[-1][1]],
+                  "z": [min(z for _, z in e), max(z for _, z in e)], "cams": looks, "names": [c.name for c in cams]}
+    """)
+    assert 700 * 1.5 * 0.75 - 1 <= res["e"][0] < res["e"][1] <= 700 * 1.5 + 1
+    assert abs(res["loop"][0]) < 1e-3 and abs(res["loop"][1]) < 1e-6 and res["z"][1] - res["z"][0] > 0.04
+    assert all(d > 0.99 and abs(z - 1.6) < 1e-6 and tag for d, z, tag in res["cams"])
+    assert res["names"] == ["r_review0", "r_review1", "r_review2"]

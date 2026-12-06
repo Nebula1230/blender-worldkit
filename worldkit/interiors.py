@@ -868,9 +868,11 @@ def shaft_light(room, side, s, z, energy=400.0, colour=(1.0, 0.86, 0.66), pitch=
 
 
 # ------------------------------------------------------------------ light
-def practical(ob, energy=60.0, temperature=2700.0, radius=0.06, part=None, offset=(0.0, 0.0, 0.0), name=None):
+def practical(ob, energy=60.0, temperature=2700.0, radius=0.06, part=None, offset=(0.0, 0.0, 0.0), name=None,
+              N=None, start=1, seed=0, depth=0.18):
     """A point light inside a practical (a lamp, a chandelier, a candle): at the centre of `ob`'s bounds (or of its
-    child / its mesh part named like `part`), parented so it follows the object. Returns the light object."""
+    child / its mesh part named like `part`), parented so it follows the object; with the loop length `N`, a flame's
+    soft flicker (loops.waver: `depth`, `seed`), periodic. Returns the light object."""
     target = ob
     if part:
         target = next((c for c in [ob] + list(ob.children_recursive) if part in c.name), ob)
@@ -884,14 +886,22 @@ def practical(ob, energy=60.0, temperature=2700.0, radius=0.06, part=None, offse
     lo.location = centre
     lo.parent = ob
     lo.matrix_parent_inverse = ob.matrix_world.inverted()
+    if N is not None:
+        from . import loops
+        loops.driver(ld, "energy", None, N, f"{energy:.3f}*{loops.waver(seed=seed, depth=depth)}", start=start)
     return lo
 
 
-def hang(room, ob, s, y, bottom, ceiling=None, chain_mat=None, radius=0.012, yaw=0.0, collection=None, name=None):
+def hang(room, ob, s, y, bottom, ceiling=None, chain_mat=None, radius=0.012, yaw=0.0, collection=None, name=None,
+         sway=None, pivot="ceiling", N=None, start=1, gate=None, phase=0.0):
     """Hang a fixture (a chandelier, a lantern) at corridor (s, y) with its lowest point at `bottom` m, whatever
     its origin: scans differ (lantern_chandelier_01's origin is its top, Chandelier_02's its bottom; the first
     cathedral hung the second a whole height too high, into the vault, 2026-12-06). With `ceiling`, a chain of
-    `radius` from its measured top up to that height. Returns {"top": z of its top, "chain": object or None}."""
+    `radius` from its measured top up to that height. `sway` = (radians, laps per loop of `N` frames): it swings
+    across the corridor about `pivot`, "ceiling" (a pendulum on its chain: chandelier, lantern) or "top" (on a
+    headstock: a bell), times the driver expression `gate` if given (e.g. loops.window: only at a room's peak);
+    the fixture and its chain hang from a pivot empty, never from the scan's own origin (top or bottom by scan).
+    Returns {"top": z of its top, "chain": object or None, "pivot": empty or None}."""
     room.place(ob, s, y, bottom, yaw=yaw)
     bpy.context.view_layer.update()
     parts = [o for o in [ob] + list(ob.children_recursive) if o.type == "MESH" and o.data is not None]
@@ -905,7 +915,104 @@ def hang(room, ob, s, y, bottom, ceiling=None, chain_mat=None, radius=0.012, yaw
         p, _ = room.frame(s, y, top)
         chain = prims.cylinder(name or f"{ob.name}_chain", p, (p.x, p.y, ceiling), radius, chain_mat,
                                collection=collection)
-    return {"top": top, "chain": chain}
+    piv = None
+    if sway:
+        if N is None:
+            raise ValueError(f"hang {ob.name}: a sway needs the loop length N")
+        if pivot not in ("ceiling", "top"):
+            raise ValueError(f"hang {ob.name}: pivot is 'ceiling' or 'top', not {pivot!r}")
+        if pivot == "ceiling" and ceiling is None:
+            raise ValueError(f"hang {ob.name}: a pendulum needs the ceiling it hangs from")
+        from . import loops
+        pz = ceiling if pivot == "ceiling" else top
+        pp, base = room.frame(s, y, pz)
+        piv = bpy.data.objects.new(f"{ob.name}_pivot", None)
+        (collection or (ob.users_collection[0] if ob.users_collection else bpy.context.collection)).objects.link(piv)
+        piv.location, piv.rotation_euler = pp, (0.0, 0.0, base)       # local x = +s: the swing is across the corridor
+        bpy.context.view_layer.update()
+        for o in (ob, chain if pivot == "ceiling" else None):
+            if o is not None:
+                mw = o.matrix_world.copy()
+                o.parent = piv
+                o.matrix_world = mw
+        amp, laps = sway
+        expr = f"{amp:.4f}*sin(p*{laps} + {phase:.3f})" + (f"*{gate}" if gate else "")
+        loops.driver(piv, "rotation_euler", 0, N, expr, start=start)
+    return {"top": top, "chain": chain, "pivot": piv}
+
+
+def top_of(ob):
+    """World centre of the top face of `ob`'s highest mesh part's bounds (a candle's wick, a post's cap): measured,
+    whatever the scan's origin."""
+    bpy.context.view_layer.update()
+    parts = [o for o in [ob] + list(ob.children_recursive) if o.type == "MESH" and o.data is not None]
+    if not parts:
+        raise ValueError(f"top_of {ob.name}: no mesh")
+    best = max(parts, key=lambda o: max((o.matrix_world @ Vector(c)).z for c in o.bound_box))
+    cs = [best.matrix_world @ Vector(c) for c in best.bound_box]
+    zt = max(c.z for c in cs)
+    top = [c for c in cs if c.z > zt - 1e-6] or cs
+    return Vector((sum(c.x for c in top) / len(top), sum(c.y for c in top) / len(top), zt))
+
+
+def candle(ob, energy=5.0, temperature=1850.0, N=None, start=1, seed=0, depth=0.18, flame_on=True,
+           flame_height=0.035, radius=0.02, collection=None, name=None):
+    """Light a candle (a candlestick, a holder with its candles): a flame on its measured top (top_of), a warm point
+    light in the flame, both following the object; with the loop length `N`, the light's soft flicker
+    (loops.waver, periodic). `flame_on=False` lights a holder whose scan has its own flames. Returns
+    {"flame": object or None, "light": light object, "top": Vector}."""
+    nm = name or ob.name
+    tip = top_of(ob)
+    f = None
+    if flame_on:
+        f = flame(f"{nm}_flame", tip + Vector((0, 0, 0.004)), height=flame_height, temperature=temperature,
+                  collection=collection)
+        bpy.context.view_layer.update()
+        mw = f.matrix_world.copy()
+        f.parent = ob
+        f.matrix_world = mw
+    lo = practical(ob, energy=energy, temperature=temperature, radius=radius, name=f"{nm}_light", N=N, start=start,
+                   seed=seed, depth=depth)
+    bpy.context.view_layer.update()
+    mw = lo.matrix_world.copy()
+    mw.translation = tip + Vector((0, 0, flame_height * 0.6))
+    lo.matrix_world = mw
+    return {"flame": f, "light": lo, "top": tip}
+
+
+def cloud_drift(light, N, laps=(3, 5), depth=0.25, sweep=0.04, seed=0.0, swell=None, start=1):
+    """Clouds passing a sun beam (shaft_light): its energy dims by up to `depth` as two slow waves (`laps` per loop)
+    cross, and it turns `sweep` radians about the vertical, both periodic in `N` frames; `swell` is a driver
+    expression it is multiplied by (e.g. "(1 + 0.6*" + loops.window(...) + ")": brighter at a room's peak).
+    `seed` sets each window's phase. Returns the light."""
+    from . import loops
+    a, b = laps
+    e0, z0 = light.data.energy, light.rotation_euler.z
+    expr = (f"{e0:.1f}*(1 - {depth:.2f}*(0.5 + 0.5*sin(p*{a} + {seed * 1.3:.2f})*sin(p*{b} + {seed * 0.7:.2f})))"
+            + (f"*{swell}" if swell else ""))
+    loops.driver(light.data, "energy", None, N, expr, start=start)
+    loops.driver(light, "rotation_euler", 2, N, f"{z0:.5f} + {sweep:.3f}*sin(p*{a} + {seed:.2f})", start=start)
+    return light
+
+
+def review_cameras(room, stations=((-5.0, 1), (0.0, 1), (4.5, -1)), height=1.6, lens=24.0, collection=None,
+                   name=None):
+    """Cameras for an asset review of a room seen from inside (tagged wk_review_cam, rendered 9:16): one per
+    (s, look) station on the corridor's centre line at `height`, looking along +s (look 1) or back (-1), as a
+    camera travelling through it sees the room. Returns the cameras."""
+    out = []
+    nm = name or f"{room.name}_review"
+    for i, (s, look) in enumerate(stations):
+        cam = bpy.data.objects.new(f"{nm}{i}", bpy.data.cameras.new(f"{nm}{i}"))
+        (collection or bpy.context.collection).objects.link(cam)
+        cam.data.lens, cam.data.sensor_fit, cam.data.sensor_height = lens, "VERTICAL", 24.0
+        p, _ = room.frame(s, 0.0, height)
+        q, _ = room.frame(s + 3.0 * look, 0.0, height)
+        cam.location = p
+        cam.rotation_euler = (q - p).to_track_quat("-Z", "Y").to_euler()
+        cam["wk_review_cam"] = True
+        out.append(cam)
+    return out
 
 
 def mote_material(name="wk_mote", colour=(0.95, 0.9, 0.8)):

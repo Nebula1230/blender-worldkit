@@ -318,7 +318,15 @@ I.shaft_light(room, "+y", 0.0, 2.1, energy=700, pitch=40, skew=22)           # t
 I.floor_strip(room, 1.05, -5.9, 5.9, mat=carpet)                              # an aisle runner
 I.flame("flame", (x, y, z)); loops.waver(seed)                                # a candle flame; its light's soft beat
 I.glow(chandelier, 1.5, match=("bulb",), temperature=2500)                    # light a scan's plain bulbs by name
-I.hang(room, chandelier, s=0.0, y=0.0, bottom=3.55, ceiling=5.3, chain_mat=iron) # by its measured bottom + a chain
+I.hang(room, chandelier, s=0.0, y=0.0, bottom=3.0, ceiling=5.3, chain_mat=iron,
+       sway=(0.012, 9), N=N, start=START)                                     # by its measured bottom, a chain, a pendulum
+I.hang(room, bell, -3.25, 0.0, 3.6, ceiling=5.3, sway=(0.32, 42), pivot="top",
+       gate=loops.window(c, w), N=N, start=START)                             # a bell on its headstock, rung at the peak
+I.candle(candlestick, energy=5, N=N, start=START, seed=j)                     # flame on its measured top, flickering light
+I.practical(lantern, 14, 2100, N=N, start=START, seed=j, depth=0.12)          # any practical can flicker (loops.waver)
+I.cloud_drift(sun_light, N, laps=(3, 5), depth=0.25, sweep=0.04, seed=i,
+              swell="(1 + 0.6*" + loops.window(c, w) + ")")                   # clouds passing a shaft_light
+I.review_cameras(room, collection=col)                                        # entry, centre, exit looking back (9:16)
 I.dust_motes(room, N, count=2500, z0=0.3, z1=4.8, start=START, clear=(0, 1.6, 1.0))  # lit, periodic, none by the lens
 ```
 `arch_height(x, half, rise)` is two-centred pointed when the rise reaches half the span, segmental when lower.
@@ -327,7 +335,8 @@ web's normals). A lancet cuts no hole: its glass is lit and `shaft_light` throws
 panes are 2D Voronoi cells of an AgX-safe palette (`GLASS_PALETTE`) joined by lead cames `lead` m wide (8 mm);
 the asset QA checks its palette (`m["wk_emit_palette"]`) and its share of lead (`lookdev.came_cover`, stored in
 `m["wk_came_cover"]`: `glass_lead` above 30 %). `hang` measures the fixture (scans put their origin at the top or
-the bottom). `dust_motes` are never emissive (diffuse + translucent): they show only where a beam catches them, and
+the bottom) and swings it from a pivot empty at its chain's anchor or its own top, never from the scan's origin;
+`candle` reads the wick from `top_of` (the top face of the highest mesh part). `dust_motes` are never emissive (diffuse + translucent): they show only where a beam catches them, and
 stay inside their bounds wherever they drift; `clear` keeps a tube along the camera's path free (a speck by the
 lens renders as a faceted ball). Materials tagged `wk_hot` (flames, bulbs lit by `glow(match=)`) may go white.
 `polyhaven.maps` reads a map under any of `MAP_KEYS` (church_bricks_02 has its colour only as `diff_png`) and raises
