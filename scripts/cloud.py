@@ -498,11 +498,11 @@ def prebuilt_plan(m, out_dir, engine, project, job_args):
     return [*os.path.normpath(rel).split(os.sep), "assets"], files
 
 
-def upload_prebuilt(st, run, m, out_dir, engine, project, job_args, dry=False):
-    """Put the laptop build where the machine's job.py --assets --prebuilt finds it (runs/<run>/out/<out>/assets,
-    pulled before the job starts). Uploaded before anything is rented: the machine only renders. Returns the
-    stamp."""
-    parts, files = prebuilt_plan(m, os.path.abspath(out_dir), engine, project, job_args)
+def upload_prebuilt(st, run, plan, out_dir, dry=False):
+    """Put the laptop build (`plan`: prebuilt_plan) where the machine's job.py --assets --prebuilt finds it
+    (runs/<run>/out/<out>/assets, pulled before the job starts). Uploaded before anything is rented: the machine
+    only renders. Returns the stamp."""
+    parts, files = plan
     mb = sum(os.path.getsize(f) for f in files) / 1e6
     print(f"== prebuilt: {out_dir} ({mb:.0f} MB) -> runs/{run}/out/{'/'.join(parts)}" + (" (dry run)" if dry else ""))
     if not dry:
@@ -946,6 +946,8 @@ def cmd_launch(a):
             "assets" if a.assets else "preview"
         if a.prebuilt and mode != "assets":
             die("--prebuilt reviews a laptop build: only with --assets")
+        pre = prebuilt_plan(m, os.path.abspath(a.prebuilt), eng["commit"], proj["commit"], a.job_args) \
+            if a.prebuilt else None                         # refused before anything is uploaded or rented
         run = run_id(m["name"], mode)
         job_args = MODES[mode] + ["--pack"] + a.job_args + skip_tasks(m, job_path, a.job_args)
         a.target = a.target or default_target(m, mode, a.job_args)
@@ -993,8 +995,7 @@ def cmd_launch(a):
         if a.prebuilt:
             job_args.append("--prebuilt")
             spec["job_args"] = job_args
-            spec["prebuilt"] = upload_prebuilt(st, run, m, a.prebuilt, eng["commit"], proj["commit"], a.job_args,
-                                               a.dry_run)
+            spec["prebuilt"] = upload_prebuilt(st, run, pre, a.prebuilt, a.dry_run)
         if a.seed:
             spec["seeds"] = seed_outputs(st, run, a.seed, a.dry_run)
         if not a.dry_run:
