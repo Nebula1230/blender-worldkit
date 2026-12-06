@@ -650,11 +650,12 @@ def test_dust_motes_lit_periodic_and_speck_qa(tmp_path):
     drifting on closed paths (the same at frame start and start + N), inside the room; the asset QA flags a glowing
     speck, instanced from outside the set too."""
     res = run_blender(tmp_path, """
+        import math
         from mathutils import Vector
         from worldkit import interiors as I, modeling
         room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
         col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
-        h = I.dust_motes(room, 240, count=300, start=1, seed=3, collection=col)
+        h = I.dust_motes(room, 240, count=300, start=1, seed=3, clear=(0.0, 1.6, 0.8), collection=col)
         def pts(f):
             bpy.context.scene.frame_set(f)
             dg = bpy.context.evaluated_depsgraph_get()
@@ -666,6 +667,7 @@ def test_dust_motes_lit_periodic_and_speck_qa(tmp_path):
         moved = max((Vector(x) - Vector(y)).length for x, y in zip(a, c))
         ys = [Vector((p[0], p[1], 0)).length - 15.3 for p in every]
         zs = [p[2] for p in every]
+        lens = min(math.hypot(y_, p[2] - 1.6) for y_, p in zip(ys, every))
         clean = modeling.emissive_specks(col)
         rows = [r["kind"] for r in modeling.qa(col, {})["rows"] if "speck" in r["object"]]
         glow = bpy.data.materials.new("glow_speck"); glow.use_nodes = True
@@ -675,10 +677,11 @@ def test_dust_motes_lit_periodic_and_speck_qa(tmp_path):
         speck = h.modifiers[0].node_group.nodes["Object Info"].inputs["Object"].default_value
         col.objects.unlink(speck)                            # a prototype kept outside the set is still checked
         bpy.context.scene.collection.objects.link(speck)
-        RESULT = {"n": len(a), "loop": loop, "moved": moved, "y": [min(ys), max(ys)], "z": [min(zs), max(zs)],
+        RESULT = {"n": len(a), "loop": loop, "moved": moved, "y": [min(ys), max(ys)], "z": [min(zs), max(zs)], "lens": lens,
                   "clean": clean, "rows": rows, "flagged": modeling.emissive_specks(col)}
     """)
     assert res["n"] == 300 and res["loop"] < 1e-4 and res["moved"] > 0.1
+    assert res["lens"] >= 0.8                                              # the camera's tube stays clear
     assert -1.9 <= res["y"][0] and res["y"][1] <= 1.9 and 0.3 <= res["z"][0] and res["z"][1] <= 5.0   # all loop long
     assert res["clean"] == [] and res["rows"] == [] and res["flagged"] == [["dust_speck", "glow_speck"]]
 

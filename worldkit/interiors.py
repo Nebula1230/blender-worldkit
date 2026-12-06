@@ -928,12 +928,14 @@ def mote_material(name="wk_mote", colour=(0.95, 0.9, 0.8)):
 
 
 def dust_motes(room, N, count=2500, s0=None, s1=None, z0=0.3, z1=None, margin=0.3, radius=0.0025, drift=0.35,
-               start=1, seed=0, colour=(0.95, 0.9, 0.8), collection=None, name="dust"):
+               start=1, seed=0, colour=(0.95, 0.9, 0.8), clear=None, collection=None, name="dust"):
     """Dust hanging in a room: `count` specks `radius` m that stay inside s0..s1, z0..z1 and `margin` from the walls
     while each drifts up to `drift` m on its own closed path, periodic in `N` frames from `start` (Geometry Nodes on a point
     cloud, one instanced speck). Lit, never emissive (mote_material): a mote shows only where a beam or a lamp
     catches it. Glowing motes read as snow or stars in the dark (the first cathedral review, 2026-12-06; the
-    asset QA emissive_speck). Returns the point-cloud object (its speck is a hidden child)."""
+    asset QA emissive_speck). `clear` = (y, z, radius): a tube along the room kept free of dust wherever a mote
+    drifts, the camera's path: a speck by the lens renders as a faceted ball (the second cathedral review).
+    Returns the point-cloud object (its speck is a hidden child)."""
     rnd = random.Random(seed)
     s0 = -room.length / 2 if s0 is None else s0
     s1 = room.length / 2 if s1 is None else s1
@@ -942,8 +944,15 @@ def dust_motes(room, N, count=2500, s0=None, s1=None, z0=0.3, z1=None, margin=0.
     if half <= 0 or z1 - z0 <= 2 * drift or s1 - s0 <= 2 * drift:
         raise ValueError(f"dust_motes {name}: the room leaves no space for a {drift} m drift")
     me = bpy.data.meshes.new(name)
-    pts = [tuple(room.frame(rnd.uniform(s0 + drift, s1 - drift), rnd.uniform(-half, half),
-                            rnd.uniform(z0 + drift, z1 - drift))[0]) for _ in range(count)]
+    pts, tries = [], 0
+    while len(pts) < count:
+        tries += 1
+        if tries > 50 * count:
+            raise ValueError(f"dust_motes {name}: the clear tube {clear} leaves no room for {count} motes")
+        sy, sz = rnd.uniform(-half, half), rnd.uniform(z0 + drift, z1 - drift)
+        if clear and math.hypot(sy - clear[0], sz - clear[1]) < clear[2] + drift:
+            continue
+        pts.append(tuple(room.frame(rnd.uniform(s0 + drift, s1 - drift), sy, sz)[0]))
     me.vertices.add(count)
     me.vertices.foreach_set("co", [c for p in pts for c in p])
     me.attributes.new("wk_seed", "FLOAT", "POINT").data.foreach_set("value", [rnd.random() for _ in range(count)])
@@ -951,7 +960,7 @@ def dust_motes(room, N, count=2500, s0=None, s1=None, z0=0.3, z1=None, margin=0.
     holder = bpy.data.objects.new(name, me)
     (collection or bpy.context.collection).objects.link(holder)
     bm = bmesh.new()
-    bmesh.ops.create_icosphere(bm, subdivisions=1, radius=radius)
+    bmesh.ops.create_icosphere(bm, subdivisions=2, radius=radius)
     speck = _obj(f"{name}_speck", bm, [mote_material(colour=colour)], collection)
     speck.location = room.frame(0.0, 0.0, (z0 + z1) / 2)[0]      # (hidden, inside the room: the bounds stay true)
     speck.hide_render = speck.hide_viewport = True

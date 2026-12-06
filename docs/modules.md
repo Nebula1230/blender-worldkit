@@ -319,7 +319,7 @@ I.floor_strip(room, 1.05, -5.9, 5.9, mat=carpet)                              # 
 I.flame("flame", (x, y, z)); loops.waver(seed)                                # a candle flame; its light's soft beat
 I.glow(chandelier, 1.5, match=("bulb",), temperature=2500)                    # light a scan's plain bulbs by name
 I.hang(room, chandelier, s=0.0, y=0.0, bottom=3.55, ceiling=5.3, chain_mat=iron) # by its measured bottom + a chain
-I.dust_motes(room, N, count=2500, z0=0.3, z1=4.8, start=START)               # lit specks drifting on closed paths
+I.dust_motes(room, N, count=2500, z0=0.3, z1=4.8, start=START, clear=(0, 1.6, 1.0))  # lit, periodic, none by the lens
 ```
 `arch_height(x, half, rise)` is two-centred pointed when the rise reaches half the span, segmental when lower.
 The vault's web faces the room and its ribs hang under it (`prims.sweep_bm` takes one `up` per path point: the
@@ -328,7 +328,8 @@ panes are 2D Voronoi cells of an AgX-safe palette (`GLASS_PALETTE`) joined by le
 the asset QA checks its palette (`m["wk_emit_palette"]`) and its share of lead (`lookdev.came_cover`, stored in
 `m["wk_came_cover"]`: `glass_lead` above 30 %). `hang` measures the fixture (scans put their origin at the top or
 the bottom). `dust_motes` are never emissive (diffuse + translucent): they show only where a beam catches them, and
-stay inside their bounds wherever they drift. Materials tagged `wk_hot` (flames, bulbs lit by `glow(match=)`) may go white.
+stay inside their bounds wherever they drift; `clear` keeps a tube along the camera's path free (a speck by the
+lens renders as a faceted ball). Materials tagged `wk_hot` (flames, bulbs lit by `glow(match=)`) may go white.
 `polyhaven.maps` reads a map under any of `MAP_KEYS` (church_bricks_02 has its colour only as `diff_png`) and raises
 when a set has no colour map.
 
