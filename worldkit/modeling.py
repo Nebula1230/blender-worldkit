@@ -704,10 +704,11 @@ def _volume_only(mat):
 
 
 def review_void(col, rows=9, cols=16, far=200.0):
-    """{camera: share of its view that looks into nothing} for a set's review cameras (wk_review_cam): rays through
-    a grid of the frame against everything in the scene but volumes (haze is no surface). A view into the void
-    renders the world colour (the loop-room library's exit view: a flat grey frame through a doorway whose next
-    room was not built, 2026-12-06)."""
+    """{camera: {"void": share of its view that looks into nothing, "stand_in": share that sees only a stand-in
+    (wk_stand_in, e.g. interiors.vista)}} for a set's review cameras (wk_review_cam): rays through a grid of the
+    frame against everything in the scene but volumes (haze is no surface). A view into the void renders the world
+    colour (the loop-room library's exit view: a flat grey frame through a doorway whose next room was not built,
+    2026-12-06); a view of mostly stand-in reviews nothing of the set (the same camera, 1 m from the doorway)."""
     import bpy
     from mathutils import Vector
     sc = bpy.context.scene
@@ -729,7 +730,7 @@ def review_void(col, rows=9, cols=16, far=200.0):
             hw = hh * aspect
         mw = cam.matrix_world
         o = mw.translation
-        miss = tot = 0
+        miss = tot = stand = 0
         for i in range(rows):
             for j in range(cols):
                 v = Vector(((2 * (i + 0.5) / rows - 1) * hw, (2 * (j + 0.5) / cols - 1) * hh, -d))
@@ -745,10 +746,12 @@ def review_void(col, rows=9, cols=16, far=200.0):
                         p = loc + dr * 1e-3
                         continue
                     hit = True
+                    stand += bool(ob is not None and (ob.get("wk_stand_in") or
+                                                      (ob.parent is not None and ob.parent.get("wk_stand_in"))))
                     break
                 tot += 1
                 miss += not hit
-        out[cam.name] = miss / max(1, tot)
+        out[cam.name] = {"void": miss / max(1, tot), "stand_in": stand / max(1, tot)}
     return out
 
 
@@ -870,10 +873,13 @@ def qa(col, entry):
         if d < 0.7 * need:
             add("texture_soft", name, f"{d:.0f} px/m < {need:.0f} px/m needed at {entry.get('screen_px') or role_of(entry)['screen_px']} px on screen",
                 "a larger texture or tighter UVs (it blurs up close)", "warn")
-    for cam, share in review_void(col).items():
-        if share > 0.1:
-            add("review_void", cam, f"{share:.0%} of the view looks into nothing",
+    for cam, sh in review_void(col).items():
+        if sh["void"] > 0.1:
+            add("review_void", cam, f"{sh['void']:.0%} of the view looks into nothing",
                 "build what lies beyond (the next room) or a stand-in (worldkit.interiors.vista)", "error")
+        if sh["stand_in"] > 0.6:
+            add("review_stand_in", cam, f"{sh['stand_in']:.0%} of the view is a stand-in, not the set",
+                "move or turn the review camera toward the set", "error")
     for name, a, r in floor_gloss(col):
         add("mirror_floor", name, f"{a} m2 of floor at roughness {r}",
             "it mirrors every light like glass: raise its roughness (polyhaven rough_add) or tag the material "

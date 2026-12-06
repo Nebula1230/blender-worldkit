@@ -218,7 +218,7 @@ modeling.apply_lod(scene)                                  # render.py runs it o
   surface, missing or placeholder images, texture density (px/m) vs the asset's on-screen size, `mirror_floor`
   (≥ 3 m² of floor under roughness 0.2, read from constants or the roughness map's median: raise it or tag the
   material `wk_glossy`), `review_void` (a review camera whose view is > 10 % nothing: build what lies beyond, or
-  `interiors.vista`). Meshes tagged `wk_folded` (paper, sheet metal) keep their creases: no bevel, no razor
+  `interiors.vista`), `review_stand_in` (> 60 % of a review view is a stand-in: move the camera). Meshes tagged `wk_folded` (paper, sheet metal) keep their creases: no bevel, no razor
   warning. Verdict ok / warn / fail per asset.
 - **Review:** a set seen from inside brings cameras tagged `wk_review_cam` (rendered 9:16); a library of ≥ 8 pieces
   gets one view per piece (≤ 48); otherwise `job.py --assets` renders 6 views per asset (4 orbits, a high one, a close-up) in a neutral studio on

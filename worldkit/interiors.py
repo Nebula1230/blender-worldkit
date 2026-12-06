@@ -165,7 +165,7 @@ def neighbour(room, end="+s", length=None, name=None):
                    name=name or f"{room.name}_next{'+' if sg > 0 else '-'}")
 
 
-def vista(room, end="+s", colour=(0.62, 0.74, 1.0), energy=300.0, length=6.0, mats=None, collection=None):
+def vista(room, end="+s", colour=(0.62, 0.74, 1.0), energy=90.0, length=6.0, mats=None, collection=None):
     """A stand-in for the room beyond a doorway when a room is built alone (an asset review, a test shot): the
     corridor continues `length` m past `end`, closed at its far end, in a plain material tinted `colour` and lit
     by a soft area light of that colour, so a portal frames a lit space instead of the void. Every object is
@@ -173,7 +173,7 @@ def vista(room, end="+s", colour=(0.62, 0.74, 1.0), energy=300.0, length=6.0, ma
     from . import lookdev
     nb = neighbour(room, end, length)
     if mats is None:
-        base = tuple(0.25 + 0.35 * c for c in colour)
+        base = tuple(0.08 + 0.22 * c for c in colour)       # dim: a glow beyond the doorway, never a bright box
         m = lookdev.varied(f"{nb.name}_standin", base, 0.7, var=0.25, scale=2.0)
         mats = (m, m, m)
     sh = nb.shell(mats, collection=collection, ends="+" if end in ("+s", "+") else "-")

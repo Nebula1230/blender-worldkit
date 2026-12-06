@@ -256,7 +256,7 @@ def test_review_void_and_vista(tmp_path):
     interiors.vista puts a lit stand-in beyond the doorway and the view is full again; haze does not count."""
     res = run_blender(tmp_path, """
         import math
-        from worldkit import interiors as I, modeling, volumes
+        from worldkit import interiors as I, modeling, prims, volumes
         col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
         room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
         room.shell([None, None, None], collection=col)
@@ -269,10 +269,16 @@ def test_review_void_and_vista(tmp_path):
         before = modeling.review_void(col)["cam"]
         objs = I.vista(room, "+s", collection=col)
         after = modeling.review_void(col)["cam"]
-        RESULT = {"before": before, "after": after, "tags": [bool(o.get("wk_stand_in")) for o in objs]}
+        door = prims.arch_portal("door", 2.7, 4.3, 4.4, 5.5, 0.6, collection=col)   # the set's doorway at its end
+        room.place_across(door, 6.0 - 0.3)
+        p, _ = room.frame(0.0, 0.0, 1.6); q, _ = room.frame(3.0, 0.0, 1.6)   # from the middle: the set, a doorway
+        cam.location = p; cam.rotation_euler = (q - p).to_track_quat("-Z", "Y").to_euler()
+        mid = modeling.review_void(col)["cam"]
+        RESULT = {"before": before, "after": after, "mid": mid, "tags": [bool(o.get("wk_stand_in")) for o in objs]}
     """)
-    assert res["before"] > 0.3, res
-    assert res["after"] < 0.02, res
+    assert res["before"]["void"] > 0.3, res
+    assert res["after"]["void"] < 0.02 and res["after"]["stand_in"] > 0.6, res      # 1 m from the end: all stand-in
+    assert res["mid"]["void"] < 0.02 and res["mid"]["stand_in"] < 0.6, res
     assert all(res["tags"])
 
 
