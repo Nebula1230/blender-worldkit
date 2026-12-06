@@ -335,8 +335,11 @@ I.afloat(lamp, N, seed=j, drift=0.18, bob=0.008, tilt=0.06)                   # 
 room.air(z0=0.36, z1=0.95)                                                    # a slab of the room: mist on water
 lookdev.starfield("sky", density=14, size=0.12, strength=5)                   # a night sky on a vault
 lookdev.lunar("moon", glow=2.2)                                               # maria, rimmed craters, self-lit
+lookdev.night_clouds("sky", N=N)                                              # low cloud lit by a city, drifting
 ph.box_material("slate", "castle_wall_slates", 2.0, wet=(0.47, 0.08))        # soaked below a tide line
 water.pool(room, 0.35, water.pool_material("lake", N, rings=[(x, y)], ring_gate=loops.window(c, w)))
+I.span_cables(room, [(s_a, s_b, 4.95, 0.45)], clear=2.6)                     # lines across an alley, over the camera
+I.practical(lamp, 260, 2100, material="bulb")                                # the light at a one-mesh lamp's bulb
 ```
 `arch_height(x, half, rise)` is two-centred pointed when the rise reaches half the span, segmental when lower.
 The vault's web faces the room and its ribs hang under it (`prims.sweep_bm` takes one `up` per path point: the
@@ -983,3 +986,22 @@ actions.pour(pr, target, t, t_end, hand="Left", vessel=jar_mesh, wet=wet_materia
 - Guard (sceneqa provider, registered on import): `actor_unseen` (the actor out of frame, not rendered or under
   `MIN_HEIGHT` of the frame on more than 40 % of its window), `action_hidden` (a part not rendered mid-action).
 - Tests: `tests/test_actions.py`.
+
+## weather: rain and puddles, loop-safe
+
+```python
+from worldkit import weather, water
+pm = water.pool_material("puddle", N, rain=[(7.0, 60, 0.35), (13.0, 83, 0.2)], rain_gate=loops.window(c, w))
+weather.puddles(room, spots, pm)                     # spots: (s, y, rx, ry, yaw); irregular discs, a few mm up
+weather.rain(room, N, count=3600, sources=spots, up=True, gate=loops.window(c, w), rest=0.25, lane=(0.0, 0.45))
+weather.rain(room, N, count=1400, up=False)          # ordinary rain off the whole floor area
+```
+- `rain` is a point cloud with one hidden instanced streak (Geometry Nodes): each streak runs z0..z1 a whole number
+  of times per loop (its own integer in `laps`), so every frame repeats after N; the share falling is rest..1
+  with the `gate` driver (a drizzle turning into a downpour), the rest scaled to nothing (a stable point count).
+  `sources` makes it start inside the puddles' inner ellipses; `lane` keeps the camera's path dry.
+- The rain is lit, never emissive (`rain_material`: glass + a little translucency): a streak reads where a lamp
+  is behind or beside it. The asset QA treats Glass / Refraction shaders as self-evident (no flat-colour warning).
+- `pool_material(rain=...)`: per 2D-Voronoi cell one ring grows and fades `laps` times per loop from its own
+  moment; the clock is the angle of driven cos(p) and sin(p), so the ripples loop exactly.
+- `puddles` stores its spots on the object (`wk_puddles`); `outline` strays at most `WOBBLE` from the ellipse.

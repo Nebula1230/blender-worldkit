@@ -985,3 +985,127 @@ def test_lunar_moon_material(tmp_path):
     """)
     assert abs(res["glow"] - 2.2) < 1e-6 and res["linked"] == [True, True, True]
     assert res["craters"] == 3 and res["tag"] and res["qa"] == [] and res["same"]
+
+
+def test_weather_puddles_and_rain_loop(tmp_path):
+    """weather.puddles: irregular discs facing up at z, their spots stored. weather.rain: every streak starts in a
+    puddle (inner ellipse), none in the camera's lane, all between z0 and z1, rising, back exactly where they were
+    after N frames, and the share falling follows the gate (rest at its foot, all at its peak)."""
+    res = run_blender(tmp_path, """
+        import math
+        from mathutils import Vector
+        from worldkit import interiors as I, weather as Wt, water
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        spots = [(-3.0, -1.2, 0.6, 0.35, 0.3), (1.0, 1.1, 0.8, 0.4, -0.5), (4.0, -0.9, 0.5, 0.5, 0.0)]
+        dev = max(abs(math.hypot(u / 0.6, v / 0.35) - 1) for u, v in Wt.outline(0.6, 0.35, seed=4))
+        pm = water.pool_material("puddle", 240, rain=(9.0, 70, 0.3), rain_gate="max(0, sin(p))")
+        pd = Wt.puddles(room, spots, pm, z=0.004)
+        ns = [p.normal.z for p in pd.data.polygons]
+        zs = [v.co.z for v in pd.data.vertices]
+        rn = Wt.rain(room, 240, count=400, sources=spots, up=True, z0=0.004, z1=5.4, laps=(20, 30), gate="max(0, sin(p))",
+                     rest=0.2, lane=(0.0, 0.5), seed=2)
+        sc = bpy.context.scene
+        def inst(f):
+            sc.frame_set(f)
+            dg = bpy.context.evaluated_depsgraph_get()
+            out = []
+            for i in dg.object_instances:
+                if i.is_instance and i.parent and i.parent.original == rn:
+                    m = i.matrix_world
+                    out.append((tuple(m.translation), m.to_scale().x))
+            return out
+        a, h, b = inst(1), inst(61), inst(241)
+        def local(p):
+            s = room._s_of(Vector(p)); y = Vector((p[0], p[1], 0)).length - 15.3
+            return s, y
+        inside = []
+        for (p, _) in a:
+            s, y = local(p)
+            ok = False
+            for (ss, yy, rx, ry, yaw) in spots:
+                c, sn = math.cos(yaw), math.sin(yaw)
+                du, dv = s - ss, y - yy
+                u, v = du * c + dv * sn, -du * sn + dv * c
+                ok = ok or math.hypot(u / rx, v / ry) <= 1.0 + 1e-3
+            inside.append(ok)
+        pv = {d.data_path: d for d in pm.node_tree.animation_data.drivers}
+        vals = lambda: [pm.node_tree.nodes[n].outputs[0].default_value for n in ("wk_rain_cos", "wk_rain_sin", "wk_rain_gate")]
+        sc.frame_set(1); v0 = vals(); sc.frame_set(241); vN = vals()
+        RESULT = {"dev": dev, "up": min(ns), "z": [min(zs), max(zs)], "spots": len(pd["wk_puddles"]), "n": len(a),
+                  "inside": all(inside), "lane": min(abs(local(p)[1]) for p, _ in a),
+                  "zr": [min(p[2] for p, _ in a + h), max(p[2] for p, _ in a + h)],
+                  "loop": max((Vector(p) - Vector(q)).length for (p, _), (q, _) in zip(a, b)),
+                  "falling": [sum(1 for _, s in a if s > 0.5) / len(a), sum(1 for _, s in h if s > 0.5) / len(h)],
+                  "moved": max(abs(p[2] - q[2]) for (p, _), (q, _) in zip(a, h)),
+                  "ripple_loop": max(abs(x - y) for x, y in zip(v0, vN)), "glossy": bool(pm.get("wk_glossy")),
+                  "streak_hidden": bpy.data.objects["rain_streak"].hide_render, "rain_mat": bool(bpy.data.materials["wk_rain"].get("wk_rain")),
+                  "rain_evident": __import__("worldkit.modeling", fromlist=["x"]).self_evident(bpy.data.materials["wk_rain"])}
+    """)
+    assert res["dev"] <= 0.22 + 1e-6 and res["up"] > 0.99 and abs(res["z"][0] - 0.004) < 1e-6 and abs(res["z"][1] - 0.004) < 1e-6
+    assert res["spots"] == 3 and res["n"] == 400 and res["inside"] and res["lane"] >= 0.5
+    assert res["zr"][0] >= 0.004 - 1e-4 and res["zr"][1] <= 5.4 + 1e-4 and res["moved"] > 0.1
+    assert res["loop"] < 1e-3
+    lo, hi = res["falling"]
+    assert 0.12 < lo < 0.28 and hi > 0.97
+    assert res["ripple_loop"] < 1e-6 and res["glossy"] and res["streak_hidden"] and res["rain_mat"]
+    assert res["rain_evident"]                    # clear water: the asset QA's flat-colour checks leave it alone
+
+
+def test_night_clouds_practical_on_material_and_dress_parts(tmp_path):
+    """lookdev.night_clouds: self-lit by its cloud pattern (emission linked), drifting on loop noise with N.
+    practical(material=): the light at the centre of the faces of that material (a bulb up a one-mesh pole).
+    dress passes `parts` to polyhaven.place (one part of a set scan)."""
+    res = run_blender(tmp_path, """
+        import bmesh
+        from worldkit import interiors as I, lookdev, polyhaven as ph
+        sky = lookdev.night_clouds("sky", N=240)
+        b = sky.node_tree.nodes["Principled BSDF"]
+        groups = [n.node_tree.name for n in sky.node_tree.nodes if n.type == "GROUP"]
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=0.2)                                  # the pole's foot (metal)
+        top = bmesh.ops.create_cube(bm, size=0.1)["verts"]                  # the bulb, 3.3 m up
+        bmesh.ops.translate(bm, vec=(0.0, -0.5, 3.3), verts=top)
+        me = bpy.data.meshes.new("lamp"); bm.to_mesh(me)
+        metal, bulb = bpy.data.materials.new("lamp_metal"), bpy.data.materials.new("lamp_bulb")
+        me.materials.append(metal); me.materials.append(bulb)
+        for p in me.polygons:
+            p.material_index = 1 if p.center.z > 1.0 else 0
+        ob = bpy.data.objects.new("lamp", me); bpy.context.scene.collection.objects.link(ob)
+        ob.location = (2.0, 0.0, 0.0)
+        lo = I.practical(ob, energy=100.0, material="bulb")
+        bpy.context.view_layer.update()
+        seen = {}
+        def fake_place(asset_id, **kw):
+            seen[asset_id] = kw.get("parts")
+            o = bpy.data.objects.new(kw.get("name") or asset_id, None); bpy.context.scene.collection.objects.link(o)
+            return o
+        ph.place = fake_place
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        I.dress(room, [{"asset": "metal_trash_can", "s": 1.0, "y": 0.5, "parts": ["metal_trash_can_rust"]},
+                       {"asset": "trashbag", "s": 2.0, "y": 0.5}])
+        RESULT = {"emis": b.inputs["Emission Color"].is_linked, "sky": bool(sky.get("wk_sky")), "loop": groups,
+                  "light": list(lo.matrix_world.translation), "parts": seen}
+    """)
+    assert res["emis"] and res["sky"] and any(g.startswith("wk_loop_noise") for g in res["loop"])
+    x, y, z = res["light"]
+    assert abs(x - 2.0) < 1e-4 and abs(y + 0.5) < 1e-4 and abs(z - 3.3) < 1e-4
+    assert res["parts"] == {"metal_trash_can": ["metal_trash_can_rust"], "trashbag": None}
+
+
+def test_span_cables_cross_and_keep_clear(tmp_path):
+    """span_cables: wall to wall across the room, lowest at mid-span by `sag`, never under `clear` (else an error)."""
+    res = run_blender(tmp_path, """
+        from mathutils import Vector
+        from worldkit import interiors as I
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        ob = I.span_cables(room, [(-2.0, -1.5, 4.8, 0.4), (2.0, 2.6, 5.0, 0.3)], clear=2.5)
+        ys = [Vector((v.co.x, v.co.y, 0)).length - 15.3 for v in ob.data.vertices]
+        zs = [v.co.z for v in ob.data.vertices]
+        try:
+            I.span_cables(room, [(0.0, 0.0, 3.0, 0.8)], clear=2.5); err = None
+        except ValueError as e:
+            err = str(e)
+        RESULT = {"y": [min(ys), max(ys)], "z": [min(zs), max(zs)], "err": err}
+    """)
+    assert res["y"][0] < -2.1 and res["y"][1] > 2.1
+    assert 4.38 < res["z"][0] < 4.42 and res["z"][1] < 5.02 and res["err"] and "dips under" in res["err"]

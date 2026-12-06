@@ -603,7 +603,7 @@ def _flat(mat):
 
 def self_evident(mat):
     """Materials whose look is light, reflection or refraction, not their colour: emissive (neon, a moon, a lamp),
-    mirror-like metal, glass and water, materials tagged wk_glossy (still water, a polished floor: a mirror on
+    mirror-like metal, glass and water (a Principled transmission, or a Glass / Refraction shader: rain), materials tagged wk_glossy (still water, a polished floor: a mirror on
     purpose), and volumes (haze, mist: no surface at all). The flat / uniform checks leave them alone."""
     if mat is None or not mat.use_nodes:
         return False
@@ -613,8 +613,8 @@ def self_evident(mat):
     if out is not None and not out.inputs["Surface"].is_linked and out.inputs["Volume"].is_linked:
         return True
     b = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
-    if b is None:
-        return any(n.type == "EMISSION" for n in mat.node_tree.nodes)
+    if b is None:                                        # glass / refraction shaders: water in the air (rain), panes
+        return any(n.type in ("EMISSION", "BSDF_GLASS", "BSDF_REFRACTION") for n in mat.node_tree.nodes)
 
     def val(nm):
         sk = b.inputs.get(nm)

@@ -338,6 +338,27 @@ def cable_run(room, side, z, every=1.6, sag=0.14, radius=0.012, n=3, spread=0.03
     return _obj(nm, bm, [mat] if mat else [], collection)
 
 
+def span_cables(room, spans, radius=0.01, mat=None, clear=None, inset=0.05, collection=None, name=None):
+    """Cables strung across the room from wall to wall (an alley's power and phone lines): spans = (s_a, s_b, z, sag)
+    each, from corridor s_a on the -y wall to s_b on the +y wall at height z, sagging `sag` m at mid-span (a
+    catenary). clear: the lowest height any cable may reach (the camera's path under them), else ValueError.
+    Returns the object."""
+    prof = [(radius * math.cos(2 * math.pi * k / 8), radius * math.sin(2 * math.pi * k / 8)) for k in range(8)]
+    ya, yb = room.wall_y("-y") + inset, room.wall_y("+y") - inset
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    for s_a, s_b, z, sag in spans:
+        if clear is not None and z - sag < clear:
+            raise ValueError(f"span_cables {name or room.name}: a cable at z {z} sagging {sag} m dips under {clear} m")
+        pts = []
+        for t in range(25):
+            u = t / 24
+            drop = sag * (math.cosh(1.0) - math.cosh((u - 0.5) * 2.0)) / (math.cosh(1.0) - 1.0)
+            pts.append(room.frame(s_a + (s_b - s_a) * u, ya + (yb - ya) * u, z - drop)[0])
+        prims.sweep_bm(bm, prof, pts, up=None, smooth_angle=60.0)
+    return _obj(name or f"{room.name}_spans", bm, [mat] if mat else [], collection)
+
+
 def shelf_boards(me, min_frac=0.3, top=False):
     """Board levels of a shelf mesh (in its frame): [(z of the board's top, clear height above it)], from the
     upward faces carrying at least min_frac of the largest board's area. The case's top is left out unless top."""
@@ -872,16 +893,31 @@ def shaft_light(room, side, s, z, energy=400.0, colour=(1.0, 0.86, 0.66), pitch=
 
 # ------------------------------------------------------------------ light
 def practical(ob, energy=60.0, temperature=2700.0, radius=0.06, part=None, offset=(0.0, 0.0, 0.0), name=None,
-              N=None, start=1, seed=0, depth=0.18):
+              N=None, start=1, seed=0, depth=0.18, material=None):
     """A point light inside a practical (a lamp, a chandelier, a candle): at the centre of `ob`'s bounds (or of its
-    child / its mesh part named like `part`), parented so it follows the object; with the loop length `N`, a flame's
-    soft flicker (loops.waver: `depth`, `seed`), periodic. Returns the light object."""
+    child / its mesh part named like `part`; or, with `material`, of the faces whose material name contains it:
+    a street lamp scanned as one mesh has its bulb 3.3 m up a 3.9 m pole, not at its bounds' centre), parented so
+    it follows the object; with the loop length `N`, a flame's soft flicker (loops.waver: `depth`, `seed`),
+    periodic. Returns the light object."""
     target = ob
     if part:
         target = next((c for c in [ob] + list(ob.children_recursive) if part in c.name), ob)
     bpy.context.view_layer.update()
-    cs = [target.matrix_world @ Vector(c) for c in target.bound_box]
-    centre = sum(cs, Vector()) / 8 + Vector(offset)
+    centre = None
+    if material:
+        pts = []
+        for o in [target] + list(target.children_recursive):
+            if o.type != "MESH":
+                continue
+            idx = {i for i, sl in enumerate(o.material_slots) if sl.material and material in sl.material.name}
+            pts += [o.matrix_world @ o.data.vertices[v].co for p in o.data.polygons if p.material_index in idx
+                    for v in p.vertices]
+        if not pts:
+            raise ValueError(f"practical {ob.name}: no faces with a material named like {material!r}")
+        centre = sum(pts, Vector()) / len(pts) + Vector(offset)
+    if centre is None:
+        cs = [target.matrix_world @ Vector(c) for c in target.bound_box]
+        centre = sum(cs, Vector()) / 8 + Vector(offset)
     ld = bpy.data.lights.new(name or f"{ob.name}_light", "POINT")
     ld.energy, ld.shadow_soft_size, ld.color = energy, radius, kelvin(temperature)
     lo = bpy.data.objects.new(ld.name, ld)
@@ -1243,13 +1279,15 @@ def dress(room, items, collection=None, prefix=None, log=print):
     "y" (or "wall": "+y"/"-y" with "off", the prop's depth off that wall), optional "z", "face" (corridor direction
     its front turns to; default toward the room's axis for a wall prop), "front" (its front axis, default "-y"),
     "yaw", "scale", "on" (the name of a placed item it stands on: z = that item's top), "expect" (dims for the size
-    check). Returns {name: object} (a missing scan is skipped and logged)."""
+    check), "parts" (the mesh parts to take from a set scan: one can of a pair, the rusted variant). Returns
+    {name: object} (a missing scan is skipped and logged)."""
     from . import polyhaven as ph
     out = {}
     for n, it in enumerate(items):
         name = it.get("name") or f"{prefix or room.name}_{it['asset']}{n}"
+        kw = {"parts": it["parts"]} if it.get("parts") else {}
         ob = ph.place(it["asset"], collection=collection, scale=it.get("scale", 1.0), name=name,
-                      expect=it.get("expect"), log=log)
+                      expect=it.get("expect"), log=log, **kw)
         if ob is None:
             continue
         if "wall" in it:

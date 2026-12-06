@@ -369,6 +369,44 @@ def starfield(name, base=(0.010, 0.014, 0.035), density=14.0, size=0.12, strengt
     return m
 
 
+def night_clouds(name, N=None, start=1, base=(0.004, 0.006, 0.011), glow=(0.15, 0.125, 0.105), strength=1.0,
+                 scale=0.3, detail=6.0, cover=(0.38, 0.72)):
+    """A night sky of low cloud for a ceiling or a dome: dark gaps (`base`) and cloud lit from below by a city's
+    glow (`glow`), a noise of `scale` cells per metre whose Fac maps `cover` to gap..cloud, self-lit at `strength`
+    (a sky is a light source, faintly). With the loop length N the clouds drift and come back exactly
+    (loops.loop_noise), else they stand still. In still water or puddles its reflection reads as the sky."""
+    from . import loops
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    Nn, L = m.node_tree.nodes, m.node_tree.links
+    b = Nn["Principled BSDF"]
+    b.inputs["Roughness"].default_value = 1.0
+    geo = Nn.new("ShaderNodeNewGeometry")
+    if N:
+        n = Nn.new("ShaderNodeGroup")
+        n.node_tree = loops.loop_noise(N, start=start)
+    else:
+        n = Nn.new("ShaderNodeTexNoise")
+    n.inputs["Scale"].default_value, n.inputs["Detail"].default_value = scale, detail
+    L.new(geo.outputs["Position"], n.inputs["Vector"])
+    mr = Nn.new("ShaderNodeMapRange")
+    mr.clamp, mr.interpolation_type = True, "SMOOTHSTEP"
+    mr.inputs["From Min"].default_value, mr.inputs["From Max"].default_value = cover
+    L.new(n.outputs["Fac"], mr.inputs["Value"])
+    mix = Nn.new("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    mix.inputs[6].default_value, mix.inputs[7].default_value = (*base, 1), (*glow, 1)
+    L.new(mr.outputs["Result"], mix.inputs["Factor"])
+    L.new(mix.outputs[2], b.inputs["Base Color"])
+    L.new(mix.outputs[2], b.inputs["Emission Color"])
+    b.inputs["Emission Strength"].default_value = strength
+    m["wk_sky"] = True
+    return m
+
+
 def lunar(name, glow=2.0, maria=1.4, craters=((5.0, 1.0), (13.0, 0.6), (34.0, 0.35)), highland=0.78, mare=0.3,
           tint=(1.0, 0.98, 0.94), seed=0.0, bump=0.35):
     """A moon's face on a sphere (object space): dark maria from a noise of `maria` cells across, over bright

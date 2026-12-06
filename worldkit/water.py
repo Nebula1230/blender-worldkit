@@ -755,13 +755,18 @@ def wake(boat, *, surface=None, water_z=None, length=None, beam=None, frames=Non
 
 
 def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, ripple=0.03, scale=1.2, rings=(),
-                  ring_gate=None, wavelength=0.45, laps=24, decay=1.6, ring_height=0.5):
+                  ring_gate=None, wavelength=0.45, laps=24, decay=1.6, ring_height=0.5, rain=None, rain_gate=None,
+                  rain_rest=0.3):
     """Still water for a room, loop-safe: a dark mirror (`body` colour, `rough`, IOR 1.33) whose slow ripples are
     loops.loop_noise at `scale` (bump `ripple`), periodic in `N` frames from `start`; for each world point (x, y)
     in `rings`, circular waves `wavelength` m apart running out `laps` (an integer) times per loop and fading over
     `decay` m,
-    times the driver expression `ring_gate` (e.g. loops.window: they spread while a door opens). Tagged
-    wk_glossy (a mirror on purpose for the asset QA)."""
+    times the driver expression `ring_gate` (e.g. loops.window: they spread while a door opens). rain: drops
+    striking (or leaving) the surface, (cells per metre, laps, height) or a list of such layers: every cell of a
+    2D Voronoi holds one ring that grows and fades `laps` (an integer) times per loop from its own random moment,
+    times rain_rest..1 with the driver expression `rain_gate` (a downpour at a room's peak). Its clock is the
+    angle of driven cos(p) and sin(p) (values that repeat every loop). Tagged wk_glossy (a mirror on purpose for
+    the asset QA)."""
     from . import loops
     m = bpy.data.materials.get(name)
     if m is not None:
@@ -783,18 +788,25 @@ def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, rip
     b1.inputs["Strength"].default_value = ripple
     L.new(g.outputs["Fac"], b1.inputs["Height"])
     normal = b1.outputs["Normal"]
+
+    def op(kind, a, bb=None):
+        n = Nn.new("ShaderNodeMath")
+        n.operation = kind
+        for i, v in enumerate((a, bb)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                n.inputs[i].default_value = v
+            else:
+                L.new(v, n.inputs[i])
+        return n.outputs[0]
+
+    sep = Nn.new("ShaderNodeSeparateXYZ")
+    L.new(geo.outputs["Position"], sep.inputs["Vector"])
+    flat = Nn.new("ShaderNodeCombineXYZ")
+    L.new(sep.outputs["X"], flat.inputs["X"])
+    L.new(sep.outputs["Y"], flat.inputs["Y"])
     if rings:
-        def op(kind, a, bb=None):
-            n = Nn.new("ShaderNodeMath")
-            n.operation = kind
-            for i, v in enumerate((a, bb)):
-                if v is None:
-                    continue
-                if isinstance(v, (int, float)):
-                    n.inputs[i].default_value = v
-                else:
-                    L.new(v, n.inputs[i])
-            return n.outputs[0]
         trig = {}                                    # cos and sin of the wave phase: values that repeat every loop
         for nm, fn in (("wk_ring_cos", "cos"), ("wk_ring_sin", "sin")):     # (p itself climbs 2pi: loops.check)
             v = Nn.new("ShaderNodeValue")
@@ -806,11 +818,6 @@ def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, rip
         gate.outputs[0].default_value = 1.0
         if ring_gate:
             loops.driver(gate.outputs[0], "default_value", None, N, ring_gate, start=start)
-        sep = Nn.new("ShaderNodeSeparateXYZ")
-        L.new(geo.outputs["Position"], sep.inputs["Vector"])
-        flat = Nn.new("ShaderNodeCombineXYZ")
-        L.new(sep.outputs["X"], flat.inputs["X"])
-        L.new(sep.outputs["Y"], flat.inputs["Y"])
         total = None
         for (cx, cy) in rings:
             d = Nn.new("ShaderNodeVectorMath")
@@ -829,6 +836,39 @@ def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, rip
         L.new(op("MULTIPLY", total, gate.outputs[0]), b2.inputs["Height"])
         L.new(normal, b2.inputs["Normal"])
         normal = b2.outputs["Normal"]
+    if rain:
+        layers = [rain] if isinstance(rain[0], (int, float)) else list(rain)
+        clock = {}
+        for nm, fn in (("wk_rain_cos", "cos"), ("wk_rain_sin", "sin")):
+            v = Nn.new("ShaderNodeValue")
+            v.name = v.label = nm
+            loops.driver(v.outputs[0], "default_value", None, N, f"{fn}(p)", start=start)
+            clock[fn] = v.outputs[0]
+        t = op("FRACT", op("DIVIDE", op("ARCTAN2", clock["sin"], clock["cos"]), 2 * math.pi))   # 0..1 round the loop
+        rg = Nn.new("ShaderNodeValue")
+        rg.name = rg.label = "wk_rain_gate"
+        rg.outputs[0].default_value = 1.0
+        if rain_gate:
+            loops.driver(rg.outputs[0], "default_value", None, N, f"({rain_rest:.4f} + {1 - rain_rest:.4f}*{rain_gate})",
+                         start=start)
+        total = None
+        for j, (cells, lp, height) in enumerate(layers):
+            vor = Nn.new("ShaderNodeTexVoronoi")
+            vor.voronoi_dimensions = "2D"
+            vor.inputs["Scale"].default_value = cells
+            L.new(flat.outputs[0], vor.inputs["Vector"])
+            sc = Nn.new("ShaderNodeSeparateColor")
+            L.new(vor.outputs["Color"], sc.inputs["Color"])
+            age = op("FRACT", op("ADD", op("MULTIPLY", t, float(int(lp))), sc.outputs[j % 3]))   # exact: integer laps
+            x = op("DIVIDE", op("SUBTRACT", vor.outputs["Distance"], op("MULTIPLY", age, 0.45)), 0.07)
+            ring = op("MULTIPLY", op("MAXIMUM", op("SUBTRACT", 1.0, op("ABSOLUTE", x)), 0.0), op("SUBTRACT", 1.0, age))
+            h = op("MULTIPLY", ring, height)
+            total = h if total is None else op("ADD", total, h)
+        b3 = Nn.new("ShaderNodeBump")
+        b3.inputs["Distance"].default_value = 0.005
+        L.new(op("MULTIPLY", total, rg.outputs[0]), b3.inputs["Height"])
+        L.new(normal, b3.inputs["Normal"])
+        normal = b3.outputs["Normal"]
     L.new(normal, b.inputs["Normal"])
     m["wk_glossy"] = True
     return m
