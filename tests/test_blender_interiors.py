@@ -885,10 +885,11 @@ def test_polyhaven_wet_band(tmp_path):
     """box_layer(wet=): colour darkened and roughness lowered below a world height (a soaked wall foot)."""
     res = run_blender(tmp_path, """
         from worldkit import polyhaven as ph
-        import os
+        import os, tempfile
+        tmp = tempfile.mkdtemp()
         paths = {}
         for k in ("Diffuse", "Rough"):
-            im = bpy.data.images.new(k, 4, 4); im.filepath_raw = os.path.join(os.getcwd(), k + ".png")
+            im = bpy.data.images.new(k, 4, 4); im.filepath_raw = os.path.join(tmp, k + ".png")
             im.file_format = "PNG"; im.save(); paths[k] = im.filepath_raw
         ph.maps = lambda aid, res="2k": paths
         m = ph.box_material("wall", "x", 1.0, wet=(0.3, 0.05, 0.4, 0.1))
