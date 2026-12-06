@@ -93,6 +93,24 @@ def _ground_bvh(objs, region=None, skip=None):
     return groundbvh.build(objs, region=region, skip=skip)
 
 
+def _moves(ob):
+    """True when `ob` moves during the shot: keyed, driven or constrained, itself or through a parent (a door leaf
+    on a driven hinge)."""
+    o = ob
+    while o is not None:
+        ad = o.animation_data
+        if (ad is not None and (ad.action is not None or len(ad.drivers))) or len(o.constraints):
+            return True
+        o = o.parent
+    return False
+
+
+def _static(objs):
+    """The objects that never move: what a BVH built once may hold. A static BVH that held a door leaf shut flagged
+    a 400 px smear at the frame the camera flies through it open (the moon pool, 2026-12-06)."""
+    return [o for o in objs if not _moves(o)]
+
+
 def _region_of(objs, pad=10.0):
     """(x0, x1, y0, y1) around the objects' world bounding boxes (+pad m), None when there are none."""
     xs, ys = [], []
@@ -637,7 +655,8 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     if ground and camera_rows:                           # the near ground the lens smear check needs: around the camera
         cxs = [r[0] for r in camera_rows.values()]
         cys = [r[1] for r in camera_rows.values()]
-        smear_bvh = _ground_bvh(ground, region=(min(cxs) - 60, max(cxs) + 60, min(cys) - 60, max(cys) + 60), skip=soft)
+        smear_bvh = _ground_bvh(_static(ground), region=(min(cxs) - 60, max(cxs) + 60, min(cys) - 60, max(cys) + 60),
+                                skip=soft)                     # built once: only what never moves
     # people readable on screen, and the subject not hidden by people (quartile frames)
     qframes = sorted({f0, f0 + (f1 - f0) // 4, (f0 + f1) // 2, f0 + 3 * (f1 - f0) // 4, f1})
     min_people = int(sc.get("worldkit_min_people", 0) or 0)

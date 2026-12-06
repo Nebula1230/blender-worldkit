@@ -865,6 +865,9 @@ def test_pool_water_rings_and_starfield(tmp_path):
         drv = {d.data_path: d.driver.expression for d in m.node_tree.animation_data.drivers}
         sc = bpy.context.scene
         sc.frame_set(1); g0 = m.node_tree.nodes["wk_ring_gate"].outputs[0].default_value
+        vals = lambda: [m.node_tree.nodes[n].outputs[0].default_value for n in ("wk_ring_gate", "wk_ring_cos", "wk_ring_sin")]
+        v0 = vals(); sc.frame_set(241); vN = vals()
+        loop = max(abs(a - b) for a, b in zip(v0, vN))
         sc.frame_set(61); g1 = m.node_tree.nodes["wk_ring_gate"].outputs[0].default_value
         sf = lookdev.starfield("sky")
         b = sf.node_tree.nodes["Principled BSDF"]
@@ -873,11 +876,11 @@ def test_pool_water_rings_and_starfield(tmp_path):
         for c in list(w.users_collection): c.objects.unlink(w)
         col.objects.link(w)
         qa = [r["kind"] for r in modeling.qa(col, {})["rows"] if r["kind"] in ("uniform_albedo", "flat_material")]
-        RESULT = {"up": min(ns), "z": [min(zs), max(zs)], "drivers": len(drv), "gate": [g0, g1], "glossy": bool(m.get("wk_glossy")), "qa": qa,
+        RESULT = {"up": min(ns), "z": [min(zs), max(zs)], "drivers": len(drv), "gate": [g0, g1], "glossy": bool(m.get("wk_glossy")), "qa": qa, "loop": loop,
                   "star_linked": b.inputs["Emission Strength"].is_linked, "n_faces": len(w.data.polygons)}
     """)
     assert res["up"] > 0.99 and abs(res["z"][0] - 0.12) < 1e-6 and abs(res["z"][1] - 0.12) < 1e-6
-    assert res["drivers"] == 2 and res["gate"][0] < 1e-6 and res["gate"][1] > 0.99 and res["glossy"]
+    assert res["drivers"] == 3 and res["loop"] < 1e-6 and res["gate"][0] < 1e-6       # every driven value repeats and res["gate"][1] > 0.99 and res["glossy"]
     assert res["star_linked"] and res["n_faces"] == 24 and res["qa"] == []        # a mirror is not a flat colour
 
 
@@ -904,3 +907,25 @@ def test_polyhaven_wet_band(tmp_path):
     assert [round(x, 3) for x in res["from"]] == [0.35, 0.25]
     assert [round(x, 3) for x in res["dark"][-1]] == [0.4, 0.4, 0.4] and abs(res["rough"][0] - 0.1) < 1e-6
     assert res["linked"]
+
+
+def test_smear_bvh_holds_only_static_ground(tmp_path):
+    """sceneqa builds the lens-smear BVH once: anything that moves (keyed, driven, constrained, or through a parent:
+    a door leaf on a driven hinge) is left out, or a leaf frozen shut reads as ground at the lens (a phantom 400 px
+    smear in the moon pool, 2026-12-06)."""
+    res = run_blender(tmp_path, """
+        from worldkit import sceneqa as Q
+        def ob(n, parent=None):
+            o = bpy.data.objects.new(n, bpy.data.meshes.new(n)); bpy.context.scene.collection.objects.link(o)
+            o.parent = parent
+            return o
+        still = ob("still")
+        keyed = ob("keyed"); keyed.keyframe_insert("location", frame=1)
+        driven = ob("driven"); fc = driven.driver_add("location", 0); fc.driver.expression = "frame"
+        hinge = bpy.data.objects.new("hinge", None); bpy.context.scene.collection.objects.link(hinge)
+        hinge.driver_add("rotation_euler", 2).driver.expression = "frame*0.01"
+        leaf = ob("leaf", hinge)
+        held = ob("held"); held.constraints.new("COPY_LOCATION")
+        RESULT = [o.name for o in Q._static([still, keyed, driven, leaf, held])]
+    """)
+    assert res == ["still"]

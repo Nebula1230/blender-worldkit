@@ -758,7 +758,8 @@ def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, rip
                   ring_gate=None, wavelength=0.45, laps=24, decay=1.6, ring_height=0.5):
     """Still water for a room, loop-safe: a dark mirror (`body` colour, `rough`, IOR 1.33) whose slow ripples are
     loops.loop_noise at `scale` (bump `ripple`), periodic in `N` frames from `start`; for each world point (x, y)
-    in `rings`, circular waves `wavelength` m apart running out `laps` times per loop and fading over `decay` m,
+    in `rings`, circular waves `wavelength` m apart running out `laps` (an integer) times per loop and fading over
+    `decay` m,
     times the driver expression `ring_gate` (e.g. loops.window: they spread while a door opens). Tagged
     wk_glossy (a mirror on purpose for the asset QA)."""
     from . import loops
@@ -794,9 +795,12 @@ def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, rip
                 else:
                     L.new(v, n.inputs[i])
             return n.outputs[0]
-        phase = Nn.new("ShaderNodeValue")
-        phase.name = phase.label = "wk_phase"
-        loops.driver(phase.outputs[0], "default_value", None, N, "p", start=start)
+        trig = {}                                    # cos and sin of the wave phase: values that repeat every loop
+        for nm, fn in (("wk_ring_cos", "cos"), ("wk_ring_sin", "sin")):     # (p itself climbs 2pi: loops.check)
+            v = Nn.new("ShaderNodeValue")
+            v.name = v.label = nm
+            loops.driver(v.outputs[0], "default_value", None, N, f"{fn}(p*{int(laps)})", start=start)
+            trig[fn] = v.outputs[0]
         gate = Nn.new("ShaderNodeValue")
         gate.name = gate.label = "wk_ring_gate"
         gate.outputs[0].default_value = 1.0
@@ -814,8 +818,8 @@ def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, rip
             L.new(flat.outputs[0], d.inputs[0])
             d.inputs[1].default_value = (cx, cy, 0.0)
             dist = d.outputs["Value"]
-            wave = op("SINE", op("SUBTRACT", op("MULTIPLY", dist, 2 * math.pi / wavelength),
-                                 op("MULTIPLY", phase.outputs[0], float(laps))))
+            kd = op("MULTIPLY", dist, 2 * math.pi / wavelength)       # sin(kd - L p), expanded
+            wave = op("SUBTRACT", op("MULTIPLY", op("SINE", kd), trig["cos"]), op("MULTIPLY", op("COSINE", kd), trig["sin"]))
             env = op("EXPONENT", op("MULTIPLY", dist, -1.0 / decay))
             h = op("MULTIPLY", wave, env)
             total = h if total is None else op("ADD", total, h)
