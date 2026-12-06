@@ -880,7 +880,8 @@ def test_pool_water_rings_and_starfield(tmp_path):
                   "star_linked": b.inputs["Emission Strength"].is_linked, "n_faces": len(w.data.polygons)}
     """)
     assert res["up"] > 0.99 and abs(res["z"][0] - 0.12) < 1e-6 and abs(res["z"][1] - 0.12) < 1e-6
-    assert res["drivers"] == 3 and res["loop"] < 1e-6 and res["gate"][0] < 1e-6       # every driven value repeats and res["gate"][1] > 0.99 and res["glossy"]
+    assert res["drivers"] == 3 and res["loop"] < 1e-6                 # every driven value repeats
+    assert res["gate"][0] < 1e-6 and res["gate"][1] > 0.99 and res["glossy"]
     assert res["star_linked"] and res["n_faces"] == 24 and res["qa"] == []        # a mirror is not a flat colour
 
 
@@ -929,3 +930,58 @@ def test_smear_bvh_holds_only_static_ground(tmp_path):
         RESULT = [o.name for o in Q._static([still, keyed, driven, leaf, held])]
     """)
     assert res == ["still"]
+
+
+def test_spill_unseen_gated_and_mirrored_light_qa(tmp_path):
+    """interiors.spill: an unseen area light (no camera, no glossy rays) aimed at its target, its power rest..full
+    with the gate and periodic. sceneqa.mirrored_lights flags a bare area light straight above a wk_glossy mirror
+    (the moon pool's white card in the lake, 2026-12-06), not a spill, a fixture's face or a light beside it."""
+    res = run_blender(tmp_path, """
+        from mathutils import Vector
+        from worldkit import interiors as I, water, sceneqa as Q
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        w = water.pool(room, 0.3, water.pool_material("pool", 240, start=1), s0=-5.0, s1=5.0)
+        sp = I.spill(room, 1.0, 0.0, 3.0, (-1.0, 0.0, 0.3), energy=50.0, gate="max(0, sin(p))", rest=0.1, N=240,
+                     start=1, name="door_spill")
+        sc = bpy.context.scene
+        e = []
+        for f in (1, 61, 241):
+            sc.frame_set(f); e.append(sp.data.energy)
+        bpy.context.view_layer.update()
+        aim = (sp.matrix_world.to_3x3() @ Vector((0, 0, -1))).normalized()
+        want = (room.frame(-1.0, 0.0, 0.3)[0] - sp.matrix_world.translation).normalized()
+        def area(n, s, y, z, **tags):
+            ld = bpy.data.lights.new(n, "AREA"); ld.energy = 40.0
+            ob = bpy.data.objects.new(n, ld); sc.collection.objects.link(ob)
+            ob.location = room.frame(s, y, z)[0]
+            for k, v in tags.items(): ob[k] = v
+            return ob
+        area("bare", 0.0, 0.5, 2.5); area("fitting", 2.0, 0.0, 5.4, wk_fixture=True); area("past_the_pool", 5.6, 0.0, 2.5)
+        RESULT = {"unseen": [sp.visible_camera, sp.visible_glossy], "energy": e, "aim": aim.dot(want),
+                  "flagged": sorted([L.name, o.name] for L, o in Q.mirrored_lights(sc)), "pool": w.name}
+    """)
+    assert res["unseen"] == [False, False] and res["aim"] > 0.999
+    lo, hi, back = res["energy"]
+    assert abs(lo - 5.0) < 1e-3 and abs(hi - 50.0) < 1e-2 and abs(back - lo) < 1e-4
+    assert res["flagged"] == [["bare", res["pool"]]]
+
+
+def test_lunar_moon_material(tmp_path):
+    """lookdev.lunar: self-lit (emission = the albedo pattern at `glow`), relief by a bump, maria and craters
+    linked into the colour (not a flat grey ball); the asset QA does not read it as a uniform or flat material."""
+    res = run_blender(tmp_path, """
+        from worldkit import lookdev, prims, modeling
+        m = lookdev.lunar("moon", glow=2.2)
+        b = m.node_tree.nodes["Principled BSDF"]
+        vor = [n for n in m.node_tree.nodes if n.type == "TEX_VORONOI"]
+        col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
+        s = prims.uv_sphere("moon", 0.7, segments=32, rings=16, mat=m)
+        for c in list(s.users_collection): c.objects.unlink(s)
+        col.objects.link(s)
+        qa = [r["kind"] for r in modeling.qa(col, {})["rows"] if r["kind"] in ("uniform_albedo", "flat_material")]
+        RESULT = {"glow": b.inputs["Emission Strength"].default_value, "linked": [b.inputs[k].is_linked for k in
+                  ("Base Color", "Emission Color", "Normal")], "craters": len(vor), "tag": bool(m.get("wk_lunar")), "qa": qa,
+                  "same": lookdev.lunar("moon") is m}
+    """)
+    assert abs(res["glow"] - 2.2) < 1e-6 and res["linked"] == [True, True, True]
+    assert res["craters"] == 3 and res["tag"] and res["qa"] == [] and res["same"]

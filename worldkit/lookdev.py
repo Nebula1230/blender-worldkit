@@ -369,6 +369,81 @@ def starfield(name, base=(0.010, 0.014, 0.035), density=14.0, size=0.12, strengt
     return m
 
 
+def lunar(name, glow=2.0, maria=1.4, craters=((5.0, 1.0), (13.0, 0.6), (34.0, 0.35)), highland=0.78, mare=0.3,
+          tint=(1.0, 0.98, 0.94), seed=0.0, bump=0.35):
+    """A moon's face on a sphere (object space): dark maria from a noise of `maria` cells across, over bright
+    highlands; craters at each (cells, weight) scale of a 3D Voronoi, every cell one crater of its own radius with a
+    darker bowl floor and a bright raised rim (albedo and a bump height); fine mottling. Self-lit: the albedo is
+    also its emission at `glow` (a moon reads luminous, not a plaster ball: 1.2 looked matte grey under AgX in the
+    moon pool, 2026-12-06), so its maria and craters stay legible at any brightness."""
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    N, L = m.node_tree.nodes, m.node_tree.links
+    b = N["Principled BSDF"]
+    b.inputs["Roughness"].default_value = 0.95
+
+    def op(kind, a, bb=None, clamp=False):
+        n = N.new("ShaderNodeMath")
+        n.operation, n.use_clamp = kind, clamp
+        for i, v in enumerate((a, bb)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                n.inputs[i].default_value = v
+            else:
+                L.new(v, n.inputs[i])
+        return n.outputs[0]
+
+    tc = N.new("ShaderNodeTexCoord")
+    co = N.new("ShaderNodeVectorMath")
+    co.operation = "ADD"
+    co.inputs[1].default_value = (seed * 5.37, seed * 2.11, seed * 3.73)
+    L.new(tc.outputs["Object"], co.inputs[0])
+    noise = N.new("ShaderNodeTexNoise")                           # the maria: smooth-edged dark seas
+    noise.inputs["Scale"].default_value, noise.inputs["Detail"].default_value = maria, 5.0
+    noise.inputs["Roughness"].default_value = 0.55
+    L.new(co.outputs[0], noise.inputs["Vector"])
+    sea = N.new("ShaderNodeMapRange")
+    sea.clamp, sea.interpolation_type = True, "SMOOTHSTEP"
+    sea.inputs["From Min"].default_value, sea.inputs["From Max"].default_value = 0.47, 0.56
+    L.new(noise.outputs["Fac"], sea.inputs["Value"])
+    albedo = op("ADD", op("MULTIPLY", sea.outputs["Result"], mare - highland), highland)
+    fine = N.new("ShaderNodeTexNoise")                            # regolith mottling
+    fine.inputs["Scale"].default_value, fine.inputs["Detail"].default_value = 18.0, 8.0
+    L.new(co.outputs[0], fine.inputs["Vector"])
+    albedo = op("MULTIPLY", albedo, op("ADD", op("MULTIPLY", fine.outputs["Fac"], 0.3), 0.85))
+    height = None
+    for cells, w in craters:
+        vor = N.new("ShaderNodeTexVoronoi")
+        vor.feature, vor.inputs["Scale"].default_value = "F1", cells
+        L.new(co.outputs[0], vor.inputs["Vector"])
+        sep = N.new("ShaderNodeSeparateColor")
+        L.new(vor.outputs["Color"], sep.inputs["Color"])
+        rad = op("ADD", op("MULTIPLY", sep.outputs[0], 0.26), 0.12)          # this crater's radius (cells)
+        t = op("DIVIDE", vor.outputs["Distance"], rad)
+        floor = op("SUBTRACT", 1.0, t, clamp=True)                           # 1 at the centre, 0 at the rim
+        rim = op("SUBTRACT", 1.0, op("DIVIDE", op("ABSOLUTE", op("SUBTRACT", t, 1.0)), 0.3), clamp=True)
+        shade = op("ADD", op("SUBTRACT", 1.0, op("MULTIPLY", floor, 0.35 * w)), op("MULTIPLY", rim, 0.3 * w))
+        albedo = op("MULTIPLY", albedo, shade)
+        h = op("MULTIPLY", op("SUBTRACT", op("MULTIPLY", rim, 0.7), floor), w)
+        height = h if height is None else op("ADD", height, h)
+    rgb = N.new("ShaderNodeCombineColor")
+    for i in range(3):
+        L.new(op("MULTIPLY", albedo, tint[i]), rgb.inputs[i])
+    L.new(rgb.outputs["Color"], b.inputs["Base Color"])
+    L.new(rgb.outputs["Color"], b.inputs["Emission Color"])
+    b.inputs["Emission Strength"].default_value = glow
+    bp = N.new("ShaderNodeBump")
+    bp.inputs["Strength"].default_value = bump
+    L.new(height, bp.inputs["Height"])
+    L.new(bp.outputs["Normal"], b.inputs["Normal"])
+    m["wk_lunar"] = True
+    return m
+
+
 def came_cover(cells, lead, samples=4000, seed=0):
     """Share of a stained glass covered by its lead: 2D Voronoi panes, `cells` per metre (one random point per unit
     cell, as Blender's Voronoi at randomness 1), cames `lead` m wide centred on the pane edges. Pure Python: the

@@ -330,9 +330,11 @@ I.review_cameras(room, collection=col)                                        # 
 I.dust_motes(room, N, count=2500, z0=0.3, z1=4.8, start=START, clear=(0, 1.6, 1.0))  # lit, periodic, none by the lens
 I.steps(room, "+y", n=3, rise=0.2, tread=0.3, top=0.62, s0=-5.6, s1=3.3)      # a quay descending into the room
 I.swing_open(leaf, 1.65, N, gate=loops.window(c, w), hinge="min")            # a door leaf on its measured hinge
+I.spill(room, 0.7, 0, 3.1, (-3, 0, 0.35), energy=90, gate=g, rest=0.08, N=N)   # unseen light behind an opening
 I.afloat(lamp, N, seed=j, drift=0.18, bob=0.008, tilt=0.06)                   # drifting, bobbing, rocking on water
 room.air(z0=0.36, z1=0.95)                                                    # a slab of the room: mist on water
 lookdev.starfield("sky", density=14, size=0.12, strength=5)                   # a night sky on a vault
+lookdev.lunar("moon", glow=2.2)                                               # maria, rimmed craters, self-lit
 ph.box_material("slate", "castle_wall_slates", 2.0, wet=(0.47, 0.08))        # soaked below a tide line
 water.pool(room, 0.35, water.pool_material("lake", N, rings=[(x, y)], ring_gate=loops.window(c, w)))
 ```
@@ -346,7 +348,11 @@ the bottom) and swings it from a pivot empty at its chain's anchor or its own to
 `candle` reads the wick from `top_of` (the top face of the highest mesh part).
 `steps` sweeps the flight's cross-section along the wall (`prims.sweep`'s profile x runs along the room's -y).
 `swing_open` hinges a leaf at its measured edge on a pivot empty under the leaf's own parent (scans put a leaf's
-origin anywhere). `afloat` keeps everything periodic: keep floating things `drift` m from what they must not
+origin anywhere). `spill` is light waiting behind an opening: an area light unseen by camera and glossy rays
+(sceneqa `mirrored_light` flags any bare area light, not tagged `wk_fixture`, straight above a `wk_glossy` mirror:
+its reflection is a white card), its power rest..full with the opening's gate; place it high, out of the camera's
+and the hero's path. `lookdev.lunar` is self-lit by its own albedo (maria, rimmed craters at three scales), so it
+reads luminous and detailed at once. `afloat` keeps everything periodic: keep floating things `drift` m from what they must not
 cross. `water.pool_material` is a dark mirror tagged `wk_glossy` (the asset QA's flat/uniform checks treat a
 `wk_glossy` material as reflection, not colour) whose ripples and rings are periodic in the loop. `dust_motes` are never emissive (diffuse + translucent): they show only where a beam catches them, and
 stay inside their bounds wherever they drift; `clear` keeps a tube along the camera's path free (a speck by the

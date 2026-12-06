@@ -31,6 +31,8 @@ Checks (each issue: kind, object, frame, value, hint):
   subject_cut       a subject listed in the shot (scene["worldkit_subjects"]) not whole in frame
   light_card_off    a light card no longer at its placed distance from its subject (it jumped when parented)
   light_spill       a light card (area, spot, point) lights another surface in frame > 2x more than its subject
+  mirrored_light    a bare area light (glossy-visible, not tagged wk_fixture) straight above a wk_glossy mirror
+                    (still water, a polished floor): its reflection reads as a floating white card
   hero_framing      the hero's screen track leaves the safe frame (camera.finalize numbers)
   volume_veil       one volume veils > 20 % of the frame with optical depth > 0.3 (a sheet, a disc, "glass")
   haze_dense        the volumes' mean optical depth along the view is above 0.35 (milky veil, grey shadows)
@@ -333,6 +335,33 @@ def haze_rays(sc, cam, vols, uv=GRID5, frame=None):
             k = 0.67 if ob.get("worldkit_atmos") else 1.0
             tot += (_volume_density(m) or 0.0) * k * _chord(ob, o, d, far)
         out.append(tot)
+    return out
+
+
+def mirrored_lights(sc, dg=None):
+    """Bare area lights over a mirror: (light, mirror) for every area light seen by glossy rays and not tagged
+    wk_fixture (the face of a visible fitting: a fluorescent's diffuser) that hangs straight above a mesh with a
+    wk_glossy material (still water, a wet or polished floor). Its reflection is a floating white card (the moon
+    pool's door spill, 2026-12-06): make it unseen (ob.visible_glossy = False; interiors.spill) or give it a fixture."""
+    dg = dg or bpy.context.evaluated_depsgraph_get()
+    mirrors = [o for o in sc.objects if o.type == "MESH" and not o.hide_render
+               and any(s.material is not None and s.material.get("wk_glossy") for s in o.material_slots)]
+    out = []
+    for L in sc.objects:
+        if (L.type != "LIGHT" or L.data.type != "AREA" or L.hide_render or not getattr(L, "visible_glossy", True)
+                or L.get("wk_fixture")):
+            continue
+        if L.data.energy <= 0 and not (L.data.animation_data and L.data.animation_data.drivers):
+            continue
+        p = L.matrix_world.translation
+        for o in mirrors:
+            ev = o.evaluated_get(dg)
+            inv = ev.matrix_world.inverted()
+            d = (inv.to_3x3() @ Vector((0, 0, -1))).normalized()
+            hit, *_ = ev.ray_cast(inv @ p, d)
+            if hit:
+                out.append((L, o))
+                break
     return out
 
 
@@ -700,6 +729,14 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: light spill check skipped ({type(e).__name__}: {e})")
     lap("light_spill")
+    try:                                                  # a bare emitter mirrored by still water as a white card
+        for L, o in mirrored_lights(sc):
+            add("mirrored_light", L.name, f0, o.name,
+                f"a bare area light over {o.name} (a mirror): its reflection is a white card; make it unseen "
+                "(visible_glossy False, interiors.spill) or tag it wk_fixture if a fitting's face is in frame")
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: mirrored light check skipped ({type(e).__name__}: {e})")
+    lap("mirrored_light")
     try:                                                  # a volume that covers the frame like a sheet
         if vols and cam is not None:
             mid = (f0 + f1) // 2

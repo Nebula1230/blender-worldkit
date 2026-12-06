@@ -1069,6 +1069,34 @@ def swing_open(leaf, angle, N, gate=None, hinge="min", start=1, collection=None)
     return piv
 
 
+def spill(room, s, y, z, toward, energy=80.0, size=(1.2, 1.2), colour=(0.72, 0.8, 1.0), gate=None, rest=0.0,
+          spread_deg=None, N=None, start=1, collection=None, name=None):
+    """Light waiting behind an opening (a door, a shutter, a curtain): an area light at corridor (s, y, z) aimed at
+    the corridor point `toward` (s, y, z), its power `energy` times (rest + (1 - rest)*gate) when `gate` is a driver
+    expression (e.g. loops.window: it floods through as the door swings open, periodic in N). It is unseen: no
+    camera or glossy rays (a bare emitter over still water read as a white card in the lake, 2026-12-06). Keep it out
+    of the camera's and the hero's path (place it high, aimed down through the opening). Returns the light object."""
+    from . import loops
+    ld = bpy.data.lights.new(name or "spill", "AREA")
+    ld.shape, ld.size, ld.size_y = "RECTANGLE", size[0], size[1]
+    ld.energy, ld.color = energy, colour
+    if spread_deg is not None and hasattr(ld, "spread"):
+        ld.spread = math.radians(spread_deg)
+    ob = bpy.data.objects.new(ld.name, ld)
+    (collection or bpy.context.collection).objects.link(ob)
+    p, _ = room.frame(s, y, z)
+    t, _ = room.frame(*toward)
+    ob.location = p
+    ob.rotation_euler = (t - p).to_track_quat("-Z", "Y").to_euler()
+    ob.visible_camera = False
+    ob.visible_glossy = False
+    if gate is not None:
+        if N is None:
+            raise ValueError(f"spill {ld.name}: a gate needs the loop length N")
+        loops.driver(ld, "energy", None, N, f"{energy:.3f}*({rest:.4f} + {1 - rest:.4f}*{gate})", start=start)
+    return ob
+
+
 def afloat(ob, N, start=1, seed=0, drift=0.25, bob=0.012, tilt=0.05, laps=(1, 2), bob_laps=11):
     """Float `ob` on water: it drifts on its own closed path (up to `drift` m from where it is, `laps` per loop),
     bobs `bob` m and rocks `tilt` radians, all periodic in `N` frames (drivers around its current place). Keep it
