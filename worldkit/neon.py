@@ -26,6 +26,7 @@ from mathutils import Vector
 MIN_SAT = 0.4        # displayed HSV saturation a lit tube keeps (QA neon_white); its colour's own must reach 0.55
 DRIVE = "neon_drive"  # the Value node holding a neon material's camera strength (what neon.pulse drives)
 SLEEVE = "wk_sleeve"  # face attribute marking a tube's glow sleeve (1) in a neon material
+GLOW_FALLOFF = 6.0    # the sleeve's glow ~ cos(view angle)**this: a halo hugging the tube, not a fat tube
 _PROC = {}
 
 
@@ -132,7 +133,8 @@ def material(name, colour, strength=0.5, core=0.08, spill=8.0, glow=0.5):
     L.new(gain.outputs[0], st.inputs[1])
     L.new(st.outputs[0], b.inputs["Emission Strength"])
     # the glow sleeve (faces whose SLEEVE attribute is 1, neon.ring glow=): pure colour, dimmer than the tube (so it
-    # stays saturated), densest along the tube and fading to the sleeve's silhouette, seen by camera and glossy
+    # stays saturated), densest along the tube and fading steeply to the sleeve's silhouette, ADDED over a clear
+    # sleeve (the tube shows through; an opaque mix made thick solid tubes, 2026-12-06), seen by camera and glossy
     # rays only (no shadow, no extra light). It is the colour halo a lens and the air give real neon.
     att = N.new("ShaderNodeAttribute")
     att.attribute_type = "GEOMETRY"
@@ -145,24 +147,27 @@ def material(name, colour, strength=0.5, core=0.08, spill=8.0, glow=0.5):
     L.new(lw2.outputs["Facing"], inv2.inputs[1])
     fall = N.new("ShaderNodeMath")
     fall.operation = "POWER"
-    fall.inputs[1].default_value = 3.0
+    fall.inputs[1].default_value = GLOW_FALLOFF
     L.new(inv2.outputs[0], fall.inputs[0])
     alpha = N.new("ShaderNodeMath")
     alpha.operation = "MULTIPLY"
     L.new(fall.outputs[0], alpha.inputs[0])
     L.new(seen2.outputs[0], alpha.inputs[1])
-    em = N.new("ShaderNodeEmission")
-    em.inputs["Color"].default_value = (*colour, 1)
     gs = N.new("ShaderNodeMath")
     gs.operation = "MULTIPLY"
     gs.inputs[1].default_value = glow
     L.new(drive.outputs[0], gs.inputs[0])
-    L.new(gs.outputs[0], em.inputs["Strength"])
+    gs2 = N.new("ShaderNodeMath")
+    gs2.operation = "MULTIPLY"
+    L.new(gs.outputs[0], gs2.inputs[0])
+    L.new(alpha.outputs[0], gs2.inputs[1])
+    em = N.new("ShaderNodeEmission")
+    em.inputs["Color"].default_value = (*colour, 1)
+    L.new(gs2.outputs[0], em.inputs["Strength"])
     tr = N.new("ShaderNodeBsdfTransparent")
-    sleeve = N.new("ShaderNodeMixShader")
-    L.new(alpha.outputs[0], sleeve.inputs[0])
-    L.new(tr.outputs[0], sleeve.inputs[1])
-    L.new(em.outputs[0], sleeve.inputs[2])
+    sleeve = N.new("ShaderNodeAddShader")
+    L.new(tr.outputs[0], sleeve.inputs[0])
+    L.new(em.outputs[0], sleeve.inputs[1])
     out = N.new("ShaderNodeMixShader")
     L.new(att.outputs["Fac"], out.inputs[0])
     L.new(b.outputs[0], out.inputs[1])
@@ -198,9 +203,9 @@ def ring(name, radius=1.9, tube=0.045, colour=(1.0, 0.02, 0.45), strength=0.5, c
          segments=96, tube_segments=12, collection=None, channel_mat=None, spill=8.0, glow=None):
     """A neon halo: a tube of radius `tube` on a circle of `radius` (local YZ plane), sitting in a U channel
     (channel=True) with two horizontal mounts `mount` m long to the walls at +-Y (0: none), wrapped in a glow sleeve
-    `glow` m thick (default 0.8 * tube; 0: none). Returns the object (tube material in slot 0: its own, for
+    `glow` m thick (default 0.6 * tube; 0: none). Returns the object (tube material in slot 0: its own, for
     neon.pulse)."""
-    glow = 0.8 * tube if glow is None else glow
+    glow = 0.6 * tube if glow is None else glow
     bm = bmesh.new()
     S, T = segments, tube_segments
     sleeve = bm.faces.layers.float.new(SLEEVE)

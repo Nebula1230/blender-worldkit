@@ -317,7 +317,8 @@ Colour survives the view transform only at low radiance: under AgX a magenta tub
 rays see the DRIVE value (what `pulse` drives; keep it under `fit_strength`, or pulse with `of_fit=True` and
 fractions), every other ray sees it times `spill`, which lights the walls and the haze in the tube's colour. A
 ring wraps its tube in a glow sleeve (faces tagged `neon.SLEEVE`, `glow=` thickness): the pure colour, fading to
-its silhouette, seen by the camera only: the halo a lens gives real neon. Keep the room dark and its haze thin.
+its silhouette and added over the tube (never covering it), seen by the camera only: the halo a lens gives real
+neon. Keep the room dark and its haze thin.
 
 ## paper: printed paper and an origami crane
 

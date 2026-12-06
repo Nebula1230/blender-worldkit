@@ -445,6 +445,7 @@ def test_neon_camera_strength_and_spill(tmp_path):
         out = nt.nodes["Material Output"].inputs["Surface"].links[0].from_node
         RESULT = {"of_fit": [e2, round(0.5 * fc_, 3)], "sleeve": [tags.count(0.0), tags.count(1.0), len(tags)], "bare": len(rn.data.polygons),
                   "out_fac": out.inputs[0].links[0].from_node.type,
+                  "sleeve_shader": out.inputs[2].links[0].from_node.type,
                   "sleeve_r": max(v.co.x for v in r.data.vertices),"drive": drive.name, "unseen": gain.inputs[2].default_value, "seen": gain.inputs[3].default_value,
                   "factor_from": gain.inputs["Factor"].links[0].from_node.type,
                   "driven": nt.animation_data.drivers[0].data_path,
@@ -456,7 +457,8 @@ def test_neon_camera_strength_and_spill(tmp_path):
     tube_faces = 96 * 12
     assert res["sleeve"][1] == tube_faces and res["sleeve"][0] == res["sleeve"][2] - tube_faces    # tube + sleeve
     assert res["bare"] == res["sleeve"][2] - tube_faces and res["out_fac"] == "ATTRIBUTE"
-    assert abs(res["sleeve_r"] - 0.04 * 1.8) < 1e-4
+    assert abs(res["sleeve_r"] - 0.04 * 1.6) < 1e-4
+    assert res["sleeve_shader"] == "ADD_SHADER"          # glow added over a clear sleeve: the tube shows through
     assert res["drive"] == "neon_drive" and res["unseen"] == 9.0 and res["seen"] == 1.0
     assert res["factor_from"] == "MATH" and res["driven"] == 'nodes["neon_drive"].outputs[0].default_value'
     assert 0.3 < res["fit"] < 3.0 and abs(res["sat_fit"] - 0.4) < 0.01
