@@ -396,3 +396,20 @@ def test_glow_lights_a_models_emissive_glass(tmp_path):
     """)
     assert res["a"] == ["glass"] and res["shared_strength"] == 6.0          # the body is not lit
     assert res["b_own"] and res["b_driven"] and res["slot_link"] == "OBJECT"
+
+
+def test_neon_white_out_is_caught(tmp_path):
+    """Saturated emission above neon.WHITE_OUT turns white under AgX (the first neon tunnel: strength 32 pulses,
+    white rings, 2026-12-06): the asset QA reads the value or the loop driver's steady glow over one period."""
+    res = run_blender(tmp_path, """
+        from worldkit import modeling, neon, prims
+        col = bpy.data.collections.new("wk_set"); bpy.context.scene.collection.children.link(col)
+        out = {}
+        for name, colour, kw in (("hot", (1, 0.2, 0.6), dict(base=4, peak=30)), ("ok", (1, 0.2, 0.6), {}),
+                                 ("white", (1, 1, 1), dict(base=20, peak=30)),
+                                 ("flash", (0.1, 0.5, 1), dict(flash=("max(0, cos(p))**40", 40, 40, 0.9)))):
+            ob = neon.ring(name, 1.0, 0.03, colour, collection=col)
+            neon.pulse(ob.data.materials[0], 240, 0, start=0, **kw)
+        RESULT = sorted(n for n, _s, _c in modeling.emission_white_out(col))
+    """)
+    assert res == ["hot_tube"], res

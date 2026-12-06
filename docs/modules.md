@@ -218,7 +218,8 @@ modeling.apply_lod(scene)                                  # render.py runs it o
   surface, missing or placeholder images, texture density (px/m) vs the asset's on-screen size, `mirror_floor`
   (≥ 3 m² of floor under roughness 0.2, read from constants or the roughness map's median: raise it or tag the
   material `wk_glossy`), `review_void` (a review camera whose view is > 10 % nothing: build what lies beyond, or
-  `interiors.vista`), `review_stand_in` (> 60 % of a review view is a stand-in: move the camera). Meshes tagged `wk_folded` (paper, sheet metal) keep their creases: no bevel, no razor
+  `interiors.vista`), `neon_white` (a saturated emission whose value or pulse (85th percentile over its loop) is
+above `neon.WHITE_OUT`: AgX bleaches it white), `review_stand_in` (> 60 % of a review view is a stand-in: move the camera). Meshes tagged `wk_folded` (paper, sheet metal) keep their creases: no bevel, no razor
   warning. Verdict ok / warn / fail per asset.
 - **Review:** a set seen from inside brings cameras tagged `wk_review_cam` (rendered 9:16); a library of ≥ 8 pieces
   gets one view per piece (≤ 48); otherwise `job.py --assets` renders 6 views per asset (4 orbits, a high one, a close-up) in a neutral studio on
@@ -306,7 +307,8 @@ seam = neon.material("seam", (0.25, 0.85, 1.0), strength=1.2)    # any emissive 
 A ring lies in its local YZ plane (place it with `Segment.place`: local X along the corridor); its tube material is
 its own (slot 0) so each ring pulses alone; `pulse_expr` chases along a row (unit i lags i*lag) and adds a fast
 sequential flash while a window is up. `loops.flicker(seed, depth)` is a periodic stutter to multiply a light or
-an emission by.
+an emission by. Neon reads as colour only in the dark and under `neon.WHITE_OUT` (12): light a neon room with its
+tubes, not fill lights, and keep its haze thin.
 
 ## paper: printed paper and an origami crane
 

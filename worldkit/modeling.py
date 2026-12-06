@@ -755,6 +755,40 @@ def review_void(col, rows=9, cols=16, far=200.0):
     return out
 
 
+def emission_white_out(col, frames=120, pct=0.85):
+    """[(material, strength, saturation)] of saturated emissive materials in `col` whose emission strength (its
+    value, or its loop driver's `pct` percentile over one period: what each pulse shows, not a brief flash) is
+    above neon.WHITE_OUT."""
+    import re
+    from . import loops, neon
+    out, seen = [], set()
+    for o in _meshes(col):
+        for slot in o.material_slots:
+            m = slot.material
+            if m is None or m.name in seen or not m.use_nodes:
+                continue
+            seen.add(m.name)
+            b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if b is None:
+                continue
+            ec = b.inputs["Emission Color"]
+            c = m.get("wk_neon") or (None if ec.is_linked else ec.default_value[:3])
+            if not c or max(c) <= 0 or 1 - min(c) / max(c) < 0.5:
+                continue
+            strength = b.inputs["Emission Strength"].default_value
+            ad = m.node_tree.animation_data
+            fc = next((d for d in (ad.drivers if ad else []) if "Emission Strength" in d.data_path), None)
+            per = re.search(r"\(frame-(-?\d+)\)/(\d+)\)", fc.driver.expression) if fc is not None else None
+            if per:                                                    # a loop driver: one period, sampled
+                start, N = int(per.group(1)), int(per.group(2))
+                vals = [v for i in range(frames) if (v := loops._driver_value(fc, start + i * N / frames)) is not None]
+                if vals:
+                    strength = sorted(vals)[min(len(vals) - 1, int(pct * len(vals)))]
+            if strength > neon.WHITE_OUT:
+                out.append((m.name, strength, 1 - min(c) / max(c)))
+    return out
+
+
 def floor_gloss(col, min_area=3.0, max_rough=0.2):
     """[(material, upward area m2, roughness)] of large floor-like surfaces whose roughness is under max_rough: they
     mirror every light like glass (the library's parquet scan, roughness 0.1, 2026-12-06). Glass, water and metals
@@ -880,6 +914,9 @@ def qa(col, entry):
         if sh["stand_in"] > 0.6:
             add("review_stand_in", cam, f"{sh['stand_in']:.0%} of the view is a stand-in, not the set",
                 "move or turn the review camera toward the set", "error")
+    for name, strength, sat in emission_white_out(col):
+        add("neon_white", name, f"a saturated emission ({sat:.0%}) at strength {strength:.1f}",
+            "AgX bleaches it white: keep it under worldkit.neon.WHITE_OUT (a flash may go white on purpose)", "warn")
     for name, a, r in floor_gloss(col):
         add("mirror_floor", name, f"{a} m2 of floor at roughness {r}",
             "it mirrors every light like glass: raise its roughness (polyhaven rough_add) or tag the material "

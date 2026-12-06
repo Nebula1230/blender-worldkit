@@ -3,8 +3,11 @@ aluminium channel with wall mounts, and chasing pulses as loop drivers.
 
     from worldkit import neon
     halo = neon.ring("halo0", radius=1.9, tube=0.045, colour=(1.0, 0.25, 0.7), mount=0.22)   # tube + channel + mounts
-    neon.pulse(halo.data.materials[0], N=1680, i=3, base=4, peak=30, laps=8, lag=0.7)        # a pulse chasing a row
-    strip = neon.material("seam", (0.2, 0.9, 1.0), strength=6)                                # any emissive strip
+    neon.pulse(halo.data.materials[0], N=1680, i=3, base=2.5, peak=7, laps=8, lag=0.7)       # a pulse chasing a row
+    strip = neon.material("seam", (0.2, 0.9, 1.0), strength=2)                                # any emissive strip
+
+Neon reads as colour only in the dark and under WHITE_OUT (AgX bleaches brighter emission): light the room with
+the tubes, not with fill lights, and keep haze thin.
 
 A ring lies in its local YZ plane (axis along local X, origin at its centre): place it across a corridor with its
 X along the corridor. The tube is slot 0 (its own material, so each ring pulses alone), the channel and mounts
@@ -17,9 +20,13 @@ import bpy
 from mathutils import Vector
 
 
-def material(name, colour, strength=20.0, core=0.6):
-    """A lit tube: emission `colour` at `strength`, whiter toward the middle of the tube as seen from the camera
-    (`core`: how white; real neon and LED tubes clip to white at their core), dark glass when off."""
+WHITE_OUT = 12.0     # emission strength above which AgX's path to white bleaches a saturated colour (QA neon_white)
+
+
+def material(name, colour, strength=6.0, core=0.2):
+    """A lit tube: emission `colour` at `strength`, a little whiter toward the middle of the tube as seen from the
+    camera (`core`), dark glass when off. Keep strength under WHITE_OUT: AgX turns brighter colour white (the loop
+    room's first tunnel at 32 with core 0.6: white rings in a grey haze, 2026-12-06)."""
     m = bpy.data.materials.get(name)
     if m is not None:
         return m
@@ -52,9 +59,9 @@ def material(name, colour, strength=20.0, core=0.6):
 
 
 def channel_material(name="neon_channel"):
-    """Brushed dark aluminium for channels, brackets and mounts."""
+    """Black anodised aluminium for channels, brackets and mounts (it disappears; the tube reads)."""
     from . import lookdev
-    return lookdev.varied(name, (0.09, 0.09, 0.1), 0.32, var=0.25, scale=60.0, rough_var=0.1, Metallic=1.0)
+    return lookdev.varied(name, (0.025, 0.025, 0.028), 0.38, var=0.25, scale=60.0, rough_var=0.1, Metallic=1.0)
 
 
 def _channel_profile(tube):
@@ -65,7 +72,7 @@ def _channel_profile(tube):
             (lip, -w + t), (lip, -w)]
 
 
-def ring(name, radius=1.9, tube=0.045, colour=(1.0, 0.3, 0.7), strength=20.0, channel=True, mount=0.0,
+def ring(name, radius=1.9, tube=0.045, colour=(1.0, 0.3, 0.7), strength=6.0, channel=True, mount=0.0,
          segments=96, tube_segments=12, collection=None, channel_mat=None):
     """A neon halo: a tube of radius `tube` on a circle of `radius` (local YZ plane), sitting in a U channel
     (channel=True) with two horizontal mounts `mount` m long to the walls at +-Y (0: none). Returns the object
@@ -123,10 +130,10 @@ def ring(name, radius=1.9, tube=0.045, colour=(1.0, 0.3, 0.7), strength=20.0, ch
     return ob
 
 
-def pulse_expr(i, base=4.0, peak=30.0, laps=8, lag=0.7, sharp=3, flash=None):
+def pulse_expr(i, base=2.5, peak=7.0, laps=8, lag=0.7, sharp=3, flash=None):
     """Expression of the loop phase p: `base` glow plus a pulse `laps` times round the loop, unit i of a row lagging
     i*lag rad behind the one before (it chases along the row). flash: (window expression, amount, laps, lag): a
-    fast sequential flash while the window is up (a room's peak)."""
+    fast sequential flash while the window is up (a room's peak; a flash may go white: it is a beat)."""
     e = f"{base:.3f} + {peak:.3f}*max(0, cos(p*{int(laps)} - {i * lag:.3f}))**{int(sharp)}"
     if flash:
         w, amount, flaps, flag = flash
@@ -134,7 +141,7 @@ def pulse_expr(i, base=4.0, peak=30.0, laps=8, lag=0.7, sharp=3, flash=None):
     return e
 
 
-def pulse(mat, N, i, base=4.0, peak=30.0, laps=8, lag=0.7, sharp=3, flash=None, start=1):
+def pulse(mat, N, i, base=2.5, peak=7.0, laps=8, lag=0.7, sharp=3, flash=None, start=1):
     """Drive a neon material's Emission Strength with pulse_expr (periodic in N). Returns the expression."""
     from . import loops
     e = pulse_expr(i, base, peak, laps, lag, sharp, flash)
