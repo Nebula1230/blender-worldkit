@@ -13,6 +13,7 @@ included) in microseconds and link the object to `collection` (default: the acti
     prims.sweep("cornice", prims.section("cornice"), prims.arc_points(17.0, 0, 0.8, z=5.2), mat=oak)  # mouldings
     prims.arch_portal("door", 2.4, 3.6, 4.4, 5.5, 0.5, mat=stone, trim=marble)   # moulded arch, keystone
     prims.lathe("baluster", [(0.04, 0), (0.04, 0.06), (0.02, 0.2), (0.045, 0.45), (0.02, 0.8), (0.04, 0.85)])
+    prims.pedestal("plinth", 0.5, 0.5, 1.1, mat=marble, trim=dark_marble, plaque=brass)   # a gallery pedestal
 
 tests/test_prims.py forbids bpy.ops.mesh.primitive_* in the engine (worldkit/, examples excepted).
 """
@@ -302,6 +303,50 @@ def lathe(name, profile, mat=None, collection=None, segments=24, location=None, 
     bm = bmesh.new()
     lathe_bm(bm, profile, segments)
     return _finish(name, bm, mat, collection, location, None, parent)
+
+
+# ------------------------------------------------------------------ a gallery pedestal
+def _slab(bm, sx, sy, z0, z1, bevel, mi, y0=0.0):
+    before = set(bm.faces)
+    r = bmesh.ops.create_cube(bm, size=1.0)
+    vs = r["verts"]
+    for v in vs:
+        v.co = Vector((v.co.x * sx, v.co.y * sy + y0, z0 + (v.co.z + 0.5) * (z1 - z0)))
+    if bevel:
+        es = list({e for v in vs for e in v.link_edges})
+        bmesh.ops.bevel(bm, geom=es, offset=bevel, segments=2, affect="EDGES", profile=0.6, clamp_overlap=True)
+    for f in bm.faces:                                     # every face made here (a bevel replaces the cube's)
+        if f not in before:
+            f.material_index = mi
+
+
+def pedestal(name, width, depth, height, mat=None, trim=None, plaque=None, base=0.1, cap=0.07, overhang=0.035,
+             collection=None, location=None):
+    """A gallery pedestal: a shaft `width` x `depth` (material `mat`) on a moulded base `base` m tall, under a cap
+    `cap` m tall overhanging by `overhang` (`trim`, default mat), its top at `height`; plaque: a material for a
+    small label plate on the front (-Y) face. Origin at the floor centre; ob["wk_top"] = height (what stands on it
+    goes there)."""
+    if height <= base + cap + 0.05:
+        raise ValueError(f"pedestal {name}: {height} m is no taller than its base and cap")
+    o = overhang
+    bm = bmesh.new()
+    _slab(bm, width + 2 * o, depth + 2 * o, 0.0, base * 0.55, 0.01, 1)
+    _slab(bm, width + o, depth + o, base * 0.55, base, 0.015, 1)
+    _slab(bm, width, depth, base, height - cap, 0.004, 0)
+    _slab(bm, width + o, depth + o, height - cap, height - cap * 0.55, 0.012, 1)
+    _slab(bm, width + 2 * o, depth + 2 * o, height - cap * 0.55, height, 0.008, 1)
+    if plaque is not None:
+        pw, ph_ = min(0.22, width * 0.5), 0.07
+        zc = height - cap - 0.16
+        _slab(bm, pw, 0.006, zc - ph_ / 2, zc + ph_ / 2, 0.002, 2, y0=-depth / 2 - 0.003)
+    bm.normal_update()
+    box_uv(bm, None, 1.0)
+    mats = [mat, trim or mat] + ([plaque] if plaque is not None else [])
+    ob = _finish(name, bm, None, collection, location)
+    for m in mats:
+        ob.data.materials.append(m)
+    ob["wk_top"] = height
+    return ob
 
 
 # ------------------------------------------------------------------ an arched doorway in a wall

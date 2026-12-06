@@ -369,6 +369,38 @@ def starfield(name, base=(0.010, 0.014, 0.035), density=14.0, size=0.12, strengt
     return m
 
 
+def laylight(name, colour=(0.9, 0.94, 1.0), strength=1.0, frost=0.25, scale=1.5, seed=0.0):
+    """A museum laylight: frosted glass lit from a skylight above, seen from below: a soft even glow `strength` of
+    `colour`, varied `frost` (0..1) by a world-space noise `scale` m across (dust, uneven frosting), over a pale base.
+    Tagged wk_laylight (an emissive ceiling the camera sees: sceneqa emissive_visible)."""
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    N, L = m.node_tree.nodes, m.node_tree.links
+    b = N["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (*colour, 1)
+    b.inputs["Roughness"].default_value = 0.6
+    b.inputs["Emission Color"].default_value = (*colour, 1)
+    geo = N.new("ShaderNodeNewGeometry")
+    off = N.new("ShaderNodeVectorMath")
+    off.operation = "ADD"
+    off.inputs[1].default_value = (seed * 5.3, seed * 2.9, seed * 1.7)
+    L.new(geo.outputs["Position"], off.inputs[0])
+    nz = N.new("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 1.0 / max(1e-3, scale)
+    nz.inputs["Detail"].default_value = 4.0
+    L.new(off.outputs[0], nz.inputs["Vector"])
+    mr = N.new("ShaderNodeMapRange")
+    mr.inputs["From Min"].default_value, mr.inputs["From Max"].default_value = 0.3, 0.7
+    mr.inputs["To Min"].default_value, mr.inputs["To Max"].default_value = strength * (1 - frost), strength
+    L.new(nz.outputs["Fac"], mr.inputs["Value"])
+    L.new(mr.outputs["Result"], b.inputs["Emission Strength"])
+    m["wk_laylight"] = True
+    return m
+
+
 def night_clouds(name, N=None, start=1, base=(0.004, 0.006, 0.011), glow=(0.15, 0.125, 0.105), strength=1.0,
                  scale=0.3, detail=6.0, cover=(0.38, 0.72)):
     """A night sky of low cloud for a ceiling or a dome: dark gaps (`base`) and cloud lit from below by a city's

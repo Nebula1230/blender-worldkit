@@ -43,6 +43,8 @@ Checks (each issue: kind, object, frame, value, hint):
                     (worldkit.crowd.frame_edge_people; shot.run moves free people clear: crowd.clear_frame_edges)
   people_at_lens    a person in frame closer than 1.5 m to the lens (a blurred skin-coloured blob)
   props_at_lens     scattered props (instance points) within 2.5 m of the camera path (shot.run hides them)
+  moving_at_lens    a small moving mesh (debris of a burst, a lifted book, a floating lamp) within 0.3 m of
+                    the lens on a sampled frame (every 4th): a blurred blob across the frame
   few_people        fewer readable people (>= `person_px` tall, in frame) than the shot asks for
                     (scene["worldkit_min_people"]); counts per sampled frame are always reported
 The report also carries the camera per frame (position, view direction, lens), so `compare_cameras` /
@@ -84,6 +86,13 @@ def _classifier(scene):
         return lambda ob: passes.class_of(ob)
     except Exception:                                    # noqa: BLE001
         return lambda ob: None
+
+
+def ground_objects(sc, cls):
+    """The meshes classed ground or monument that render: a hidden helper (the solid a fracture was cut from, a
+    stand-in) is not ground: the shatter hall's hidden statue solid read as a floor 0.17 m under
+    the lens, a 157 px smear that no frame shows (2026-12-07)."""
+    return [o for o in sc.objects if o.type == "MESH" and cls(o) in GROUND_LIKE and not o.hide_render]
 
 
 def _ground_bvh(objs, region=None, skip=None):
@@ -365,6 +374,37 @@ def mirrored_lights(sc, dg=None):
     return out
 
 
+def moving_at_lens(sc, cam, frames, near=0.3, max_size=1.5, reach=6.0):
+    """[(object name, frame, clearance m)] for small moving meshes (largest side <= max_size: debris, a lifted book,
+    a floating lamp; keyed, driven or constrained) whose bounds come within `near` m of the lens on one of `frames`
+    (the worst frame each). A frame is evaluated only when the camera is within `reach` m of some mover's place at
+    the current frame (the scene is not stepped through where nothing can come near)."""
+    from . import track as _tr
+    movers = [o for o in sc.objects if o.type == "MESH" and not o.hide_render and getattr(o, "visible_camera", True)
+              and _moves(o) and 0.0 < max(o.dimensions) <= max_size]
+    if not movers or cam is None:
+        return []
+    home = {o.name: o.matrix_world.translation.copy() for o in movers}
+    keep = sc.frame_current
+    worst = {}
+    for f in frames:
+        eye = _tr.camera_at(cam, f)[0].translation.copy()
+        near_ones = [o for o in movers if (home[o.name] - eye).length < reach]
+        if not near_ones:
+            continue
+        sc.frame_set(f)
+        for o in near_ones:
+            M = o.matrix_world
+            pts = [M @ Vector(b) for b in o.bound_box]
+            c = sum(pts, Vector()) / 8.0
+            rad = max((q - c).length for q in pts)
+            d = (c - eye).length - rad
+            if d < near and (o.name not in worst or d < worst[o.name][1]):
+                worst[o.name] = (f, d)
+    sc.frame_set(keep)
+    return sorted(((n, f, round(d, 3)) for n, (f, d) in worst.items()), key=lambda r: r[2])
+
+
 def light_spill(sc, dg, cam, light, n=96, reach=60.0):
     """A local light (area, spot, point: a light card) that lights something else much more than its subject: the
     brightest irradiance (cos x cos / r^2, sampled over its emission cone) on any other surface the camera sees,
@@ -584,7 +624,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     f0, f1 = sc.frame_start, sc.frame_end
     frames = frames or sorted({f0, (f0 + f1) // 2, f1})
     keep = sc.frame_current
-    ground = [o for o in sc.objects if o.type == "MESH" and cls(o) in GROUND_LIKE]
+    ground = ground_objects(sc, cls)
     movers = [o for o in sc.objects if o.parent is None and cls(o) in PEOPLE_LIKE and not o.hide_render
               and not o.get("wk_set_in")                 # set into a course / a wall on purpose (a hero block)
               and (o.type == "MESH" or (o.type == "EMPTY" and o.instance_collection))]
@@ -849,6 +889,14 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: instance points check skipped ({type(e).__name__}: {e})")
     lap("instance_points")
+    try:                                                  # a moving piece (debris, a lifted book) at the lens
+        if cam is not None:
+            for name, fr, d in moving_at_lens(sc, cam, range(f0, f1 + 1, 4)):
+                add("moving_at_lens", name, fr, d, f"a moving object {max(d, 0.0):.2f} m from the lens: a blurred blob "
+                    "across the frame (keep the camera's path clear: fracture.burst clear=, interiors.lift out=)")
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: moving-at-lens check skipped ({type(e).__name__}: {e})")
+    lap("moving_at_lens")
     try:                                                  # people sliced by the frame edge, or a body at the lens
         from . import crowd as _crowd
         for r in _crowd.frame_edge_people(sc, (f0, f1), cls):

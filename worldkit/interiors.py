@@ -135,6 +135,28 @@ class Segment:
             return a * self.radius
         return q.x * math.cos(self.heading) + q.y * math.sin(self.heading)
 
+    def local(self, p):
+        """(s, y, z) corridor coordinates of the world point p (the inverse of frame)."""
+        q = Vector(p) - self.origin
+        if self.radius:
+            return self._s_of(p), math.hypot(q.x, q.y) - self.radius, q.z
+        h = self.heading
+        return self._s_of(p), q.x * math.sin(h) - q.y * math.cos(h), q.z
+
+    def clamp(self, p, s=None, y=None, z=None, floors=()):
+        """The world point p moved into the ranges s, y, z (each (lo, hi) or None: free): a flying piece kept in
+        the room (fracture.burst limit=). floors: raised floors (s0, s1, y0, y1, top), a pedestal or a step: over
+        one, z is at least its top."""
+        c = list(self.local(p))
+        for i, rng in enumerate((s, y, z)):
+            if rng is not None:
+                lo, hi = rng
+                c[i] = (lo + hi) / 2 if lo > hi else min(max(c[i], lo), hi)
+        for s0, s1, y0, y1, top in floors:
+            if s0 <= c[0] <= s1 and y0 <= c[1] <= y1:
+                c[2] = max(c[2], top)
+        return self.frame(*c)[0]
+
     def air(self, inset=0.02, collection=None, steps=24, z0=None, z1=None, name=None):
         """A closed mesh filling the room (for volumes.haze_mesh), `inset` inside the shell; z0..z1 a slab of it
         (mist lying on water: z0 the surface, z1 its top)."""
@@ -623,21 +645,25 @@ def gallery(room, side, z, depth, mat=None, trim=None, posts=4, rail=True, s0=No
     return out
 
 
-def coffered_ceiling(room, every=1.5, along=(-1.1, 0.0, 1.1), depth=0.22, width=0.24, mat=None, collection=None):
-    """Beams across the room every `every` m and along it at offsets `along`, `depth` below the ceiling: coffers."""
+def coffered_ceiling(room, every=1.5, along=(-1.1, 0.0, 1.1), depth=0.22, width=0.24, mat=None, collection=None,
+                     span=None, z=None, name=None):
+    """Beams across the room every `every` m and along it at offsets `along`, `depth` below the ceiling: coffers.
+    span: (y0, y1) the cross beams run between (default wall to wall: the glazing bars of a laylight are a finer
+    grid over its strip only); z: the height they hang from (default the ceiling)."""
     bm = bmesh.new()
     bm.loops.layers.uv.new("UVMap")
-    H, Wh = room.height, room.width / 2
+    H = room.height if z is None else z
+    ya, yb = span if span else (-room.width / 2, room.width / 2)
     prof = [(-width / 2, -depth), (width / 2, -depth), (width / 2, 0.0), (-width / 2, 0.0)]
     n = max(1, int(room.length / every))
     for i in range(n + 1):
         s = -room.length / 2 + room.length * i / n
-        a, _ = room.frame(s, -Wh, H)
-        b, _ = room.frame(s, Wh, H)
+        a, _ = room.frame(s, ya, H)
+        b, _ = room.frame(s, yb, H)
         prims.sweep_bm(bm, prof, [a, b], up=(0, 0, 1))
     for y in along:
         prims.sweep_bm(bm, [(u * 0.8, v * 0.8) for u, v in prof], room.line(y, H))
-    return _obj(f"{room.name}_coffers", bm, [mat] if mat else [], collection)
+    return _obj(name or f"{room.name}_coffers", bm, [mat] if mat else [], collection)
 
 
 def cornice(room, side, profile="cornice", k=1.0, mat=None, collection=None, z=None):
@@ -765,6 +791,151 @@ def wall_shafts(room, s_list, z1, radius=0.11, mat=None, capital=0.16, sides=("-
     return _obj(name or f"{room.name}_shafts", bm, [mat] if mat else [], collection)
 
 
+def pilasters(room, side, s_list, z1, width=0.42, depth=0.07, base=0.3, capital=0.32, mat=None, collection=None,
+              name=None):
+    """Flat pilasters against the wall on `side` at each s of s_list, from the floor to z1 (under a frieze or a
+    cornice): a plinth block and a moulded base `base` m tall, the shaft `width` x `depth` proud of the wall, a
+    necking band, a capital spreading to an abacus `capital` m tall. One mesh, box-mapped UVs."""
+    if z1 <= base + capital + 0.2:
+        raise ValueError(f"pilasters {name or room.name}: z1 {z1} m leaves no shaft under a {base} + {capital} m base"
+                         " and capital")
+    wy = room.wall_y(side)
+    sg = 1 if wy > 0 else -1
+    w, d, top = width, depth, z1 - capital
+    # (half width add, depth add, z0, z1, bevel): base courses, the shaft, the capital's courses
+    parts = [(0.05, 0.05, 0.0, base * 0.45, 0.008), (0.03, 0.032, base * 0.45, base * 0.7, 0.02),
+             (0.015, 0.016, base * 0.7, base, 0.01), (0.0, 0.0, base, top, 0.006),
+             (0.012, 0.012, top, top + capital * 0.15, 0.008), (0.03, 0.028, top + capital * 0.15, top + capital * 0.7,
+                                                                   0.03),
+             (0.055, 0.045, top + capital * 0.7, z1, 0.008)]
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    for s_ in s_list:
+        p, yaw = room.frame(s_, wy, 0.0)
+        M = Matrix.Translation(p) @ Matrix.Rotation(yaw, 4, "Z")
+        for hw, dd, za, zb, bev in parts:
+            before = set(bm.verts)
+            dep = d + dd + 0.01                               # 1 cm sunk in the wall: no gap on a curved wall
+            _box(bm, w + 2 * hw, dep, zb - za, (0.0, sg * (dep / 2 - 0.01), (za + zb) / 2), bevel=bev)
+            bmesh.ops.transform(bm, matrix=M, verts=[v for v in bm.verts if v not in before])
+    prims.box_uv(bm, None, 1.0)
+    return _obj(name or f"{room.name}_pilasters{'+' if sg > 0 else '-'}", bm, [mat] if mat else [], collection)
+
+
+def stanchions(room, posts, height=0.95, sag=0.12, closed=False, mat=None, rope_mat=None, rope_radius=0.018,
+               base_radius=0.15, collection=None, name=None):
+    """A museum rope barrier: turned posts at (s, y) `posts` (a weighted round base, a slim post, a ball top), a
+    rope hooked under each top and swagged `sag` m between consecutive posts (around the ring when `closed`).
+    Returns (posts object, rope object)."""
+    if len(posts) < 2:
+        raise ValueError(f"stanchions {name or room.name}: a rope needs two posts, got {len(posts)}")
+    h = height
+    prof = [(0.0, 0.0), (base_radius, 0.0), (base_radius, 0.012), (base_radius * 0.8, 0.035), (0.045, 0.05),
+            (0.022, 0.07), (0.02, h - 0.09), (0.03, h - 0.07), (0.03, h - 0.05), (0.022, h - 0.045),
+            (0.04, h - 0.025), (0.042, h - 0.005), (0.03, h + 0.025), (0.0, h + 0.035)]
+    bm = bmesh.new()
+    for s_, y_ in posts:
+        p, _ = room.frame(s_, y_, 0.0)
+        _lathe_into(bm, prof, Matrix.Translation(p), segments=20)
+    post_ob = _obj(name or f"{room.name}_stanchions", bm, [mat] if mat else [], collection)
+    pairs = list(zip(posts[:-1], posts[1:])) + ([(posts[-1], posts[0])] if closed and len(posts) > 2 else [])
+    rp = [(rope_radius * math.cos(2 * math.pi * k / 10), rope_radius * math.sin(2 * math.pi * k / 10)) for k in range(10)]
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    za = h - 0.06
+    for (sa, ya), (sb, yb) in pairs:
+        pts = []
+        for t in range(17):
+            u = t / 16
+            drop = sag * (math.cosh(1.0) - math.cosh((u - 0.5) * 2.0)) / (math.cosh(1.0) - 1.0)
+            pts.append(room.frame(sa + (sb - sa) * u, ya + (yb - ya) * u, za - drop)[0])
+        prims.sweep_bm(bm, rp, pts, up=None, smooth_angle=60.0)
+    rope_ob = _obj(f"{name or room.name + '_stanchions'}_rope", bm, [rope_mat or mat] if (rope_mat or mat) else [],
+                   collection)
+    return post_ob, rope_ob
+
+
+def track_spots(room, spots, y=0.0, z=None, s0=None, s1=None, drop=0.6, energy=120.0, size_deg=22.0, blend=0.4,
+                temperature=3200.0, back=1.0, mat=None, lens_strength=6.0, rod_every=2.0, collection=None, name=None):
+    """Gallery track lighting: a rail along the room at offset y, `z` m high (default `drop` under the ceiling),
+    hung on rods every `rod_every` m; a spot head on it for each of `spots`, aimed at its target and lighting it
+    with a spot light (cone `size_deg`, `blend`, `energy` W, colour of `temperature` K) from the head's mouth. A
+    spot: (s, y, z) the point aimed at, or a dict with "at" and any of "s" (the head's s on the rail: default the
+    target's s - `back`, lighting the faces a camera travelling +s sees), "energy", "size", "blend",
+    "temperature". The light is unseen by camera rays (the head's lens glows instead); lights tagged wk_fixture.
+    Returns the lights."""
+    H = room.height
+    z = H - drop if z is None else z
+    s0 = -room.length / 2 + 0.4 if s0 is None else s0
+    s1 = room.length / 2 - 0.4 if s1 is None else s1
+    lens_mat = bpy.data.materials.get("wk_spot_lens")
+    if lens_mat is None:
+        lens_mat = bpy.data.materials.new("wk_spot_lens")
+        lens_mat.use_nodes = True
+        b = lens_mat.node_tree.nodes["Principled BSDF"]
+        b.inputs["Base Color"].default_value = (1.0, 0.95, 0.85, 1)
+        b.inputs["Emission Color"].default_value = (*kelvin(temperature), 1)
+        b.inputs["Emission Strength"].default_value = lens_strength
+        lens_mat["wk_hot"] = True                              # a lamp's lens is white-hot (asset QA neon_white)
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    rail =[(-0.02, -0.035), (0.02, -0.035), (0.02, 0.0), (-0.02, 0.0)]
+    prims.sweep_bm(bm, rail, room.line(y, z, s0, s1))
+    n_rod = max(1, int(round((s1 - s0) / rod_every)))
+    for i in range(n_rod + 1):
+        sr = s0 + (s1 - s0) * i / n_rod
+        a, _ = room.frame(sr, y, z)
+        b_, _ = room.frame(sr, y, H)
+        prims.cone_mesh(bm, 0.006, 0.006, H - z, segments=8,
+                        matrix=Matrix.Translation((a + b_) / 2))
+    lights = []
+    for j, sp in enumerate(spots):
+        sp = sp if isinstance(sp, dict) else {"at": sp}
+        ts, ty, tz = sp["at"]
+        hs = min(max(sp.get("s", ts - back), s0), s1)
+        mount, _ = room.frame(hs, y, z - 0.035)
+        target, _ = room.frame(ts, ty, tz)
+        aim = (target - mount).normalized()
+        q = aim.to_track_quat("Z", "Y")
+        centre = mount + Vector((0, 0, -0.09)) + aim * 0.06
+        prims.cone_mesh(bm, 0.008, 0.008, 0.09, segments=8,                     # the stem
+                        matrix=Matrix.Translation(mount + Vector((0, 0, -0.045))))
+        R4 = q.to_matrix().to_4x4()
+        prims.cone_mesh(bm, 0.05, 0.062, 0.2, segments=20, matrix=Matrix.Translation(centre) @ R4)   # the can
+        before = set(bm.faces)
+        mouth = centre + aim * 0.101
+        prims.cone_mesh(bm, 0.05, 0.05, 0.002, segments=20, matrix=Matrix.Translation(mouth) @ R4)   # the lens
+        for f in bm.faces:
+            if f not in before:
+                f.material_index = 1
+        ld = bpy.data.lights.new(f"{name or room.name + '_spot'}{j}", "SPOT")
+        ld.energy = sp.get("energy", energy)
+        ld.spot_size = math.radians(sp.get("size", size_deg))
+        ld.spot_blend = sp.get("blend", blend)
+        ld.color = kelvin(sp.get("temperature", temperature))
+        ld.shadow_soft_size = 0.03
+        lo = bpy.data.objects.new(ld.name, ld)
+        (collection or bpy.context.collection).objects.link(lo)
+        lo.location = mouth + aim * 0.02
+        lo.rotation_mode = "QUATERNION"
+        lo.rotation_quaternion = aim.to_track_quat("-Z", "Y")
+        lo.visible_camera = False
+        lo["wk_fixture"] = True
+        lo["wk_target"] = list(target)
+        lights.append(lo)
+    if mat is None:
+        mat = bpy.data.materials.get("wk_track_metal")
+        if mat is None:
+            mat = bpy.data.materials.new("wk_track_metal")
+            mat.use_nodes = True
+            b = mat.node_tree.nodes["Principled BSDF"]
+            b.inputs["Base Color"].default_value = (0.03, 0.03, 0.032, 1)
+            b.inputs["Metallic"].default_value, b.inputs["Roughness"].default_value = 0.8, 0.4
+    ob = _obj(name or f"{room.name}_track", bm, [mat, lens_mat], collection)
+    ob["wk_fixture"] = True
+    return lights
+
+
 def _lancet_outline(w, z0, z_spring, rise, n=14, x0=0.0):
     """Closed outline [(x, z)] of a pointed opening of span w: sill at z0, jambs up to z_spring, then the head."""
     a = w / 2
@@ -858,12 +1029,12 @@ def lancet(room, side, s, z0, width, height, lights=2, frame=0.14, depth=0.22, m
             "normal": "-y" if sg > 0 else "+y"}
 
 
-def floor_strip(room, width, s0=None, s1=None, y=0.0, thickness=0.012, mat=None, collection=None, name=None):
+def floor_strip(room, width, s0=None, s1=None, y=0.0, thickness=0.012, mat=None, collection=None, name=None, z=0.0):
     """A strip lying on the floor along the room (an aisle runner, a carpet, a painted line): `width` across,
-    centred at offset y, `thickness` thick."""
+    centred at offset y, `thickness` thick, from height z (a laylight under the ceiling: z = height - thickness)."""
     w = width / 2
     prof = [(-w, 0.0), (w, 0.0), (w, thickness), (-w, thickness)]
-    return prims.sweep(name or f"{room.name}_strip{y:+.1f}", prof, room.line(y, 0.0, s0, s1), mat=mat,
+    return prims.sweep(name or f"{room.name}_strip{y:+.1f}", prof, room.line(y, z, s0, s1), mat=mat,
                        collection=collection)
 
 

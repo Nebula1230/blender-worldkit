@@ -257,10 +257,23 @@ prototypes included: reads as snow or stars), `glass_lead` (a stained glass over
 ```python
 from worldkit import fracture
 pieces = fracture.voronoi(obj, n=60, seed=3, inside=core_mat)   # closed pieces; the original hidden
+pieces = fracture.voronoi(scan, n=90, inside=core, keep_original=True)   # a scan: cut from a solid copy (auto)
+fracture.burst(pieces, N, gate=loops.window(c, w, 1), crack_gate=loops.window(c, 1.6 * w, 1),
+               clear=[(a, b, 0.55)], limit=lambda q, r: room.clamp(q, y=(-1.15 + r, 1.15 - r)), whole=scan)
+fracture.seam_glow(core, N, f"{crack}*(1 - {gate})")             # the cracks glow, then cool as the pieces fly
 ```
 Seeds are random points inside the mesh; each cell is the mesh cut by the bisector planes toward its 16 nearest seeds,
 holes filled with the `inside` material; each piece's origin is its centre (`wk_centroid`, `wk_rest`), ready to be
 animated by drivers. No add-on (Cell Fracture is an extension) and no simulation at render time.
+A source that is not watertight (`closed`: a scan, open and made of overlapping shells) is cut from `solid(obj)`:
+the voxels it encloses (at most `miss` of 10 rays escape), meshed through Geometry Nodes (points -> volume -> mesh),
+smoothed, decimated, each face's UVs mapped through the nearest scan triangle and its material from the nearest
+scan face; the copy is deleted once cut (cut straight, a scan gives hollow eggshell pieces). `burst` drives each
+piece out from the centre and back with the loop (`gate`; `crack_gate` parts them `crack` m first), turning; at the
+peak no piece is in a `clear` tube (the camera and the companion fly through the cloud: `clear_of` moves it out
+the shortest way) and `limit(q, r)` keeps it in the room (`Segment.clamp(..., floors=)`: off a pedestal); `whole`
+shows the intact scan until the cracks open (only `hide_render` is driven: a driven `hide_viewport` stops the
+depsgraph evaluating a piece). `seam_glow` drives the inside material's emission.
 
 ## prims: meshes through the data API (mouldings, turned parts, doorways)
 
@@ -270,6 +283,7 @@ prims.cube / cylinder / cone / uv_sphere(...)                    # like the oper
 prims.sweep(name, prims.section("cornice", 1.2), path_points, mat=oak, up=(0, 0, 1))   # profile along a path
 prims.lathe(name, [(r, z), ...], mat=wood)                       # turned: balusters, posts, candles
 prims.arch_portal(name, opening_w, opening_h, wall_w, wall_h, depth, mat=stone, trim=marble)
+prims.pedestal(name, 0.5, 0.5, 1.1, mat=dark, trim=marble, plaque=brass)   # a gallery pedestal (ob["wk_top"])
 prims.fill_holes(bm, edges=None)                                 # (bmesh.ops.holes_fill fills nothing in 4.5)
 ```
 `sweep` mitres corners (the section stretched across the turn), keeps arrises sharp and curves smooth, and unwraps
@@ -340,6 +354,12 @@ ph.box_material("slate", "castle_wall_slates", 2.0, wet=(0.47, 0.08))        # s
 water.pool(room, 0.35, water.pool_material("lake", N, rings=[(x, y)], ring_gate=loops.window(c, w)))
 I.span_cables(room, [(s_a, s_b, 4.95, 0.45)], clear=2.6)                     # lines across an alley, over the camera
 I.practical(lamp, 260, 2100, material="bulb")                                # the light at a one-mesh lamp's bulb
+I.pilasters(room, "+y", [-4, -2, 0, 2, 4], 4.55, mat=marble)                  # flat pilasters: base, shaft, capital
+I.stanchions(room, [(0, -1.2), (2, -1.2), (2, 1.2), (0, 1.2)], closed=True, mat=brass, rope_mat=velvet)
+I.track_spots(room, [(1, 0, 1.3), {"at": (3, -1.6, 1.4), "s": 2.0, "energy": 130, "size": 16}], y=1.45)
+I.coffered_ceiling(room, every=0.5, along=(0,), span=(-1.15, 1.15), z=5.48, depth=0.04, width=0.03)   # glazing bars
+I.floor_strip(room, 2.3, z=5.48, thickness=0.01, mat=lookdev.laylight("lay"))   # a laylight under the ceiling
+room.local(p); room.clamp(p, y=(-1, 1), z=(0.2, 3.6), floors=[(s0, s1, y0, y1, top)])   # inverse frame, keep inside
 ```
 `arch_height(x, half, rise)` is two-centred pointed when the rise reaches half the span, segmental when lower.
 The vault's web faces the room and its ribs hang under it (`prims.sweep_bm` takes one `up` per path point: the
@@ -360,6 +380,13 @@ cross. `water.pool_material` is a dark mirror tagged `wk_glossy` (the asset QA's
 `wk_glossy` material as reflection, not colour) whose ripples and rings are periodic in the loop. `dust_motes` are never emissive (diffuse + translucent): they show only where a beam catches them, and
 stay inside their bounds wherever they drift; `clear` keeps a tube along the camera's path free (a speck by the
 lens renders as a faceted ball). Materials tagged `wk_hot` (flames, bulbs lit by `glow(match=)`) may go white.
+`track_spots` hangs a rail on rods, one head per target (default `back` m before it along s: it lights the faces a
+camera travelling +s sees), each a spot light unseen by camera rays at the head's mouth (the lens, `wk_hot`, glows);
+lights tagged `wk_fixture` with `wk_target`. `stanchions` turns brass posts and swags a rope between them;
+`pilasters` stack bevelled courses 1 cm into the wall (no gap on a curved wall). `lookdev.laylight` is frosted
+glass lit from above (an emissive ceiling strip, varied by noise; tagged `wk_laylight`); light the room under it
+with `spill`. sceneqa `moving_at_lens` flags a small moving mesh (debris, a lifted book, a floating lamp) within
+0.3 m of the lens on a sampled frame; its ground set (`ground_objects`) leaves out render-hidden helpers.
 `polyhaven.maps` reads a map under any of `MAP_KEYS` (church_bricks_02 has its colour only as `diff_png`) and raises
 when a set has no colour map.
 

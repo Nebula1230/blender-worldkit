@@ -1,25 +1,164 @@
 """Fracture a mesh into Voronoi pieces, once, at build time (no add-on: Cell Fracture is an extension that may not be
 installed, and a rigid-body simulation would run per frame on the CPU). Pieces are closed meshes; their cut faces get
-the object's second material slot (`inside`), so marble shows its veins inside, stone its fresh core.
+the object's second material slot (`inside`), so marble shows its veins inside, stone its fresh core. `burst` then
+blows them apart and back with drivers of a loop window (periodic, no simulation), keeping a camera's path clear.
 
     from worldkit import fracture
     pieces = fracture.voronoi(obj, n=60, seed=3, inside=mat)   # the original is hidden; pieces at their rest place
     for p in pieces: p["wk_rest"], p["wk_centroid"]            # rest location and the piece's centre (to animate)
+    fracture.burst(pieces, N, gate=loops.window(c, w, 1), crack_gate=loops.window(c, 1.6 * w, 1),
+                   clear=[(a, b, 0.6)], limit=lambda q, r: room.clamp(q, y=(-1 + r, 1 - r)))
+    fracture.seam_glow(mat, N, f"{crack}*(1-{gate})")          # the cracks glow before the pieces fly
 
 Each cell is the mesh cut by the bisector planes toward its nearest seeds (`neighbours`, 16: farther ones never cut a
-cell of a convex-ish solid), the cut holes filled. A source open at its base (a scan) is closed first, or its pieces
-would be thin shells; every piece is turned the right way out by its signed volume.
+cell of a convex-ish solid), the cut holes filled. A source that is not watertight (a scan: open at its base, its
+chains and folds separate overlapping shells) is first replaced by a solid copy (`solid`: voxels the scan encloses,
+meshed, its UVs and materials transferred back), or its pieces are hollow eggshells (the gothic statue: 0.05 m3 of
+pieces from a 0.17 m3 figure, 2026-12-07); every piece is turned the right way out by its signed volume.
 """
 import random
 
 
-def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep_original=False):
+def closed(me):
+    """True when the mesh `me` is watertight: every edge shared by exactly two faces."""
+    import bmesh
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    ok = len(bm.faces) > 0 and all(e.is_manifold and not e.is_boundary for e in bm.edges)
+    bm.free()
+    return ok
+
+
+def solid(obj, voxel=0.025, max_polys=30000, miss=1, smooth=4, collection=None, name=None):
+    """A watertight solid copy of `obj` (a scan: open, folded, overlapping shells), in world space: the voxels (`voxel`
+    m) it encloses (at most `miss` of 10 rays from a voxel escape: a crease or a hole does not empty it), meshed
+    (Geometry Nodes points -> volume -> mesh, smoothed `smooth` times, decimated to about `max_polys` faces), with the
+    scan's UVs (each face mapped through the scan triangle nearest its centre: no texture smeared across a
+    UV seam) and each face's material taken from the nearest scan face. Returns the
+    new object (the source is left as it was)."""
+    import bmesh
+    import bpy
+    from mathutils import Vector
+    dg = bpy.context.evaluated_depsgraph_get()
+    src = obj.evaluated_get(dg)
+    bm = bmesh.new()
+    bm.from_mesh(src.data)
+    bm.transform(obj.matrix_world)
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    bm.faces.ensure_lookup_table()
+    bm.verts.index_update()
+    import numpy as np
+    from . import groundbvh                                 # the engine's one BVH path (tests/test_groundbvh.py)
+    tree = groundbvh.tree(np.array([tuple(v.co) for v in bm.verts], np.float64),
+                          np.array([[v.index for v in f.verts] for f in bm.faces], np.int64))   # index = face
+    mats = [f.material_index for f in bm.faces]
+    uvl = bm.loops.layers.uv.active
+    tris = [([lp.vert.co.copy() for lp in f.loops], [Vector((*lp[uvl].uv, 0.0)) for lp in f.loops])
+            for f in bm.faces] if uvl is not None else None
+    lo = Vector([min(v.co[i] for v in bm.verts) for i in range(3)])
+    hi = Vector([max(v.co[i] for v in bm.verts) for i in range(3)])
+    bm.free()
+    dirs = [Vector(d).normalized() for d in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
+                                             (1, 1, 1), (-1, -1, 1), (1, -1, -1), (-1, 1, -1))]
+    far = (hi - lo).length * 2.0
+    n = [int((hi[i] - lo[i]) / voxel) + 1 for i in range(3)]
+    pts = []
+    for i in range(n[0]):
+        for j in range(n[1]):
+            for k in range(n[2]):
+                p = lo + Vector(((i + 0.5) * voxel, (j + 0.5) * voxel, (k + 0.5) * voxel))
+                out = 0
+                for d in dirs:
+                    if tree.ray_cast(p, d, far)[0] is None:
+                        out += 1
+                        if out > miss:
+                            break
+                if out <= miss:
+                    pts.append(p)
+    if not pts:
+        raise ValueError(f"fracture.solid {obj.name}: it encloses no voxel of {voxel} m (too thin: a smaller voxel)")
+    name = name or f"{obj.name}_solid"
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(len(pts))
+    me.vertices.foreach_set("co", [c for p in pts for c in p])
+    ob = bpy.data.objects.new(name, me)
+    (collection or (obj.users_collection[0] if obj.users_collection else bpy.context.scene.collection)).objects.link(ob)
+    ng = bpy.data.node_groups.new(f"{name}_voxels", "GeometryNodeTree")
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    gi, go = ng.nodes.new("NodeGroupInput"), ng.nodes.new("NodeGroupOutput")
+    m2p = ng.nodes.new("GeometryNodeMeshToPoints")
+    p2v = ng.nodes.new("GeometryNodePointsToVolume")
+    v2m = ng.nodes.new("GeometryNodeVolumeToMesh")
+
+    def sock(node, nm):                                    # by name among the shown sockets (modes hide some)
+        return next(x for x in node.inputs if x.name == nm)
+    p2v.resolution_mode = "VOXEL_SIZE"
+    sock(p2v, "Voxel Size").default_value = voxel / 2
+    sock(p2v, "Radius").default_value = voxel * 0.85
+    v2m.resolution_mode = "VOXEL_SIZE"
+    sock(v2m, "Voxel Size").default_value = voxel / 2
+    sock(v2m, "Threshold").default_value = 0.1
+    for a, b in ((gi.outputs[0], m2p.inputs[0]), (m2p.outputs[0], p2v.inputs["Points"]),
+                 (p2v.outputs[0], v2m.inputs["Volume"]), (v2m.outputs[0], go.inputs[0])):
+        ng.links.new(a, b)
+    ob.modifiers.new("voxels", "NODES").node_group = ng
+    if smooth:
+        sm = ob.modifiers.new("smooth", "SMOOTH")
+        sm.iterations, sm.factor = smooth, 0.5
+    dg = bpy.context.evaluated_depsgraph_get()
+    n0 = len(ob.evaluated_get(dg).data.polygons)
+    if n0 > max_polys:
+        ob.modifiers.new("decimate", "DECIMATE").ratio = max_polys / n0
+    dg = bpy.context.evaluated_depsgraph_get()
+    out = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+    old = ob.data
+    ob.modifiers.clear()
+    ob.data = out
+    bpy.data.meshes.remove(old)
+    bpy.data.node_groups.remove(ng)
+    out.name = name
+    out.materials.clear()                                   # the volume mesh comes with one empty slot
+    for m in obj.data.materials:
+        out.materials.append(m)
+    if len(obj.data.materials) > 1:                         # each face: the material of the nearest scan face
+        idx = []
+        for f in out.polygons:
+            _loc, _nrm, fi, _d = tree.find_nearest(Vector(f.center))
+            idx.append(mats[fi] if fi is not None else 0)
+        out.polygons.foreach_set("material_index", idx)
+    if tris:                                                # UVs: each corner from the nearest scan triangle
+        from mathutils.geometry import barycentric_transform
+        uv = out.uv_layers.new(name="UVMap").data
+        for f in out.polygons:
+            cf = Vector(f.center)
+            _l, _n, fi, _d = tree.find_nearest(cf)          # one scan triangle per face: no smear across a seam
+            (a, b, c), (ua, ub, uc) = tris[fi]
+            for li in f.loop_indices:
+                pos = out.vertices[out.loops[li].vertex_index].co
+                pos = cf + (pos - cf) * 0.999
+                w = barycentric_transform(pos, a, b, c, ua, ub, uc)
+                uv[li].uv = (w.x, w.y)
+    for f in out.polygons:
+        f.use_smooth = True
+    return ob
+
+
+def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep_original=False, solidify="auto",
+            voxel=0.025, max_polys=30000):
     """Voronoi pieces of `obj` (a mesh), as new objects at the original's transform. Seeds are random points inside
-    the mesh (rejection by ray parity). Returns the pieces (empty cells dropped)."""
+    the mesh (rejection by ray parity). solidify: "auto" cuts a solid copy (`solid`, `voxel`, `max_polys`) when
+    `obj` is not watertight (closed), True always, False never. Returns the pieces (empty cells dropped)."""
     import bmesh
     import bpy
     from mathutils import Vector
     rnd = random.Random(seed)
+    source = obj
+    if solidify is True or (solidify == "auto" and not closed(obj.data)):
+        obj = solid(obj, voxel=voxel, max_polys=max_polys, collection=collection)
+        obj.hide_render = obj.hide_viewport = True
+        if not keep_original:
+            source.hide_render = source.hide_viewport = True
     me = obj.data
     bm0 = bmesh.new()
     bm0.from_mesh(me)
@@ -97,6 +236,131 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
         po["wk_rest"] = list(po.location)
         pieces.append(po)
     bm0.free()
-    if not keep_original:
+    if obj is not source:                                   # the solid copy has done its work: no hidden helper
+        me_s = obj.data                                     # left in the scene (sceneqa took it for ground)
+        bpy.data.objects.remove(obj, do_unlink=True)
+        if me_s.users == 0:
+            bpy.data.meshes.remove(me_s)
+    elif not keep_original:
         obj.hide_render = obj.hide_viewport = True
     return pieces
+
+
+def _radius(ob):
+    """The distance from a piece's origin (its centre) to its farthest vertex, in world units."""
+    sc = max(abs(x) for x in ob.scale)
+    return sc * max((v.co.length for v in ob.data.vertices), default=0.0)
+
+
+def _tube_hit(q, r, tubes):
+    """The first tube (a, b, radius) that a ball at q of radius r enters, as (axis point, need), else None."""
+    for a, b, rad in tubes:
+        ab = b - a
+        t = 0.0 if ab.length_squared < 1e-12 else max(0.0, min(1.0, (q - a).dot(ab) / ab.length_squared))
+        c = a + ab * t
+        if (q - c).length < rad + r:
+            return c, rad + r, ab
+    return None
+
+
+def clear_of(q, r, tubes, limit=None, tries=16):
+    """`q` moved the least distance so a ball of radius `r` there stays out of every tube (a, b, radius) and within
+    `limit` (callable(q, r) -> q: the room). Candidates: out of the tube it enters, radially and around its axis.
+    Returns q itself when it is already clear."""
+    import math
+    from mathutils import Matrix, Vector
+    q = limit(q, r) if limit else q
+    hit = _tube_hit(q, r, tubes)
+    if hit is None:
+        return q
+    best = None
+    for _ in range(3):                                   # leaving one tube may land in another
+        c, need, ab = hit
+        axis = ab.normalized() if ab.length > 1e-9 else Vector((0, 0, 1))
+        off = q - c
+        off -= axis * off.dot(axis)
+        if off.length < 1e-6:
+            off = Vector((0, 0, 1)) - axis * axis.z
+            if off.length < 1e-6:
+                off = Vector((1, 0, 0))
+        off.normalize()
+        for i in range(tries):
+            d = Matrix.Rotation(2 * math.pi * i / tries, 3, axis) @ off
+            cand = c + d * need * 1.02                       # same place along the axis, out of it
+            cand = limit(cand, r) if limit else cand
+            if _tube_hit(cand, r, tubes) is None:
+                dist = (cand - q).length
+                if best is None or dist < best[0]:
+                    best = (dist, cand)
+        if best is not None:
+            return best[1]
+        q = c + off * need * 1.02
+        hit = _tube_hit(q, r, tubes)
+        if hit is None:
+            return limit(q, r) if limit else q
+    return q
+
+
+def burst(pieces, N, gate, start=1, seed=0, centre=None, distance=(0.9, 2.0), lift=0.3, spin=2.5, crack=0.03,
+          crack_gate=None, clear=None, limit=None, whole=None, show=0.002):
+    """Blow `pieces` (voronoi) apart and back with the loop: each flies from its rest place out from `centre`
+    (default their mean), `distance` m (random in the range) along its direction tilted up by `lift`, turning up to
+    `spin` rad on each axis, by the driver expression `gate` (0 whole, 1 fully apart: loops.window, power 1 hangs at
+    the peak). crack_gate (a wider window): first the pieces part `crack` m (the cracks open, seam_glow lights them).
+    clear: tubes [(a, b, radius)] (world points) no piece may be in when fully apart (a camera flying through the
+    cloud, a companion beside it); limit(q, r) -> q keeps a piece of radius r inside the room (Segment.clamp).
+    whole: the intact original (voronoi keep_original=True), shown while the first gate (crack_gate, else gate) is
+    at most `show`, the pieces after it (a solid cut from a scan is a little softer than the scan: the scan stays
+    until the cracks open). Periodic in N (drivers of the loop phase). Returns [(piece, apart position)]."""
+    import random as _random
+    from mathutils import Vector
+    from . import loops
+    rnd = _random.Random(seed)
+    rests = [Vector(p["wk_rest"]) if "wk_rest" in p else p.location.copy() for p in pieces]
+    centre = Vector(centre) if centre is not None else sum(rests, Vector()) / max(1, len(rests))
+    tubes = [(Vector(a), Vector(b), float(rad)) for a, b, rad in (clear or [])]
+    out = []
+    for pc, rest in zip(pieces, rests):
+        d = rest - centre
+        d = d.normalized() if d.length > 1e-4 else Vector((0, 0, 1))
+        d = (d + Vector((0, 0, lift))).normalized()
+        far = rest + d * rnd.uniform(*distance)
+        far = clear_of(far, _radius(pc), tubes, limit)
+        cr = d * crack if crack_gate else Vector()
+        move = far - rest - cr                           # fully apart (both gates 1): exactly the cleared place
+        for ax in range(3):
+            expr = f"{rest[ax]:.4f} + {move[ax]:.4f}*{gate}"
+            if crack_gate:
+                expr += f" + {cr[ax]:.4f}*{crack_gate}"
+            loops.driver(pc, "location", ax, N, expr, start=start)
+        rot = pc.rotation_euler.copy()
+        for ax in range(3):
+            loops.driver(pc, "rotation_euler", ax, N, f"{rot[ax]:.4f} + {rnd.uniform(-spin, spin):.3f}*{gate}",
+                         start=start)
+        pc["wk_apart"] = list(far)
+        out.append((pc, far))
+    if whole is not None:                                # 1 once the first gate passes `show`, else 0 (no ternary)
+        step = f"min(1, max(0, ({crack_gate or gate} - {show})*1000000))"
+        for ob, expr in [(whole, step)] + [(pc, f"1 - {step}") for pc in pieces]:
+            # the render flag only: a driven hide_viewport stops the depsgraph evaluating a hidden piece, whose
+            # place then goes stale for anything reading it (the loop check, sceneqa)
+            loops.driver(ob, "hide_render", None, N, expr, start=start)
+    return out
+
+
+def seam_glow(mat, N, expr, colour=(1.0, 0.45, 0.12), strength=8.0, start=1):
+    """Make `mat` (the pieces' inside material, a Principled BSDF) glow `colour` at `strength` times the driver
+    expression `expr` (e.g. the crack window minus the burst: the seams light up, then cool as the pieces fly).
+    Returns the material (unchanged, logged, when it has no Principled BSDF)."""
+    from . import loops
+    b = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if mat.use_nodes else None
+    if b is None:
+        print(f"fracture.seam_glow: {mat.name} has no Principled BSDF, skipped")
+        return mat
+    b.inputs["Emission Color"].default_value = (*colour, 1)
+    sock = b.inputs["Emission Strength"]
+    for lk in list(sock.links):
+        mat.node_tree.links.remove(lk)
+    loops.driver(sock, "default_value", None, N, f"{strength:.3f}*({expr})", start=start)
+    mat["wk_seam_glow"] = True
+    return mat
