@@ -667,6 +667,7 @@ def test_dust_motes_lit_periodic_and_speck_qa(tmp_path):
         ys = [Vector((p[0], p[1], 0)).length - 15.3 for p in every]
         zs = [p[2] for p in every]
         clean = modeling.emissive_specks(col)
+        rows = [r["kind"] for r in modeling.qa(col, {})["rows"] if "speck" in r["object"]]
         glow = bpy.data.materials.new("glow_speck"); glow.use_nodes = True
         bsdf = glow.node_tree.nodes["Principled BSDF"]
         bsdf.inputs["Emission Color"].default_value = (1, 0.9, 0.7, 1); bsdf.inputs["Emission Strength"].default_value = 0.4
@@ -675,11 +676,11 @@ def test_dust_motes_lit_periodic_and_speck_qa(tmp_path):
         col.objects.unlink(speck)                            # a prototype kept outside the set is still checked
         bpy.context.scene.collection.objects.link(speck)
         RESULT = {"n": len(a), "loop": loop, "moved": moved, "y": [min(ys), max(ys)], "z": [min(zs), max(zs)],
-                  "clean": clean, "flagged": modeling.emissive_specks(col)}
+                  "clean": clean, "rows": rows, "flagged": modeling.emissive_specks(col)}
     """)
     assert res["n"] == 300 and res["loop"] < 1e-4 and res["moved"] > 0.1
     assert -1.9 <= res["y"][0] and res["y"][1] <= 1.9 and 0.3 <= res["z"][0] and res["z"][1] <= 5.0   # all loop long
-    assert res["clean"] == [] and res["flagged"] == [["dust_speck", "glow_speck"]]
+    assert res["clean"] == [] and res["rows"] == [] and res["flagged"] == [["dust_speck", "glow_speck"]]
 
 
 def test_hang_by_measured_bottom(tmp_path):

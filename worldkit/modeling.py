@@ -867,7 +867,10 @@ def _emits(m):
     return False
 
 
-def emissive_specks(col, size=0.02):
+SPECK = 0.02                                   # m: a mesh smaller than this shows no surface, only a point of light
+
+
+def emissive_specks(col, size=SPECK):
     """[(object, material)] of specks (largest dimension under `size` m, instanced ones included) that glow: dust,
     sparks or motes that emit read as snow or stars wherever the room is dark (the first cathedral review,
     2026-12-06). A speck should be lit (worldkit.interiors.dust_motes), or tagged wk_hot if it burns."""
@@ -966,6 +969,8 @@ def qa(col, entry):
     roots = [o for o in col.objects if o.parent is None]
     pieces = roots if len(roots) >= EACH_MIN else [None]           # a library is judged piece by piece
     for piece in pieces:
+        if piece is not None and piece.type == "MESH" and max(piece.dimensions) < SPECK and not piece.children:
+            continue                                               # a speck (dust) has no surface to read
         obs = _meshes(col) if piece is None else [x for x in [piece] + list(piece.children_recursive)
                                                      if x.type == "MESH" and x.data is not None]
         area, tot = {}, 0.0
