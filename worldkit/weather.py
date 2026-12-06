@@ -100,7 +100,7 @@ def _source_point(rnd, spots, areas, total):
 
 def rain(room, N, count=3000, sources=None, s0=None, s1=None, margin=0.3, z0=0.0, z1=None, up=False,
          laps=(22, 32), length=0.16, radius=0.0035, gate=None, rest=0.25, start=1, seed=0, lane=None,
-         colour=(0.82, 0.88, 0.95), collection=None, name="rain"):
+         taper=0.8, colour=(0.82, 0.88, 0.95), collection=None, name="rain"):
     """Rain in a room (interiors.Segment): `count` streaks `length` m long, `radius` m thick, each running between
     z0 and z1 (falling, or rising when `up`: out of the puddles) a whole number of times per loop (its own integer
     in `laps`: speeds vary, the loop stays exact), periodic in `N` frames from `start` (Geometry Nodes on a point
@@ -108,7 +108,10 @@ def rain(room, N, count=3000, sources=None, s0=None, s1=None, margin=0.3, z0=0.0
     whole floor s0..s1 within `margin` of the walls. The share falling is rest..1 with the driver expression
     `gate` (e.g. loops.window: a drizzle turning into a downpour at a room's peak); the others are scaled to
     nothing (stable point count). lane = (y, half): a dry lane along the room, the camera's path (a streak
-    crossing the lens fills the frame). Returns the point-cloud object (its streak, `<name>_streak`, is hidden)."""
+    crossing the lens fills the frame). taper: the streak is a teardrop, round at its leading end (the top when
+    rising) and thinning to (1 - taper) of its radius at the tail, so a still frame shows which way it moves
+    (uniform lines read as ordinary rain falling: the upward-rain review, 2026-12-06). Returns the point-cloud
+    object (its streak, `<name>_streak`, is hidden)."""
     from . import loops
     rnd = random.Random(seed)
     s0 = -room.length / 2 if s0 is None else s0
@@ -141,8 +144,11 @@ def rain(room, N, count=3000, sources=None, s0=None, s1=None, margin=0.3, z0=0.0
     holder = bpy.data.objects.new(name, me)
     (collection or bpy.context.collection).objects.link(holder)
     bm = bmesh.new()
-    bmesh.ops.create_uvsphere(bm, u_segments=6, v_segments=8, radius=1.0)
-    bmesh.ops.scale(bm, vec=(radius, radius, length / 2), verts=bm.verts)
+    bmesh.ops.create_uvsphere(bm, u_segments=6, v_segments=10, radius=1.0)
+    for v in bm.verts:                                       # a teardrop: full at the leading end, thin behind
+        lead = (v.co.z + 1) / 2 if up else (1 - v.co.z) / 2  # 0 at the tail, 1 at the head
+        k = radius * (1 - taper * (1 - lead) ** 1.5)
+        v.co.x, v.co.y, v.co.z = v.co.x * k, v.co.y * k, v.co.z * length / 2
     me_s = bpy.data.meshes.new(f"{name}_streak")
     bm.to_mesh(me_s)
     bm.free()

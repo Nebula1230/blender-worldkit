@@ -1005,3 +1005,6 @@ weather.rain(room, N, count=1400, up=False)          # ordinary rain off the who
 - `pool_material(rain=...)`: per 2D-Voronoi cell one ring grows and fades `laps` times per loop from its own
   moment; the clock is the angle of driven cos(p) and sin(p), so the ripples loop exactly.
 - `puddles` stores its spots on the object (`wk_puddles`); `outline` strays at most `WOBBLE` from the ellipse.
+  Give puddles `pool_material(clear=True)`: a film (transparent through, a Fresnel mirror at grazing angles);
+  an opaque dark mirror reads as a black hole cut in the street.
+- `taper` makes each streak a teardrop, its round head leading (up when rising), so a still shows the direction.

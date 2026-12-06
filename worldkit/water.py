@@ -756,7 +756,7 @@ def wake(boat, *, surface=None, water_z=None, length=None, beam=None, frames=Non
 
 def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, ripple=0.03, scale=1.2, rings=(),
                   ring_gate=None, wavelength=0.45, laps=24, decay=1.6, ring_height=0.5, rain=None, rain_gate=None,
-                  rain_rest=0.3):
+                  rain_rest=0.3, clear=False):
     """Still water for a room, loop-safe: a dark mirror (`body` colour, `rough`, IOR 1.33) whose slow ripples are
     loops.loop_noise at `scale` (bump `ripple`), periodic in `N` frames from `start`; for each world point (x, y)
     in `rings`, circular waves `wavelength` m apart running out `laps` (an integer) times per loop and fading over
@@ -766,7 +766,9 @@ def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, rip
     2D Voronoi holds one ring that grows and fades `laps` (an integer) times per loop from its own random moment,
     times rain_rest..1 with the driver expression `rain_gate` (a downpour at a room's peak). Its clock is the
     angle of driven cos(p) and sin(p) (values that repeat every loop). Tagged wk_glossy (a mirror on purpose for
-    the asset QA)."""
+    the asset QA). clear: a thin film over a floor (a puddle) instead of deep water: see-through where you look
+    down (the cobbles show, and light passes to them), a mirror at grazing angles (Fresnel at IOR 1.33); an opaque
+    dark mirror read as a black hole cut in the street (the upward-rain review, 2026-12-06)."""
     from . import loops
     m = bpy.data.materials.get(name)
     if m is not None:
@@ -870,6 +872,19 @@ def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, rip
         L.new(normal, b3.inputs["Normal"])
         normal = b3.outputs["Normal"]
     L.new(normal, b.inputs["Normal"])
+    if clear:                                        # a film: transparent through, glossy by Fresnel
+        out = next(n for n in Nn if n.type == "OUTPUT_MATERIAL")
+        fr, tp, gl, mx = (Nn.new("ShaderNodeFresnel"), Nn.new("ShaderNodeBsdfTransparent"),
+                          Nn.new("ShaderNodeBsdfGlossy"), Nn.new("ShaderNodeMixShader"))
+        fr.inputs["IOR"].default_value = 1.33
+        gl.inputs["Roughness"].default_value = rough
+        L.new(normal, fr.inputs["Normal"])
+        L.new(normal, gl.inputs["Normal"])
+        L.new(fr.outputs[0], mx.inputs["Fac"])
+        L.new(tp.outputs[0], mx.inputs[1])
+        L.new(gl.outputs[0], mx.inputs[2])
+        L.new(mx.outputs[0], out.inputs["Surface"])
+        m["wk_film"] = True
     m["wk_glossy"] = True
     return m
 

@@ -1109,3 +1109,38 @@ def test_span_cables_cross_and_keep_clear(tmp_path):
     """)
     assert res["y"][0] < -2.1 and res["y"][1] > 2.1
     assert 4.38 < res["z"][0] < 4.42 and res["z"][1] < 5.02 and res["err"] and "dips under" in res["err"]
+
+
+def test_rain_teardrop_and_clear_puddle_film(tmp_path):
+    """weather.rain(taper=): the streak is round at its leading end and thin at its tail (top when rising, bottom
+    when falling). pool_material(clear=True): a film, transparent through and glossy by Fresnel (not a black hole)."""
+    res = run_blender(tmp_path, """
+        import math
+        from worldkit import interiors as I, weather as Wt, water
+        room = I.Segment(12.0, 4.4, 5.5, radius=15.3, name="r")
+        def widths(ob):
+            vs = ob.data.vertices
+            zs = [v.co.z for v in vs]; z0, z1 = min(zs), max(zs)
+            band = lambda lo, hi: max(math.hypot(v.co.x, v.co.y) for v in vs if lo <= (v.co.z - z0) / (z1 - z0) <= hi)
+            return band(0.6, 0.9), band(0.05, 0.3)
+        def widths_fall(ob):                              # mirrored bands: the head is at the bottom
+            vs = ob.data.vertices
+            zs = [v.co.z for v in vs]; z0, z1 = min(zs), max(zs)
+            band = lambda lo, hi: max(math.hypot(v.co.x, v.co.y) for v in vs if lo <= (v.co.z - z0) / (z1 - z0) <= hi)
+            return band(0.7, 0.95), band(0.1, 0.4)
+        Wt.rain(room, 240, count=10, up=True, name="rise", taper=0.8)
+        Wt.rain(room, 240, count=10, up=False, name="fall", taper=0.8)
+        m = water.pool_material("film", 240, clear=True)
+        out = next(n for n in m.node_tree.nodes if n.type == "OUTPUT_MATERIAL")
+        src = out.inputs["Surface"].links[0].from_node
+        kinds = sorted(l.from_node.type for l in src.inputs[1].links + src.inputs[2].links)
+        fac = src.inputs["Fac"].links[0].from_node.type
+        RESULT = {"rise": widths(bpy.data.objects["rise_streak"]), "fall": widths_fall(bpy.data.objects["fall_streak"]),
+                  "mix": src.type, "kinds": kinds, "fac": fac, "film": bool(m.get("wk_film")), "glossy": bool(m.get("wk_glossy"))}
+    """)
+    top, bottom = res["rise"]
+    assert top > 1.5 * bottom                       # rising: the head is up
+    top, bottom = res["fall"]
+    assert bottom > 1.5 * top                       # falling: the head is down
+    assert res["mix"] == "MIX_SHADER" and res["kinds"] == ["BSDF_GLOSSY", "BSDF_TRANSPARENT"] and res["fac"] == "FRESNEL"
+    assert res["film"] and res["glossy"]
