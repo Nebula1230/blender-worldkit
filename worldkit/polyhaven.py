@@ -7,6 +7,8 @@ for `blender -b` world builds. Files land in <WORLDKIT_POLYHAVEN>/<id>/<res>/ (c
     rocks = ph.model_collection(["rock_moss_set_01", "boulder_01"], "Rocks")
     ph.world_hdri("kloppenheim_06_puresky", strength=1.0)
     ground.data.materials.append(ph.material("aerial_sand", scale=8))
+    shelf = ph.place("wooden_bookshelf_worn", (x, y, 0), (0, 0, yaw), expect=(1.37, 0.58, 2.06))  # shared mesh
+    clock = ph.place("vintage_grandfather_clock_01", loc, merge=False)   # an empty + one child per part (hands)
 """
 import json
 import os
@@ -259,3 +261,143 @@ def box_material(name, asset_id, tile=1.0, res="2k", **kw):
     if nor is not None:
         nt.links.new(nor, b.inputs["Normal"])
     return mat
+
+
+# ------------------------------------------------------------------ placing scanned models (shared meshes)
+_PROTO = {}
+
+
+def prototype(asset_id, res="1k", max_polys=None):
+    """{part name: (mesh, matrix)} of a Poly Haven model, imported once per build: each part's mesh in its own
+    frame (its pivot: a clock hand turns about its spindle) and its matrix in the asset frame (as the scan was
+    authored: real-world scale, Z up). The imported objects are removed; every copy made by `place` shares these
+    meshes (one GPU mesh, any number of copies)."""
+    key = (asset_id, res, max_polys)
+    got = _PROTO.get(key)
+    if got and all(me.name in bpy.data.meshes for me, _ in got.values()):
+        return got
+    objs = model(asset_id, res)
+    bpy.context.view_layer.update()
+    parts = {}
+    for o in objs:
+        if o.type != "MESH":
+            continue
+        if max_polys:
+            decimate(o, max_polys)
+        me = o.data.copy()
+        me.name = f"ph_{asset_id}_{o.name}"
+        parts[o.name] = (me, o.matrix_world.copy())
+    for o in objs:
+        bpy.data.objects.remove(o, do_unlink=True)
+    _PROTO[key] = parts
+    return parts
+
+
+def _bounds(parts):
+    lo, hi = [1e9] * 3, [-1e9] * 3
+    for me, mw in parts:
+        for v in me.vertices:
+            c = mw @ v.co
+            for i in range(3):
+                lo[i], hi[i] = min(lo[i], c[i]), max(hi[i], c[i])
+    return lo, hi
+
+
+def dims(asset_id, res="1k", parts=None):
+    """Size (x, y, z) in metres of a model (or of the named parts)."""
+    proto = prototype(asset_id, res)
+    lo, hi = _bounds([pm for n, pm in proto.items() if parts is None or n in parts])
+    return tuple(hi[i] - lo[i] for i in range(3))
+
+
+def _merged(asset_id, proto, names, offset):
+    """One mesh joining the named parts (their matrices baked, materials merged, indices remapped), moved by
+    -offset (grounded), made once and shared by every copy of that selection."""
+    import bmesh
+    from mathutils import Matrix
+    key = (tuple(names), tuple(round(c, 6) for c in offset))
+    mname = f"ph_{asset_id}_{names[0] if len(names) == 1 else 'set'}_{abs(hash(key)) % 10 ** 8}"
+    me = bpy.data.meshes.get(mname)
+    if me is not None:
+        return me
+    bm = bmesh.new()
+    mats = []
+    for n in names:
+        src, mw = proto[n]
+        remap = []
+        for m in src.materials:
+            if m not in mats:
+                mats.append(m)
+            remap.append(mats.index(m))
+        before_v, before_f = len(bm.verts), len(bm.faces)
+        bm.from_mesh(src)                                # appends to what bm already holds
+        bm.verts.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        bmesh.ops.transform(bm, matrix=Matrix.Translation(-offset) @ mw, verts=bm.verts[before_v:])
+        for f in bm.faces[before_f:]:
+            if remap:
+                f.material_index = remap[min(f.material_index, len(remap) - 1)]
+    me = bpy.data.meshes.new(mname)
+    bm.to_mesh(me)
+    bm.free()
+    for m in mats:
+        me.materials.append(m)
+    return me
+
+
+def place(asset_id, location=(0.0, 0.0, 0.0), rotation=(0.0, 0.0, 0.0), scale=1.0, collection=None, name=None,
+          res="1k", max_polys=None, parts=None, merge=True, ground=True, height=None, expect=None, tol=0.25,
+          log=print):
+    """A copy of a Poly Haven model at `location` / `rotation` (Euler, radians), sharing its meshes with every other
+    copy. Returns the object, or None (logged "skipped") when the model can't be fetched.
+
+    parts: only these part names (e.g. one candleholder of a set). merge: one object (parts joined once, shared);
+    else an empty with one child per part (parts move on their own: books of a set, a clock's hands).
+    ground: the selection's bottom centre sits at `location`. height: uniform scale to this height (overrides
+    scale). expect: the size (x, y, z) the scene was designed for; a model off by more than `tol` (relative) on any
+    axis is logged, so a wrong unit or a different asset version shows up at build time, not in the frames."""
+    from mathutils import Euler, Vector
+    try:
+        proto = prototype(asset_id, res, max_polys)
+    except Exception as e:                                       # noqa: BLE001 (offline: the build goes on)
+        log(f"polyhaven.place: {asset_id} skipped ({e})")
+        return None
+    names = [n for n in proto if parts is None or n in parts]
+    if not names:
+        log(f"polyhaven.place: {asset_id} has no part {parts}, skipped")
+        return None
+    lo, hi = _bounds([proto[n] for n in names])
+    size = [hi[i] - lo[i] for i in range(3)]
+    if expect is not None:
+        off = [i for i in range(3) if expect[i] and abs(size[i] - expect[i]) > tol * expect[i]]
+        if off:
+            log(f"polyhaven.place: {asset_id} measures {tuple(round(s, 3) for s in size)}, designed for "
+                f"{tuple(expect)} (axes {off})")
+    if height:
+        scale = height / max(1e-6, size[2])
+    offset = Vector(((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2])) if ground else Vector()
+    col = collection or bpy.context.collection
+    name = name or asset_id
+    if merge:                                     # one shared mesh, grounded once: the object turns freely later
+        root = bpy.data.objects.new(name, _merged(asset_id, proto, names, offset))
+        col.objects.link(root)
+    else:
+        root = bpy.data.objects.new(name, None)
+        root.empty_display_size = max(size) / 2
+        col.objects.link(root)
+        from mathutils import Matrix
+        for n in names:                                          # each part keeps its pivot (hands, doors)
+            me, mw = proto[n]
+            ch = bpy.data.objects.new(f"{name}_{n}", me)
+            col.objects.link(ch)
+            ch.parent = root
+            ch.matrix_parent_inverse = Matrix()
+            ch.matrix_basis = Matrix.Translation(-offset) @ mw
+            ch["wk_part"] = n
+            ch["wk_polyhaven"] = asset_id
+    root.rotation_mode = "XYZ"
+    root.rotation_euler = Euler(rotation, "XYZ")
+    root.scale = (scale, scale, scale)
+    root.location = Vector(location)
+    root["wk_polyhaven"] = asset_id
+    return root

@@ -74,7 +74,14 @@ ph.model_collection(ids, name, res="1k", hide=True, max_polys=None)   # scatter 
 ph.decimate(obj, max_polys)
 ph.world_hdri(asset_id, res="2k", strength=1.0, rotation_z=0.0)
 ph.material(asset_id, res="1k", scale=1.0, displacement=0.0)          # PBR from a texture set
+ph.place(asset_id, location, rotation, scale=1.0, parts=None, merge=True, ground=True, height=None, expect=None)
+ph.prototype(asset_id) / ph.dims(asset_id)                             # {part: (mesh, matrix)} / size in metres
 ```
+`place` puts a copy of a scanned model in the scene **sharing its meshes** with every other copy (imported once per
+build): merged into one grounded mesh (origin at the bottom centre, free to turn and to be driven), or `merge=False`
+for an empty with one child per part, each keeping its own pivot (a clock's hands, a door, books of a set).
+`expect=(x, y, z)` logs a model whose size is off from what the scene was designed for; an unreachable model logs
+"skipped" and returns None.
 
 Downloads go to `<WORLDKIT_POLYHAVEN>/<id>/<res>/` with the API's file manifest cached. **Always pass `max_polys` for anything scattered by the hundreds**: Poly Haven scans are 5k–100k faces each (see [pitfalls](pitfalls.md)).
 
@@ -235,6 +242,50 @@ Seeds are random points inside the mesh; each cell is the mesh cut by the bisect
 holes filled with the `inside` material; each piece's origin is its centre (`wk_centroid`, `wk_rest`), ready to be
 animated by drivers. No add-on (Cell Fracture is an extension) and no simulation at render time.
 
+## prims: meshes through the data API (mouldings, turned parts, doorways)
+
+```python
+from worldkit import prims
+prims.cube / cylinder / cone / uv_sphere(...)                    # like the operators, without view-layer updates
+prims.sweep(name, prims.section("cornice", 1.2), path_points, mat=oak, up=(0, 0, 1))   # profile along a path
+prims.lathe(name, [(r, z), ...], mat=wood)                       # turned: balusters, posts, candles
+prims.arch_portal(name, opening_w, opening_h, wall_w, wall_h, depth, mat=stone, trim=marble)
+prims.fill_holes(bm, edges=None)                                 # (bmesh.ops.holes_fill fills nothing in 4.5)
+```
+`sweep` mitres corners (the section stretched across the turn), keeps arrises sharp and curves smooth, and unwraps
+UVs in metres; `up=None` carries the frame along the path (vault ribs that turn vertical). Sections: `PROFILES`
+(cornice, architrave, rail, rib, plinth, beam). `arch_portal`: a wall pierced by a round arch, its archivolt moulded
+on both faces, keystone, imposts and plinths; local x across, y through the wall, origin at the opening's foot.
+
+## interiors: rooms dressed like real places
+
+```python
+from worldkit import interiors as I
+room = I.Segment(12.0, 4.4, 5.5, radius=15.3, centre=0.0)       # an arc of a ring corridor (radius=None: straight)
+room.place(obj, s, y, z, face="+y", front="-y"); room.place_across(portal, s); room.shell(mats); room.air()
+cases = I.wall_run(room, "-y", lambda i: ph.place("wooden_bookshelf_worn"), 1.37, 0.58, between=pilaster)
+books = I.fill_shelves(cases, I.book_variants(32, seed=11), seed=4)   # boards found in the shelf mesh
+I.wall_band(room, "+y", 0, 2.25, mat=panel); I.gallery(room, "+y", 2.25, 1.05, mat=oak)
+I.coffered_ceiling(room, mat=oak); I.cornice(room, "-y", mat=oak)
+I.practical(lamp, energy=30, temperature=2100)                  # a point light inside a lamp / candle / chandelier
+I.lift(books, N, window, share=0.45); I.flutter(pages, N, window)   # gravity off, loose pages in an eddy
+```
+Corridor coordinates: s along, y across (+ outer on a ring), z up; a placed object's local +X runs along +s and its
+`front` axis turns to `face`. `wall_slots` spaces units at the tighter of their back and front radii (never
+overlapping on a curve); `shelf_boards` finds the boards of any shelf mesh (upward faces) and their clear height;
+`fill_shelf` fills them with upright runs, leaning books, stacks and gaps (spines out, `reserve` keeps room for a
+scanned set). `lift` / `flutter` drive objects by a loop window (simple expressions, periodic: loops.check).
+
+## paper: printed paper and an origami crane
+
+```python
+from worldkit import paper
+m = paper.material("page", text=True)                            # fibres, printed lines with margins, translucency
+c = paper.crane("crane", 0.26, mat=m)                            # shape keys "sheet" (its flat square) and "flap"
+paper.drive_crane(c, N, sheet="max(0, cos(p))**60", flap_laps=100)   # a page at p = 0, folded within ~2 s
+paper.sheet("page", 0.15, 0.21, curl=0.015, mat=m)
+```
+
 ## loops: seamless replays (Reels / TikTok auto-loop)
 
 ```python
@@ -244,7 +295,10 @@ loops.driver(obj, "rotation_euler", 2, 1680, "0.3*sin(2*p)")   # p = loop phase 
 grp = loops.loop_noise(1680)                                    # shader group: noise that comes back every N frames
 loops.mark(scene, 1680)                                         # frames 1..1680 rendered; 1681 == 1
 loops.check(scene)                                              # [] for a true loop (sceneqa runs it: loop_break)
+loops.window(centre, width, power=2, delay=0.0)                # 0..1 expression around a phase (a room's peak)
+loops.ring_follower(rig, obj, radius, ahead=1.7, height=1.4, N=N, bob="0.07*sin(p*35)")   # a companion in frame
 ```
+`check` also compares shape-key drivers (a fold, a blink).
 - **Rule:** frame start + N equals frame start; render start .. start + N − 1 (a last frame copying the first shows
   that pose twice: a hitch on every replay).
 - Everything that moves is periodic in N: LINEAR keys with a Cycles modifier (`ring_camera`), drivers of `p`
@@ -432,6 +486,7 @@ peopleqa.role_issues(AG.LIB)                     # library-level: roles whose cl
 
 ```python
 volumes.haze_box("valley", (x0, x1, y0, y1, z0, z1), density=0.003, falloff_height=25)
+volumes.haze_mesh(room.air(), density=0.012)                 # any closed mesh: a curved room, a nave (no soft edge)
 volumes.shaft_box("pit_air", bounds, density=0.012)      # sunlight through it draws shafts
 volumes.dust_plume("runners", (x, y, 0), radius=3, height=2.5)
 volumes.river_mist("dawn_mist", bounds)

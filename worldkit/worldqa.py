@@ -188,6 +188,8 @@ def open_tubes(scene, add, max_radius=0.35, max_meshes=4000):
     for o in scene.objects:
         if o.type != "MESH" or not _visible(o) or o.data in seen:
             continue
+        if o.get("wk_polyhaven") or (o.parent is not None and o.parent.get("wk_polyhaven")):
+            continue                                      # a scanned model: its author's topology, not ours to cap
         me = o.data
         if len(seen) >= max_meshes or len(me.vertices) > 60000 or len(me.polygons) < 8:
             continue
@@ -338,6 +340,8 @@ def on_water(scene, add, inset=3.0, classes=("props", "vegetation", None, "other
         cls = lambda o: None                              # noqa: E731
     down = Vector((0, 0, -1))
     hits, seen = {}, 0
+    import bpy
+    dg = bpy.context.evaluated_depsgraph_get()            # (was an undefined name: the check never ran)
     for inst in dg.object_instances:
         if not inst.is_instance:
             continue

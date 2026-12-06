@@ -10,6 +10,9 @@ included) in microseconds and link the object to `collection` (default: the acti
     prims.cone("mould", 0.16, 0.08, 0.28, location=(x, y, z), mat=clay)
     prims.uv_sphere("oven", 0.8, location=(x, y, 0), segments=20, rings=10, mat=clay)
     prims.cube("crate", 0.5, location=(x, y, 0.25))
+    prims.sweep("cornice", prims.section("cornice"), prims.arc_points(17.0, 0, 0.8, z=5.2), mat=oak)  # mouldings
+    prims.arch_portal("door", 2.4, 3.6, 4.4, 5.5, 0.5, mat=stone, trim=marble)   # moulded arch, keystone
+    prims.lathe("baluster", [(0.04, 0), (0.04, 0.06), (0.02, 0.2), (0.045, 0.45), (0.02, 0.8), (0.04, 0.85)])
 
 tests/test_prims.py forbids bpy.ops.mesh.primitive_* in the engine (worldkit/, examples excepted).
 """
@@ -60,6 +63,18 @@ def fill_holes(bm, edges=None):
     return faces
 
 
+def box_uv(bm, faces=None, scale=1.0):
+    """UVs by box projection, in metres / scale: each face takes the two axes across its dominant normal axis
+    (walls and blocks built from bmesh faces, which otherwise carry zero-area UVs)."""
+    uv = bm.loops.layers.uv.active or bm.loops.layers.uv.new("UVMap")
+    for f in (faces if faces is not None else bm.faces):
+        n = f.normal
+        ax = max(range(3), key=lambda i: abs(n[i]))
+        u_i, v_i = [(1, 2), (0, 2), (0, 1)][ax]
+        for lp in f.loops:
+            lp[uv].uv = (lp.vert.co[u_i] / scale, lp.vert.co[v_i] / scale)
+
+
 def _bm_uv():
     bm = bmesh.new()
     bm.loops.layers.uv.new("UVMap")
@@ -97,3 +112,277 @@ def cube(name, size=1.0, location=(0, 0, 0), mat=None, collection=None, parent=N
     bm = _bm_uv()
     bmesh.ops.create_cube(bm, size=size, calc_uvs=True)
     return _finish(name, bm, mat, collection, location, None, parent)
+
+
+# ------------------------------------------------------------------ swept profiles (mouldings, rails, ribs)
+def _frames(path, up, closed):
+    """Per path point: (tangent, side, upward) and the mitre stretch across a corner (1/cos of half the turn)."""
+    import math
+    n = len(path)
+    out = []
+    prev_side = None
+    for i, p in enumerate(path):
+        if closed:
+            a, b = path[(i - 1) % n], path[(i + 1) % n]
+            t_in, t_out = (p - a).normalized(), (b - p).normalized()
+        else:
+            t_in = (p - path[i - 1]).normalized() if i > 0 else (path[1] - p).normalized()
+            t_out = (path[i + 1] - p).normalized() if i < n - 1 else t_in
+        t = (t_in + t_out)
+        t = t.normalized() if t.length > 1e-6 else t_out
+        if up is not None:
+            u = Vector(up) - t * Vector(up).dot(t)
+            if u.length < 1e-6:                              # the path runs along `up` here: keep the last frame
+                u = t.cross(prev_side) if prev_side is not None else t.orthogonal()
+        else:                                                # parallel transport (no twist, any direction)
+            if prev_side is None:
+                u = Vector((0, 0, 1)) - t * t.z
+                if u.length < 1e-4:
+                    u = t.orthogonal()
+            else:
+                s = prev_side - t * prev_side.dot(t)
+                u = t.cross(s) if s.length > 1e-6 else t.orthogonal()      # then u x t == s: no twist
+        u.normalize()
+        side = u.cross(t).normalized()
+        prev_side = side
+        turn = t_in.angle(t_out) if (t_in.length and t_out.length) else 0.0
+        bis = (t_out - t_in)
+        bis = bis.normalized() if bis.length > 1e-6 else None
+        out.append((t, side, u, bis, 1.0 / max(0.2, math.cos(turn / 2))))
+    return out
+
+
+def sweep_bm(bm, profile, path, up=(0.0, 0.0, 1.0), closed=False, closed_profile=True, caps=True, mat_index=0,
+             smooth_angle=35.0):
+    """Add to `bm` the 2D `profile` [(u, v)] swept along `path` [3D points]: u across (to the path's left), v up
+    (`up`, default world Z; None = parallel transport for paths that turn vertical, like vault ribs). Corners are
+    mitred (the section stretched across the turn, so a cornice keeps its depth round a corner). UVs: u along the
+    path (metres), v along the profile. Returns the new faces."""
+    import math
+    path = [Vector(p) for p in path]
+    prof = [(float(a), float(b)) for a, b in profile]
+    uv = bm.loops.layers.uv.active or bm.loops.layers.uv.new("UVMap")
+    rings = []
+    for p, (t, side, u, bis, k) in zip(path, _frames(path, up, closed)):
+        ring = []
+        for a, b in prof:
+            o = side * a + u * b
+            if bis is not None and k != 1.0:
+                o = o + bis * (o.dot(bis) * (k - 1.0))
+            ring.append(bm.verts.new(p + o))
+        rings.append(ring)
+    # u coordinate along the path, v along the profile
+    su = [0.0]
+    for a, b in zip(path[:-1], path[1:]):
+        su.append(su[-1] + (b - a).length)
+    if closed:
+        su.append(su[-1] + (path[0] - path[-1]).length)
+    sv = [0.0]
+    for a, b in zip(prof[:-1], prof[1:]):
+        sv.append(sv[-1] + math.dist(a, b))
+    if closed_profile:
+        sv.append(sv[-1] + math.dist(prof[-1], prof[0]))
+    m = len(prof)
+    faces = []
+    segs = len(path) if closed else len(path) - 1
+    jn = m if closed_profile else m - 1
+    for i in range(segs):
+        ra, rb = rings[i], rings[(i + 1) % len(path)]
+        for j in range(jn):
+            j2 = (j + 1) % m
+            f = bm.faces.new((ra[j], rb[j], rb[j2], ra[j2]))
+            f.material_index = mat_index
+            for lp, (uu, vv) in zip(f.loops, ((su[i], sv[j]), (su[i + 1], sv[j]), (su[i + 1], sv[j + 1]),
+                                             (su[i], sv[j + 1]))):
+                lp[uv].uv = (uu, vv)
+            faces.append(f)
+    if caps and closed_profile and not closed:
+        for ring in (list(reversed(rings[0])), rings[-1]):
+            try:
+                f = bm.faces.new(ring)
+                f.material_index = mat_index
+                f.normal_update()
+                box_uv(bm, [f])
+                faces.append(f)
+            except ValueError:
+                pass
+    bmesh.ops.recalc_face_normals(bm, faces=faces)
+    cos_a = math.cos(math.radians(smooth_angle))
+    for f in faces:
+        f.smooth = True
+    for e in {e for f in faces for e in f.edges}:
+        lf = e.link_faces
+        if len(lf) == 2 and lf[0].normal.dot(lf[1].normal) < cos_a:
+            e.smooth = False                                     # crisp arrises, soft curves
+    return faces
+
+
+def sweep(name, profile, path, mat=None, collection=None, up=(0.0, 0.0, 1.0), closed=False, closed_profile=True,
+          caps=True, location=None, parent=None):
+    """A moulding, rail, cornice or rib: `profile` swept along `path` (see sweep_bm), as a new object."""
+    bm = bmesh.new()
+    sweep_bm(bm, profile, path, up, closed, closed_profile, caps)
+    return _finish(name, bm, mat, collection, location, None, parent)
+
+
+# a few classic sections (u across, v up), metres; scale them with `section(profile, k)`
+PROFILES = {
+    "cornice": [(0.0, 0.0), (0.03, 0.0), (0.03, 0.04), (0.06, 0.07), (0.11, 0.1), (0.14, 0.14), (0.16, 0.14),
+                (0.16, 0.2), (0.2, 0.22), (0.2, 0.26), (0.0, 0.26)],
+    "architrave": [(0.0, -0.01), (0.0, 0.05), (0.04, 0.06), (0.08, 0.06), (0.1, 0.08), (0.2, 0.08), (0.22, 0.05),
+                   (0.26, 0.04), (0.28, 0.02), (0.28, -0.01)],
+    "rail": [(-0.035, 0.0), (0.035, 0.0), (0.04, 0.03), (0.03, 0.05), (0.0, 0.06), (-0.03, 0.05), (-0.04, 0.03)],
+    "rib": [(-0.09, 0.0), (0.09, 0.0), (0.09, 0.08), (0.05, 0.13), (0.02, 0.2), (-0.02, 0.2), (-0.05, 0.13),
+            (-0.09, 0.08)],
+    "plinth": [(0.0, 0.0), (0.03, 0.0), (0.03, 0.12), (0.015, 0.15), (0.01, 0.17), (0.0, 0.17)],
+    "beam": [(-0.12, 0.0), (0.12, 0.0), (0.12, 0.22), (-0.12, 0.22)],
+}
+
+
+def section(profile, k=1.0, ku=None, kv=None):
+    """A profile (a name in PROFILES or points) scaled by k (or ku across, kv up)."""
+    pts = PROFILES[profile] if isinstance(profile, str) else profile
+    ku, kv = ku or k, kv or k
+    return [(a * ku, b * kv) for a, b in pts]
+
+
+def arc_points(radius, a0, a1, z=0.0, steps=24):
+    """Points on a horizontal circle (centre at the origin) from angle a0 to a1 (radians)."""
+    import math
+    return [Vector((radius * math.cos(a0 + (a1 - a0) * i / steps), radius * math.sin(a0 + (a1 - a0) * i / steps), z))
+            for i in range(steps + 1)]
+
+
+def lathe_bm(bm, profile, segments=24, mat_index=0, smooth_angle=35.0):
+    """Add to `bm` the solid of revolution of `profile` [(radius, z)] (bottom to top) about Z: balusters, turned
+    posts, columns, candles, vases. Ends with radius > 0 are capped. UVs: u round, v along the profile."""
+    import math
+    uv = bm.loops.layers.uv.active or bm.loops.layers.uv.new("UVMap")
+    rings = []
+    for r, z in profile:
+        rings.append([bm.verts.new((r * math.cos(2 * math.pi * i / segments), r * math.sin(2 * math.pi * i / segments),
+                                    z)) for i in range(segments)])
+    sv = [0.0]
+    for (r0, z0), (r1, z1) in zip(profile[:-1], profile[1:]):
+        sv.append(sv[-1] + math.hypot(r1 - r0, z1 - z0))
+    faces = []
+    for j in range(len(profile) - 1):
+        for i in range(segments):
+            i2 = (i + 1) % segments
+            f = bm.faces.new((rings[j][i], rings[j][i2], rings[j + 1][i2], rings[j + 1][i]))
+            for lp, (uu, vv) in zip(f.loops, ((i / segments, sv[j]), ((i + 1) / segments, sv[j]),
+                                             ((i + 1) / segments, sv[j + 1]), (i / segments, sv[j + 1]))):
+                lp[uv].uv = (uu, vv)
+            faces.append(f)
+    for ring, (r, _z) in ((rings[0], profile[0]), (rings[-1], profile[-1])):
+        if r > 1e-6:
+            cap = bm.faces.new(ring)
+            cap.normal_update()
+            box_uv(bm, [cap])
+            faces.append(cap)
+    bmesh.ops.remove_doubles(bm, verts=[v for r_ in rings for v in r_], dist=1e-6)   # radius-0 tips
+    faces = [f for f in faces if f.is_valid]
+    bmesh.ops.recalc_face_normals(bm, faces=faces)
+    cos_a = math.cos(math.radians(smooth_angle))
+    for f in faces:
+        f.material_index = mat_index
+        f.smooth = True
+    for e in {e for f in faces for e in f.edges}:
+        lf = e.link_faces
+        if len(lf) == 2 and lf[0].normal.dot(lf[1].normal) < cos_a:
+            e.smooth = False
+    return faces
+
+
+def lathe(name, profile, mat=None, collection=None, segments=24, location=None, parent=None):
+    """A turned object (see lathe_bm) as a new object, its origin at z = 0 on the axis."""
+    bm = bmesh.new()
+    lathe_bm(bm, profile, segments)
+    return _finish(name, bm, mat, collection, location, None, parent)
+
+
+# ------------------------------------------------------------------ an arched doorway in a wall
+def arch_portal(name, opening_w, opening_h, wall_w, wall_h, depth, mat=None, trim=None, collection=None,
+                profile="architrave", keystone=True, imposts=True, plinths=True, segments=24):
+    """A wall of `wall_w` x `wall_h` x `depth` pierced by a round-arched opening (opening_w wide, opening_h to the
+    crown), its archivolt moulded on both faces, a keystone at the crown, impost blocks at the springing line and
+    plinth blocks at the feet. Local frame: x across, y through the wall (faces at -depth/2 and +depth/2), z up,
+    origin on the floor at the opening's centre. mat: the wall; trim: mouldings and blocks (default mat)."""
+    import math
+    r = opening_w / 2
+    spring = max(0.05, opening_h - r)
+    half_w = wall_w / 2
+    # the opening's outline and the wall's outline, point for point (a ray from the arch centre pairs them)
+    corner = math.atan2(wall_h - spring, half_w)
+    angles = sorted({i * math.pi / segments for i in range(segments + 1)} | {corner, math.pi - corner})
+    inner = [Vector((r, 0, 0)), Vector((r, 0, spring))]
+    outer = [Vector((half_w, 0, 0)), Vector((half_w, 0, spring))]
+    for a in angles[1:-1]:
+        d = Vector((math.cos(a), 0, math.sin(a)))
+        inner.append(Vector((0, 0, spring)) + d * r)
+        k = min(half_w / abs(d.x) if abs(d.x) > 1e-9 else 1e9, (wall_h - spring) / d.z if d.z > 1e-9 else 1e9)
+        outer.append(Vector((0, 0, spring)) + d * k)
+    inner += [Vector((-r, 0, spring)), Vector((-r, 0, 0))]
+    outer += [Vector((-half_w, 0, spring)), Vector((-half_w, 0, 0))]
+    bm = _bm_uv()
+    y0, y1 = -depth / 2, depth / 2
+    vi = [[bm.verts.new(p + Vector((0, y, 0))) for p in inner] for y in (y0, y1)]
+    vo = [[bm.verts.new(p + Vector((0, y, 0))) for p in outer] for y in (y0, y1)]
+    n = len(inner)
+    for i in range(n - 1):
+        bm.faces.new((vi[0][i], vo[0][i], vo[0][i + 1], vi[0][i + 1]))      # front face
+        bm.faces.new((vi[1][i], vi[1][i + 1], vo[1][i + 1], vo[1][i]))      # back face
+        bm.faces.new((vi[0][i], vi[0][i + 1], vi[1][i + 1], vi[1][i]))      # the opening's reveal
+        bm.faces.new((vo[0][i], vo[1][i], vo[1][i + 1], vo[0][i + 1]))      # the wall's sides and top
+    for i in (0, n - 1):                                                    # the wall's feet
+        bm.faces.new((vi[0][i], vi[1][i], vo[1][i], vo[0][i]))
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    for f in bm.faces:
+        f.material_index = 0
+    box_uv(bm)
+    ti = 1 if trim is not None else 0
+    prof = section(profile) if isinstance(profile, str) else profile
+    pw = max(a for a, _ in prof)
+    # archivolt: the outline from the left foot round to the right foot, the profile's u pointing away from the
+    # opening; on the back face the other way round (its `up` is the back face's normal)
+    path = list(reversed(inner))
+    for y, up, pts in ((y0, (0, -1, 0), path), (y1, (0, 1, 0), list(reversed(path)))):
+        pp = [p + Vector((0, y, 0)) for p in pts]
+        pp[0].z = pp[-1].z = (0.17 if plinths else 0.0)                     # the moulding stands on the plinth
+        sweep_bm(bm, prof, pp, up=up, mat_index=ti)
+    crown = spring + r
+    if keystone:
+        kh, kb, kt = min(0.6, r * 0.45), 0.28, 0.4                      # a tapered block, proud of both faces
+        _block(bm, [(-kb / 2, crown - 0.06), (kb / 2, crown - 0.06), (kt / 2, crown - 0.06 + kh),
+                    (-kt / 2, crown - 0.06 + kh)], depth / 2 + 0.1, ti)
+    if imposts:
+        for sx in (-1, 1):
+            x0 = sx * r
+            _block(bm, [(x0 - 0.06 * sx, spring - 0.2), (x0 + (pw + 0.06) * sx, spring - 0.2),
+                        (x0 + (pw + 0.06) * sx, spring), (x0 - 0.06 * sx, spring)], depth / 2 + 0.11, ti)
+    if plinths:
+        for sx in (-1, 1):
+            x0 = sx * r
+            _block(bm, [(x0 - 0.01 * sx, 0.0), (x0 + (pw + 0.05) * sx, 0.0), (x0 + (pw + 0.05) * sx, 0.17),
+                        (x0 - 0.01 * sx, 0.17)], depth / 2 + 0.1, ti)
+    mats = [m for m in (mat, trim) if m is not None]
+    ob = _finish(name, bm, None, collection)
+    for m in mats:
+        ob.data.materials.append(m)
+    return ob
+
+
+def _block(bm, quad_xz, half_depth, mat_index):
+    """A block from a quad outline in the xz plane (counter-clockwise seen from -y), through y in +-half_depth."""
+    front = [bm.verts.new((x, -half_depth, z)) for x, z in quad_xz]
+    back = [bm.verts.new((x, half_depth, z)) for x, z in quad_xz]
+    fs = [bm.faces.new(front), bm.faces.new(list(reversed(back)))]
+    k = len(quad_xz)
+    for i in range(k):
+        fs.append(bm.faces.new((front[i], back[i], back[(i + 1) % k], front[(i + 1) % k])))
+    bmesh.ops.recalc_face_normals(bm, faces=fs)
+    for f in fs:
+        f.material_index = mat_index
+    box_uv(bm, fs)
+    return fs

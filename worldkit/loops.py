@@ -5,6 +5,8 @@
     rig, cam = loops.ring_camera(scene, radius=15.3, frames=N, height=1.6, lens=24)   # one turn per loop
     ph = loops.phase_driver(obj, "location", 2, N, "0.4*sin(p)")                      # any value, periodic in N
     g = loops.loop_noise(N)                                    # shader group: noise that repeats every N frames
+    w = loops.window(centre=0.0, width=0.5)                   # 0..1 around phase 0 (a room's peak)
+    loops.ring_follower(rig, crane, 15.3, ahead=1.6, height=1.5, N=N, bob="0.1*sin(p*35)")  # always in frame
     loops.mark(scene, N)                                       # sceneqa then proves frame start == start + N
     rows = loops.check(scene, N)                               # [(what, value at start, value at start+N)]
 
@@ -73,6 +75,32 @@ def ring_camera(scene, radius, frames, start=1, height=1.6, lens=24.0, look_ahea
     scene.camera = cam
     rig["wk_loop"] = frames
     return rig, cam
+
+
+def window(centre, width, power=2, delay=0.0):
+    """Driver expression (in the loop phase p) that is 0 except within +-`width` radians of phase `centre` (+delay),
+    rising smoothly to 1 there: a room's transformation that peaks as a ring camera passes its centre."""
+    cw = math.cos(width)
+    return f"max(0, (cos(p - {centre + delay:.6f}) - {cw:.6f}) / {1 - cw:.6f})**{power}"
+
+
+def ring_follower(rig, obj, radius, ahead=1.5, height=1.5, N=None, start=1, bob=None, sway=None, clockwise=False):
+    """Make `obj` ride the ring camera's rig `ahead` metres in front of the camera (a companion always in frame: a
+    bird, a drone, a paper crane), at `height`, facing along the path (its local +Y forward). bob / sway: drivers
+    of the loop phase p for its local height / sideways offset, e.g. "0.08*sin(p*36)" (integer multiples of p keep
+    the loop). Returns obj."""
+    sgn = -1.0 if clockwise else 1.0
+    a = sgn * ahead / radius
+    obj.parent = rig
+    obj.location = (radius * math.cos(a), radius * math.sin(a), height)
+    obj.rotation_mode = "XYZ"
+    obj.rotation_euler = (0.0, 0.0, a + (0.0 if not clockwise else math.pi))
+    if N is not None and bob:
+        driver(obj, "location", 2, N, f"{height:.4f} + {bob}", start)
+    if N is not None and sway:                                  # sideways = radial in the rig's frame
+        driver(obj, "location", 0, N, f"{radius * math.cos(a):.4f} + {math.cos(a):.5f}*({sway})", start)
+        driver(obj, "location", 1, N, f"{radius * math.sin(a):.4f} + {math.sin(a):.5f}*({sway})", start)
+    return obj
 
 
 def driver(idb, path, index, N, expr, start=1):
@@ -195,7 +223,8 @@ def _snapshot(scene, f):
             vals.append(ob.data.lens)
         out.setdefault(key, []).append(vals)
     values = {}
-    for idb in list(bpy.data.materials) + list(bpy.data.node_groups) + list(bpy.data.worlds) + list(bpy.data.lights):
+    for idb in (list(bpy.data.materials) + list(bpy.data.node_groups) + list(bpy.data.worlds) + list(bpy.data.lights)
+                + list(bpy.data.shape_keys)):                    # shape keys: a fold, a blink, a morph
         nt = getattr(idb, "node_tree", None)
         for a in (getattr(idb, "animation_data", None), getattr(nt, "animation_data", None)):
             if a is None:

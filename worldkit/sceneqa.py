@@ -157,6 +157,29 @@ def _emissive(m):
     return best
 
 
+def _inside_solid(o, p, rays=6):
+    """The point is inside the mesh itself, not only its bounds: rays along the six axes all leave through a face
+    seen from behind (an arc-shaped gallery or a ring of columns has the camera inside its box, never inside it)."""
+    import bpy
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+        tree = BVHTree.FromObject(o, dg)
+    except Exception:                                    # noqa: BLE001 (no mesh to test: trust the bounds)
+        return True
+    mi = o.matrix_world.inverted()
+    q = mi @ p
+    behind = 0
+    for d in (Vector((1, 0, 0)), Vector((-1, 0, 0)), Vector((0, 1, 0)), Vector((0, -1, 0)), Vector((0, 0, 1)),
+              Vector((0, 0, -1)))[:rays]:
+        loc, nrm, _i, _dist = tree.ray_cast(q, d)
+        if loc is None or nrm.dot(d) <= 0:
+            return False
+        behind += 1
+    return behind == rays
+
+
 def _volume_material(ob):
     for s in ob.material_slots:
         m = s.material
@@ -608,7 +631,7 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
                     if od > od_max:
                         add("camera_inside", o.name, f, round(od, 3),
                             f"camera inside a volume, optical depth {od:.2f} along the view: haze/white-out")
-                elif max(hi - lo) < 50.0 and cls(o) not in ("ground", "sky", "water"):
+                elif max(hi - lo) < 50.0 and cls(o) not in ("ground", "sky", "water") and _inside_solid(o, cp):
                     add("camera_inside", o.name, f, "solid", "camera inside the object's bounds: near-plane cut")
     lap("ground_contact")
     if ground and camera_rows:                           # the near ground the lens smear check needs: around the camera

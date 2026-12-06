@@ -24,7 +24,7 @@ An asset entry: plugin (a registered plug-in: kind "builder" gets `size`, kind "
 (builders), dims (expected real size [x, y, z] m, for the scale check; default: size), role (hero | prop | set |
 background: polygon budget and expected on-screen size), screen_px (largest on-screen height, px of 1920; default
 by role), enhance (dict overriding ENHANCE), tags, review_frame (the frame a set is reviewed at, e.g. when it
-transforms). A plugins.py next to the asset list is loaded: the video's own plug-ins.
+transforms; a list reviews it at each: its peak and at rest). A plugins.py next to the asset list is loaded: the video's own plug-ins.
 
 Deepening (generic, each step skips what it cannot improve): inside-out solids turned the right way out; smooth
 shading by angle on faceted meshes; a bevel on
@@ -347,9 +347,12 @@ def open_share(me):
 
 
 def fix_normals(ob):
-    """A closed mesh wound inside out (negative signed volume) gets its faces reversed. Returns True when fixed."""
+    """A closed mesh wound inside out (negative signed volume) gets its faces reversed. Returns True when fixed.
+    An enclosure (tagged wk_enclosure: a room shell, a corridor the camera travels inside) faces in on purpose."""
     import bmesh
     me = ob.data
+    if ob.get("wk_enclosure"):
+        return False
     if len(me.polygons) < 4 or open_share(me) > 0.05 or signed_volume(me) >= 0:
         return False
     bm = bmesh.new()
@@ -379,6 +382,8 @@ def bevel(ob, cfg, size):
     me = ob.data
     if any(m.type in ("ARMATURE", "NODES", "BEVEL", "SUBSURF", "MULTIRES") for m in ob.modifiers):
         return False
+    if me.shape_keys is not None or me.get("wk_bevelled"):     # keys would be lost; a builder's own bevel kept
+        return False
     if len(me.polygons) > MAX_BEVEL_FACES or hard_share(me) < 0.05:
         return False
     w = max(cfg["bevel_min"], min(cfg["bevel_max"], cfg["bevel_frac"] * min(size)))
@@ -400,7 +405,8 @@ def bevel(ob, cfg, size):
     ob.modifiers.remove(ob.modifiers[m.name])
     old = ob.data
     new.name = old.name
-    ob.data = new
+    new["wk_bevelled"] = True
+    old.user_remap(new)                                  # every object sharing the mesh gets the bevelled one
     if old.users == 0:
         bpy.data.meshes.remove(old)
     return True
@@ -524,7 +530,13 @@ def enhance(col, entry):
     lo, hi = bounds(col)
     size = tuple(max(1e-3, h - l) for l, h in zip(lo, hi))
     done = {"normals": [], "smoothed": 0, "bevelled": 0, "wear": 0, "materials": 0}
+    seen = set()
     for o in _meshes(col):
+        if o.data.name in seen:                             # a shared mesh (books, cases) is deepened once
+            continue
+        seen.add(o.data.name)
+        # the bevel follows the piece's own size: in a set, a 3 cm book must not get the room's 2.5 cm bevel
+        size = tuple(max(1e-3, d) for d in o.dimensions) if len(col.all_objects) > 1 else size
         if fix_normals(o):                                  # inside-out solids first (bevel and wear read normals)
             done["normals"].append(o.name)
         if cfg["smooth"] and smooth(o, cfg["smooth_angle"]):
@@ -591,9 +603,13 @@ def _flat(mat):
 
 def self_evident(mat):
     """Materials whose look is light, reflection or refraction, not their colour: emissive (neon, a moon, a lamp),
-    mirror-like metal, glass and water. The flat / uniform checks leave them alone."""
+    mirror-like metal, glass and water, and volumes (haze, mist: no surface at all). The flat / uniform checks
+    leave them alone."""
     if mat is None or not mat.use_nodes:
         return False
+    out = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+    if out is not None and not out.inputs["Surface"].is_linked and out.inputs["Volume"].is_linked:
+        return True
     b = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
     if b is None:
         return any(n.type == "EMISSION" for n in mat.node_tree.nodes)
@@ -644,21 +660,35 @@ def qa(col, entry):
         if ratio > 1.25 or ratio_lo < 0.8:
             add("scale", col.name, f"{dims} m vs {list(want)} m expected", "wrong real size: fix the builder's units "
                 "or the asset's dims", "error")
-    tris = sum(sum(len(p.vertices) - 2 for p in o.data.polygons) for o in _meshes(col))
+    # the budget is what the GPU stores: a mesh shared by many copies (books, cases) is held once (instanced)
+    uniq = {o.data.name: o.data for o in _meshes(col)}
+    tris = sum(sum(len(p.vertices) - 2 for p in me.polygons) for me in uniq.values())
+    copies = sum(sum(len(p.vertices) - 2 for p in o.data.polygons) for o in _meshes(col))
     budget = role_of(entry)["tris"]
     if tris > budget:
         add("polygons", col.name, f"{tris:,} triangles > {budget:,} ({entry.get('role', 'prop')})",
             "decimate / instance repeated parts / use LODs", "warn")
+    elif copies > 10 * budget:
+        add("polygons", col.name, f"{copies:,} triangles drawn through instances ({tris:,} stored)",
+            "fine for the GPU's memory; LODs if far copies dominate", "info")
     area_by_mat = {}
     total_area = 0.0
+    checked = set()
     for o in _meshes(col):
         me = o.data
+        for p in me.polygons:                              # every copy counts toward the material areas
+            mat = o.material_slots[p.material_index].material if o.material_slots else None
+            area_by_mat[mat] = area_by_mat.get(mat, 0.0) + p.area
+            total_area += p.area
+        if me.name in checked:                             # a shared mesh's geometry is judged once
+            continue
+        checked.add(me.name)
         ang, length, ev, co, faces_of = _edge_geometry(me)
         open_share = float(np.isnan(ang).sum()) / max(1, len(ang))
         if open_share > 0.05:
             add("open_mesh", o.name, f"{open_share:.0%} of edges open or non-manifold", "fine for cards and cloth; "
                 "a solid with holes shows black seams", "info")
-        elif len(me.polygons) > 3:
+        elif len(me.polygons) > 3 and not o.get("wk_enclosure"):   # (an enclosure faces in on purpose)
             vol = signed_volume(me)                            # closed mesh: < 0 = inside out
             if vol < 0:
                 add("inverted", o.name, f"signed volume {vol:.3f} m3", "normals point inside: recalculate outside",
@@ -667,10 +697,6 @@ def qa(col, entry):
         if hs > 0.25 and len(me.polygons) <= MAX_BEVEL_FACES:
             add("razor_edges", o.name, f"{hs:.0%} of edge length is razor sharp (> {HARD_DEG:.0f} deg)",
                 "bevel the hard edges (enhance bevel)", "warn")
-        for p in me.polygons:
-            mat = o.material_slots[p.material_index].material if o.material_slots else None
-            area_by_mat[mat] = area_by_mat.get(mat, 0.0) + p.area
-            total_area += p.area
         if not me.uv_layers and any(_uv_images(ms.material) for ms in o.material_slots):
             add("no_uv", o.name, "image textures read UV coordinates but the mesh has no UV map",
                 "unwrap it, or map the textures by object / box projection", "error")
@@ -719,12 +745,35 @@ def bpy_abspath(p):
     return bpy.path.abspath(p)
 
 
+def _box_density(mat):
+    """px per metre of a material's box / object-projected images: image width x the Mapping node's scale (the
+    projection's repeats per metre); None when it has none."""
+    if mat is None or not mat.use_nodes:
+        return None
+    best = None
+    for n in mat.node_tree.nodes:
+        if n.type != "TEX_IMAGE" or n.image is None or n.image in _uv_images(mat) or not n.image.size[0]:
+            continue
+        k = 1.0
+        v = n.inputs.get("Vector")
+        if v is not None and v.is_linked and v.links[0].from_node.type == "MAPPING":
+            sc = v.links[0].from_node.inputs["Scale"].default_value
+            k = (abs(sc[0]) + abs(sc[1]) + abs(sc[2])) / 3.0
+        d = max(n.image.size[:]) * k
+        best = d if best is None else min(best, d)
+    return best
+
+
 def texel_density(col):
-    """{material: texture px per metre} for image-textured materials mapped by UVs (largest image width x the
-    square root of UV area over world area)."""
+    """{material: texture px per metre}: for images mapped by UVs, the largest image width x the square root of UV
+    area over world area; for box / object-projected images (no UVs needed), width x repeats per metre."""
     out = {}
     acc = {}
     for o in _meshes(col):
+        for ms in o.material_slots:
+            d = _box_density(ms.material)
+            if d is not None and not _uv_images(ms.material):
+                out[ms.material.name] = d
         me = o.data
         if not me.uv_layers:
             continue
@@ -733,7 +782,7 @@ def texel_density(col):
         s2 = abs(scale.x * scale.y * scale.z) ** (2.0 / 3.0)
         for p in me.polygons:
             mat = o.material_slots[p.material_index].material if o.material_slots else None
-            imgs = _images(mat)
+            imgs = _uv_images(mat)
             if not imgs:
                 continue
             pts = [uv[i].uv for i in p.loop_indices]
@@ -974,8 +1023,8 @@ def _done(path):
         return False
 
 
-def render_views(name, out_dir, res=720, samples=64, dry=False):
-    """Render the asset's review views into out_dir/<name>/view_<k>.png (GPU; dry: set up only)."""
+def render_views(name, out_dir, res=720, samples=64, dry=False, prefix=""):
+    """Render the asset's review views into out_dir/<name>/<prefix>view_<k>.png (GPU; dry: set up only)."""
     import bpy
     sc = bpy.context.scene
     col = bpy.data.collections.get(f"{PREFIX}{name}")
@@ -1003,7 +1052,7 @@ def render_views(name, out_dir, res=720, samples=64, dry=False):
         r.resolution_x, r.resolution_y = res, int(res * 16 / 9)
         for k, c in enumerate(rcams):
             sc.camera = c
-            p = os.path.join(out_dir, name, f"view_{k:02d}.png")
+            p = os.path.join(out_dir, name, f"{prefix}view_{k:02d}.png")
             paths.append(p)
             if not dry and not _done(p):                      # resumed run: views already rendered stay
                 r.filepath = p
@@ -1023,7 +1072,7 @@ def render_views(name, out_dir, res=720, samples=64, dry=False):
             plo = Vector(map(min, *pts)) if len(pts) > 1 else pts[0]
             phi = Vector(map(max, *pts)) if len(pts) > 1 else pts[0]
             frame_view(sc, cam, plo, phi, 35, 20)
-            p = os.path.join(out_dir, name, f"view_{k:02d}.png")
+            p = os.path.join(out_dir, name, f"{prefix}view_{k:02d}.png")
             paths.append(p)
             if not dry and not _done(p):                      # resumed run: views already rendered stay
                 r.filepath = p
@@ -1033,7 +1082,7 @@ def render_views(name, out_dir, res=720, samples=64, dry=False):
         return paths
     for k, (az, el) in enumerate(list(VIEWS) + [(35, 20)]):
         frame_view(sc, cam, lo, hi, az, el, closeup=k == len(VIEWS))
-        p = os.path.join(out_dir, name, f"view_{k}.png")
+        p = os.path.join(out_dir, name, f"{prefix}view_{k}.png")
         paths.append(p)
         if dry or _done(p):
             continue
@@ -1104,9 +1153,13 @@ def stage_sheet(out, only=None, dry=False):
         if (only and name not in only) or "error" in r:
             continue
         rf = (r.get("entry") or {}).get("review_frame")
-        if rf is not None:                           # a set that transforms: reviewed at its moment
-            bpy.context.scene.frame_set(int(rf))
-        views[name] = render_views(name, os.path.join(out, "views"), dry=dry)
+        frames = rf if isinstance(rf, (list, tuple)) else [rf]      # a set that transforms: its moments
+        views[name] = []
+        for f in frames:
+            if f is not None:
+                bpy.context.scene.frame_set(int(f))
+            views[name] += render_views(name, os.path.join(out, "views"), dry=dry,
+                                        prefix=f"f{int(f)}_" if len(frames) > 1 else "")
     json.dump(views, open(os.path.join(out, "views.json"), "w"), indent=1)
     return views
 

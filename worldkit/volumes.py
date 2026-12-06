@@ -9,6 +9,7 @@ Soft, homogeneous ellipsoids (cheap on the GPU: no ray marching, invisible edges
     volumes.mist_layer("river_mist", (x0, x1, y0, y1, z_water), density=0.012, height=3)
     volumes.sun_shafts("pit_air", (x0, x1, y0, y1, z0, z1), sun_dir, density=0.015, texture=True)
     volumes.soft_volume("blob", center, radii, density)
+    volumes.haze_mesh(room_air_obj, density=0.02)              # any closed mesh (a curved room, a nave)
 worldkit.atmosphere.apply() places these per shot, with the compositor's aerial perspective.
 
 Box volumes (haze_box, shaft_box, dust_plume, river_mist) fade out at their sides and top (`edge`, a fraction of
@@ -184,6 +185,16 @@ def haze_box(name, bounds, density=0.003, color=(0.92, 0.86, 0.76), anisotropy=0
     """
     ob = _box(name, bounds)
     ob.data.materials.append(_material(name, density, color, anisotropy, 0, 0, falloff_height, edge))
+    return ob
+
+
+def haze_mesh(ob, density=0.02, color=(0.95, 0.9, 0.82), anisotropy=0.55, noise_scale=0.0, noise_amount=0.0):
+    """Fill any closed mesh with haze: a room, a nave, a curved corridor segment (shapes no axis-aligned box fits).
+    The room's own walls bound it, so it gets no soft edge. 0.01-0.03 per metre: practicals bloom and window beams
+    show indoors. Returns ob (its materials replaced; it casts no shadow)."""
+    ob.data.materials.clear()
+    ob.data.materials.append(_material(ob.name, density, color, anisotropy, noise_scale, noise_amount, None, edge=0))
+    ob.visible_shadow = False
     return ob
 
 
