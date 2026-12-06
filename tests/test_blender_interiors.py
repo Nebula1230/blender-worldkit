@@ -1135,12 +1135,13 @@ def test_rain_teardrop_and_clear_puddle_film(tmp_path):
         src = out.inputs["Surface"].links[0].from_node
         kinds = sorted(l.from_node.type for l in src.inputs[1].links + src.inputs[2].links)
         fac = src.inputs["Fac"].links[0].from_node.type
+        tint = max(src.inputs[1].links[0].from_node.inputs["Color"].default_value[:3])
         RESULT = {"rise": widths(bpy.data.objects["rise_streak"]), "fall": widths_fall(bpy.data.objects["fall_streak"]),
-                  "mix": src.type, "kinds": kinds, "fac": fac, "film": bool(m.get("wk_film")), "glossy": bool(m.get("wk_glossy"))}
+                  "mix": src.type, "kinds": kinds, "fac": fac, "tint": tint, "film": bool(m.get("wk_film")), "glossy": bool(m.get("wk_glossy"))}
     """)
     top, bottom = res["rise"]
     assert top > 1.5 * bottom                       # rising: the head is up
     top, bottom = res["fall"]
     assert bottom > 1.5 * top                       # falling: the head is down
     assert res["mix"] == "MIX_SHADER" and res["kinds"] == ["BSDF_GLOSSY", "BSDF_TRANSPARENT"] and res["fac"] == "FRESNEL"
-    assert res["film"] and res["glossy"]
+    assert res["film"] and res["glossy"] and res["tint"] < 0.6           # water darkens the ground under it

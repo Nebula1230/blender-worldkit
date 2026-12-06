@@ -756,7 +756,7 @@ def wake(boat, *, surface=None, water_z=None, length=None, beam=None, frames=Non
 
 def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, ripple=0.03, scale=1.2, rings=(),
                   ring_gate=None, wavelength=0.45, laps=24, decay=1.6, ring_height=0.5, rain=None, rain_gate=None,
-                  rain_rest=0.3, clear=False):
+                  rain_rest=0.3, clear=False, film_tint=(0.35, 0.37, 0.4)):
     """Still water for a room, loop-safe: a dark mirror (`body` colour, `rough`, IOR 1.33) whose slow ripples are
     loops.loop_noise at `scale` (bump `ripple`), periodic in `N` frames from `start`; for each world point (x, y)
     in `rings`, circular waves `wavelength` m apart running out `laps` (an integer) times per loop and fading over
@@ -768,7 +768,8 @@ def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, rip
     angle of driven cos(p) and sin(p) (values that repeat every loop). Tagged wk_glossy (a mirror on purpose for
     the asset QA). clear: a thin film over a floor (a puddle) instead of deep water: see-through where you look
     down (the cobbles show, and light passes to them), a mirror at grazing angles (Fresnel at IOR 1.33); an opaque
-    dark mirror read as a black hole cut in the street (the upward-rain review, 2026-12-06)."""
+    dark mirror read as a black hole cut in the street (the upward-rain review, 2026-12-06). film_tint darkens what
+    shows through (water darkens the ground under it): untinted, the film vanished (the second review)."""
     from . import loops
     m = bpy.data.materials.get(name)
     if m is not None:
@@ -877,6 +878,7 @@ def pool_material(name, N, start=1, body=(0.006, 0.009, 0.012), rough=0.025, rip
         fr, tp, gl, mx = (Nn.new("ShaderNodeFresnel"), Nn.new("ShaderNodeBsdfTransparent"),
                           Nn.new("ShaderNodeBsdfGlossy"), Nn.new("ShaderNodeMixShader"))
         fr.inputs["IOR"].default_value = 1.33
+        tp.inputs["Color"].default_value = (*film_tint, 1)
         gl.inputs["Roughness"].default_value = rough
         L.new(normal, fr.inputs["Normal"])
         L.new(normal, gl.inputs["Normal"])
