@@ -224,7 +224,10 @@ modeling.apply_lod(scene)                                  # render.py runs it o
   gets one view per piece (≤ 48); otherwise `job.py --assets` renders 6 views per asset (4 orbits, a high one, a close-up) in a neutral studio on
   the GPU and lays out `ASSET_SHEET.png`; the run's library units come back with the results. A rendered view with a
   luminance spread under `FLAT_STD` (one colour edge to edge) is logged `FLAT VIEW` and listed in
-  `views_flat.json`.
+  `views_flat.json`. The sheet runs on the GPU for real (`gpu.use_gpu(scene)` sets `scene.cycles.device`, every
+  render loop calls `gpu.assert_on_gpu`) and in parallel: `assets.py sheet --jobs N|auto` (auto = 3 on a GPU
+  machine) splits the assets into balanced groups (sets weigh most), one Blender process each on the same GPU, and
+  merges their `views.json`.
 - **Approval:** `<project>/assets.lock.json` pins `model/<name>@v`; `place()` uses the pinned unit, or builds the
   asset live (logged) when it is not approved yet.
 - **Live deepening** (shots that build kit objects with their own parameters: boats of every length, the hero block

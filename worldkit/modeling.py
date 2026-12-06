@@ -1187,6 +1187,9 @@ def render_views(name, out_dir, res=720, samples=64, dry=False, prefix=""):
     cam = studio(sc)
     r = sc.render
     r.engine = "CYCLES"
+    if not dry:
+        from . import gpu
+        gpu.assert_on_gpu(sc)
     r.resolution_x = r.resolution_y = res
     r.resolution_percentage = 100
     sc.cycles.samples = samples
@@ -1293,8 +1296,10 @@ def markdown(report):
     return "\n".join(L) + "\n"
 
 
-def stage_sheet(out, only=None, dry=False):
-    """Review views of every built asset (OUT/assets.blend from stage_build)."""
+def stage_sheet(out, only=None, dry=False, part=""):
+    """Review views of every built asset (OUT/assets.blend from stage_build). part: a parallel worker's suffix
+    (scripts/assets.py sheet --jobs): it writes views_<part>.json / views_flat_<part>.json for the parent to
+    merge."""
     rep = json.load(open(os.path.join(out, "assets.json")))
     views = {}
     import bpy
@@ -1309,12 +1314,13 @@ def stage_sheet(out, only=None, dry=False):
                 bpy.context.scene.frame_set(int(f))
             views[name] += render_views(name, os.path.join(out, "views"), dry=dry,
                                         prefix=f"f{int(f)}_" if len(frames) > 1 else "")
-    json.dump(views, open(os.path.join(out, "views.json"), "w"), indent=1)
+    sfx = f"_{part}" if part else ""
+    json.dump(views, open(os.path.join(out, f"views{sfx}.json"), "w"), indent=1)
     if not dry:
         flat = {p: s for ps in views.values() for p in ps if (s := flat_image(p)) is not None and s < FLAT_STD}
         for p, s_ in flat.items():
             log(f"FLAT VIEW {p}: luminance spread {s_:.4f} (a camera inside a solid, or looking into nothing)")
-        json.dump(flat, open(os.path.join(out, "views_flat.json"), "w"), indent=1)
+        json.dump(flat, open(os.path.join(out, f"views_flat{sfx}.json"), "w"), indent=1)
     return views
 
 
@@ -1353,8 +1359,9 @@ def main(argv):
         bpy.ops.wm.open_mainfile(filepath=os.path.join(out, "assets.blend"))
         dry = "--dry" in argv
         if not dry:
-            gpu.require_gpu()
-        stage_sheet(out, only, dry=dry)
+            gpu.use_gpu(bpy.context.scene)
+        part = argv[argv.index("--part") + 1] if "--part" in argv else ""
+        stage_sheet(out, only, dry=dry, part=part)
     else:
         raise SystemExit(f"modeling: unknown command {cmd} (build | sheet)")
 

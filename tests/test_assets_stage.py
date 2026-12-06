@@ -62,3 +62,60 @@ def test_job_and_cloud_know_the_assets_mode():
     assert cloud.MODES["assets"] == ["--assets"]
     src = open(os.path.join(REPO, "scripts", "job.py")).read()
     assert "def run_assets(" in src and '"--assets" in args' in src
+
+
+def test_sheet_parts_balance_the_heavy_sets(tmp_path):
+    import assets as A
+    rep = {"room": {"entry": {"role": "set", "review_frame": [0, 200]}}, "hall": {"entry": {"role": "set"}},
+           "books": {"entry": {"role": "prop"}}, "crane": {"entry": {"role": "hero"}},
+           "portal": {"entry": {"role": "prop"}}, "broken": {"entry": {}, "error": "x"}}
+    (tmp_path / "assets.json").write_text(json.dumps(rep))
+    parts = A.sheet_parts(str(tmp_path), None, 3)
+    assert len(parts) == 3 and parts[0] == ["room"]                 # the heaviest set alone
+    assert sorted(sum(parts, [])) == ["books", "crane", "hall", "portal", "room"]
+    assert "broken" not in sum(parts, [])
+    assert A.sheet_parts(str(tmp_path), {"crane"}, 3) == [["crane"]]
+    assert len(A.sheet_parts(str(tmp_path), None, 1)) == 1
+
+
+def test_run_sheet_merges_the_workers(tmp_path, monkeypatch):
+    """Parallel workers write views_<i>.json / views_flat_<i>.json; the parent merges them into the files the
+    contact sheet and the run's results read."""
+    import assets as A
+    rep = {n: {"entry": {"role": "set" if n == "room" else "prop"}} for n in ("room", "books", "crane")}
+    (tmp_path / "assets.json").write_text(json.dumps(rep))
+
+    class Fake:
+        def __init__(self, cmd, stdout=None, stderr=None):
+            i = cmd[cmd.index("--part") + 1]
+            names = cmd[cmd.index("--only") + 1].split(",")
+            (tmp_path / f"views_{i}.json").write_text(json.dumps({n: [f"{n}.png"] for n in names}))
+            (tmp_path / f"views_flat_{i}.json").write_text(json.dumps({"crane.png": 0.001} if "crane" in names else {}))
+            assert "--dry" not in cmd and "sheet" in cmd
+
+        def wait(self):
+            return 0
+    monkeypatch.setattr(A.subprocess, "Popen", Fake)
+    monkeypatch.setenv("WORLDKIT_GPU_MACHINE", "1")
+    assert A.run_sheet(str(tmp_path), None, 3) == 0
+    views = json.loads((tmp_path / "views.json").read_text())
+    assert sorted(views) == ["books", "crane", "room"]
+    assert json.loads((tmp_path / "views_flat.json").read_text()) == {"crane.png": 0.001}
+    assert not list(tmp_path.glob("views_[0-9]*.json"))
+
+
+def test_sheet_renders_on_the_gpu():
+    """The review sheet put Cycles' preferences on OptiX but left scene.cycles.device on CPU: every view rendered
+    on the rented machine's CPU (12 s a book, 90 s a room on an RTX 4090, 2026-12-06). The sheet entry sets the
+    scene's device and every render loop asserts it."""
+    src = open(os.path.join(REPO, "worldkit", "modeling.py")).read()
+    assert "gpu.use_gpu(bpy.context.scene)" in src and "gpu.assert_on_gpu(sc)" in src
+    g = open(os.path.join(REPO, "worldkit", "gpu.py")).read()
+    assert 'sc.cycles.device = "GPU" if info else "CPU"' in g
+    # every engine module that renders sets the scene's device (render.device / finish presets / gpu.use_gpu)
+    for dp, _, fs in os.walk(os.path.join(REPO, "worldkit")):
+        for f in fs:
+            if f.endswith(".py") and "examples" not in dp:
+                t = open(os.path.join(dp, f)).read()
+                if "ops.render.render(" in t:
+                    assert any(k in t for k in ("use_gpu(", "assert_on_gpu(", "def device(")), f

@@ -3,7 +3,7 @@
 
     python3 scripts/assets.py check  ASSETS_SRC                       # the list: plug-ins, params, roles, sizes
     python3 scripts/assets.py build  ASSETS_SRC OUT [--only a,b]      # model, deepen, QA, store (Blender, CPU)
-    python3 scripts/assets.py sheet  OUT [--only a,b] [--dry]          # review views (GPU) + OUT/ASSET_SHEET.png
+    python3 scripts/assets.py sheet  OUT [--only a,b] [--jobs N|auto] [--dry]   # review views (GPU) + ASSET_SHEET.png
     python3 scripts/assets.py contact OUT                             # redo ASSET_SHEET.png from the rendered views
     python3 scripts/assets.py status --job job.json                   # approved / latest / verdict per asset
     python3 scripts/assets.py approve --job job.json a,b | --all-ok    # pin them in <project>/assets.lock.json
@@ -42,6 +42,70 @@ def run_blender(args, slot=True):
         cmd = [os.path.join(HERE, "blender_slot.sh")] + cmd
     print("+", " ".join(cmd), flush=True)
     return subprocess.call(cmd)
+
+
+SHEET_JOBS = 3          # Blender processes sharing one GPU for the review views (--jobs auto on a GPU machine)
+
+
+def sheet_parts(out, only=None, jobs=1):
+    """The assets to render split into at most `jobs` groups of balanced cost (heaviest first: a set seen from
+    inside costs ~12 per review frame, any other asset 2), so several Blender processes share one GPU: while one
+    loads the file, syncs the scene or writes images (CPU), another renders."""
+    rep = json.load(open(os.path.join(out, "assets.json")))
+    names = [n for n, r in rep.items() if "error" not in r and (not only or n in only)]
+
+    def cost(n):
+        e = rep[n].get("entry") or {}
+        rf = e.get("review_frame")
+        frames = len(rf) if isinstance(rf, (list, tuple)) else 1
+        return 12 * frames if e.get("role") == "set" else 2
+    parts = [[] for _ in range(max(1, min(jobs, len(names))))]
+    load = [0] * len(parts)
+    for n in sorted(names, key=cost, reverse=True):
+        i = load.index(min(load))
+        parts[i].append(n)
+        load[i] += cost(n)
+    return [p for p in parts if p]
+
+
+def run_sheet(out, only=None, jobs=1, dry=False):
+    """Render the review views with `jobs` Blender processes at once (sheet_parts), then merge their views.json /
+    views_flat.json. Returns the worst exit code."""
+    parts = sheet_parts(out, only, jobs)
+    if len(parts) <= 1:
+        names = parts[0] if parts else []
+        return run_blender(["sheet", out] + (["--only", ",".join(names)] if only else []) + (["--dry"] if dry else []))
+    procs = []
+    for i, names in enumerate(parts):
+        cmd = [blender(), "-b", "--python-exit-code", "1", "--python", os.path.join(REPO, "worldkit", "modeling.py"),
+               "--", "sheet", out, "--only", ",".join(names), "--part", str(i)] + (["--dry"] if dry else [])
+        if os.environ.get("WORLDKIT_GPU_MACHINE") != "1" and os.path.exists(os.path.join(HERE, "blender_slot.sh")):
+            cmd = [os.path.join(HERE, "blender_slot.sh")] + cmd
+        log = open(os.path.join(out, f"sheet_{i}.log"), "w")
+        print(f"+ sheet part {i}: {', '.join(names)} (log {log.name})", flush=True)
+        procs.append((i, names, subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT), log))
+    rc = 0
+    views, flat = {}, {}
+    for i, names, pr, log in procs:
+        code = pr.wait()
+        log.close()
+        rc = max(rc, code)
+        for name, into in ((f"views_{i}.json", views), (f"views_flat_{i}.json", flat)):
+            p = os.path.join(out, name)
+            if os.path.exists(p):
+                into.update(json.load(open(p)))
+                os.remove(p)
+        tail = open(os.path.join(out, f"sheet_{i}.log"), errors="replace").read().splitlines()
+        print(f"== sheet part {i} ({', '.join(names)}): exit {code}", flush=True)
+        for line in tail:
+            if line.startswith(("[modeling]", "Traceback", "RuntimeError", "Error")) or "FLAT VIEW" in line:
+                print("   " + line, flush=True)
+        if code:
+            print("\n".join("   " + x for x in tail[-30:]), flush=True)
+    json.dump(views, open(os.path.join(out, "views.json"), "w"), indent=1)
+    if not dry:
+        json.dump(flat, open(os.path.join(out, "views_flat.json"), "w"), indent=1)
+    return rc
 
 
 def project_of(job):
@@ -159,7 +223,9 @@ def main(argv=None):
         return run_blender(["build", os.path.abspath(rest[0]), os.path.abspath(rest[1])] + extra)
     if cmd == "sheet":
         out = os.path.abspath(rest[0])
-        rc = run_blender(["sheet", out] + extra + (["--dry"] if "--dry" in rest else []))
+        jobs = opt("--jobs") or ("auto" if os.environ.get("WORLDKIT_GPU_MACHINE") == "1" else "1")
+        jobs = SHEET_JOBS if jobs == "auto" else int(jobs)
+        rc = run_sheet(out, set(only.split(",")) if only else None, jobs, dry="--dry" in rest)
         if rc == 0 and "--dry" not in rest:
             print("SHEET", contact(out), flush=True)
         return rc

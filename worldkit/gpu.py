@@ -57,6 +57,32 @@ def require_gpu():
     return info
 
 
+def use_gpu(scene=None):
+    """require_gpu() and put the scene itself on it: Cycles reads `scene.cycles.device`, not only the preferences
+    (the asset review sheet enabled OptiX in the preferences, kept the scene on "CPU" and rendered every view on
+    the rented machine's CPU, 2026-12-06). Denoiser and compositor on the GPU too. Returns require_gpu()'s info."""
+    import bpy
+    sc = scene or bpy.context.scene
+    info = require_gpu()
+    sc.cycles.device = "GPU" if info else "CPU"
+    if info:
+        if hasattr(sc.cycles, "denoising_use_gpu"):
+            sc.cycles.denoising_use_gpu = True
+        if hasattr(sc.render, "compositor_device"):
+            sc.render.compositor_device = "GPU"
+    return info
+
+
+def assert_on_gpu(scene=None):
+    """Raise unless the scene renders on the GPU (or the CPU on purpose: WORLDKIT_ALLOW_CPU=1). Call it before a
+    render loop."""
+    import bpy
+    sc = scene or bpy.context.scene
+    if sc.render.engine == "CYCLES" and sc.cycles.device != "GPU" and not cpu_allowed():
+        raise RuntimeError("worldkit: about to render on the CPU (scene.cycles.device is not GPU): call "
+                           "gpu.use_gpu(scene) first, or set WORLDKIT_ALLOW_CPU=1 on purpose")
+
+
 # ---------------------------------------------------------------- keep the GPU fed
 def _static_group(src):
     """Geometry nodes: Instance on Points(points, src as an instance, rot, scl)."""

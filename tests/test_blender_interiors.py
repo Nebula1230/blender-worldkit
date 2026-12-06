@@ -312,3 +312,23 @@ def test_floor_gloss_and_flat_image(tmp_path):
     """)
     assert res["gloss"] == ["glass_floor"], res
     assert res["flat"] < res["limit"] < res["room"], res
+
+
+def test_render_loops_refuse_the_cpu(tmp_path):
+    res = run_blender(tmp_path, """
+        import os
+        from worldkit import gpu
+        sc = bpy.context.scene
+        sc.render.engine = "CYCLES"; sc.cycles.device = "CPU"
+        os.environ.pop("WORLDKIT_ALLOW_CPU", None)
+        try:
+            gpu.assert_on_gpu(sc); refused = False
+        except RuntimeError:
+            refused = True
+        os.environ["WORLDKIT_ALLOW_CPU"] = "1"
+        gpu.assert_on_gpu(sc)                                 # on purpose: allowed
+        info = gpu.use_gpu(sc)
+        RESULT = {"refused": refused, "device": sc.cycles.device, "gpu": bool(info)}
+    """)
+    assert res["refused"]
+    assert res["device"] == ("GPU" if res["gpu"] else "CPU")
