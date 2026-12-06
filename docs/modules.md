@@ -230,6 +230,15 @@ neon, warning for another emission such as a hot lamp), `review_stand_in` (> 60 
   render loop calls `gpu.assert_on_gpu`) and in parallel: `assets.py sheet --jobs N|auto` (auto = 3 on a GPU
   machine) splits the assets into balanced groups (sets weigh most), one Blender process each on the same GPU, and
   merges their `views.json`.
+  Set views render at `modeling.SET_REVIEW` (1080 px wide, 256 samples: the delivery frame), others at `REVIEW`
+  (720 px, 64). `JOB_REPORT.md` records the build and sheet seconds and the GPU's utilisation over the sheet
+  (`gpu.Utilization`: mean, share of time busy, peak, memory; nvidia-smi sampled every 0.5 s).
+- **Prebuilt reviews:** every build writes `BUILD.json` (`modeling.build_stamp`: engine and project commits, clean
+  or not, Blender version, assets asked / built, files the .blend still reads from disk).
+  `cloud.py launch job.json --assets --prebuilt OUT -- --only a,b` uploads the laptop build (the one QA'd) into the
+  run before renting, and the machine only renders it. It is refused (`assets.prebuilt_problems`, checked by
+  `cloud.py` and again by `job.py`) unless the build is at the launch commits, clean, packed and covers `--only`:
+  commit, build, then launch.
 - **Approval:** `<project>/assets.lock.json` pins `model/<name>@v`; `place()` uses the pinned unit, or builds the
   asset live (logged) when it is not approved yet.
 - **Live deepening** (shots that build kit objects with their own parameters: boats of every length, the hero block

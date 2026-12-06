@@ -32,6 +32,57 @@ def nvidia_info():
     return {"name": name, "memory_mib": int(float(mem)), "driver": drv}
 
 
+class Utilization:
+    """Sample the first NVIDIA GPU's utilisation (%) and memory (MiB) every `every_ms` while a block runs, outside
+    Blender (job.py around a render phase): `with gpu.Utilization() as u: ...` then u.summary is {"mean", "busy"
+    (share of samples over 50 %), "peak", "mem_peak_mib", "samples"} or {} without nvidia-smi. It measures what a
+    run's GPU really did instead of guessing from its timings (the review runs: ~20 s busy in ~3 min, 2026-12-06)."""
+
+    def __init__(self, every_ms=500, path=None):
+        self.every_ms, self.path, self.proc, self.summary = every_ms, path, None, {}
+
+    def __enter__(self):
+        import tempfile
+        exe = shutil.which("nvidia-smi")
+        if exe:
+            self.path = self.path or tempfile.mktemp(prefix="wk_gpu_", suffix=".csv")
+            self._fh = open(self.path, "w")
+            try:
+                self.proc = subprocess.Popen([exe, "--query-gpu=utilization.gpu,memory.used",
+                                              "--format=csv,noheader,nounits", "-i", "0", f"-lms={int(self.every_ms)}"],
+                                             stdout=self._fh, stderr=subprocess.DEVNULL)
+            except OSError:
+                self.proc = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self._fh.close()
+            self.summary = summarize_utilization(open(self.path).read().splitlines())
+        return False
+
+
+def summarize_utilization(lines):
+    """{"mean", "busy", "peak", "mem_peak_mib", "samples"} of nvidia-smi "util, mem" CSV lines ({} if none)."""
+    util, mem = [], []
+    for line in lines:
+        parts = [x.strip() for x in line.split(",")]
+        try:
+            util.append(float(parts[0]))
+            mem.append(float(parts[1]) if len(parts) > 1 else 0.0)
+        except (ValueError, IndexError):
+            continue
+    if not util:
+        return {}
+    return {"mean": round(sum(util) / len(util), 1), "busy": round(sum(u > 50 for u in util) / len(util), 3),
+            "peak": max(util), "mem_peak_mib": max(mem), "samples": len(util)}
+
+
 def cpu_allowed():
     return os.environ.get("WORLDKIT_ALLOW_CPU") == "1"
 

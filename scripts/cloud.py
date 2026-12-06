@@ -10,6 +10,7 @@ data and results each have their own home, so a machine is destroyed after every
     python3 scripts/cloud.py launch JOB.json --look --only E,F --gpu RTX_4090 --hours 2
     python3 scripts/cloud.py launch JOB.json --final --on-demand   # not a bid machine (bid is the default:
                                                                     # cheaper, may pause, resumes by itself)
+    python3 scripts/cloud.py launch JOB.json --assets --prebuilt OUT -- --only a,b   # review the laptop build in OUT
     python3 scripts/cloud.py launch --resume RUN            # same run (same commits) on a new machine: skips done frames
     python3 scripts/cloud.py status [RUN]                   # phase, frames, last log line, machine state, cost so far
     python3 scripts/cloud.py logs RUN [--job]               # the boot log (or job.py's log)
@@ -477,6 +478,39 @@ def env_arg(env):
     return " ".join(parts)
 
 
+def prebuilt_plan(m, out_dir, engine, project, job_args):
+    """(storage path parts under runs/<run>/out, [files]) for a laptop build reviewed by a run (--prebuilt), or die
+    with every reason it cannot stand in for the machine's own build (scripts/assets.py prebuilt_problems)."""
+    import assets as _assets
+    p = os.path.join(out_dir, "BUILD.json")
+    stamp = json.load(open(p)) if os.path.exists(p) else None
+    only = None
+    if "--only" in job_args and job_args.index("--only") + 1 < len(job_args):
+        only = sorted(job_args[job_args.index("--only") + 1].split(","))
+    probs = _assets.prebuilt_problems(stamp, engine, project, only)
+    files = [os.path.join(out_dir, f) for f in _assets.PREBUILT_FILES]
+    probs += [f"missing: {f}" for f in files if not os.path.exists(f)]
+    rel = m.get("out", os.path.join("out", m.get("name", "job")))
+    if os.path.isabs(rel):
+        probs.append(f'the manifest\'s "out" is absolute ({rel}): a run writes under its own output root')
+    if probs:
+        die("--prebuilt " + out_dir + ":\n  " + "\n  ".join(probs))
+    return [*os.path.normpath(rel).split(os.sep), "assets"], files
+
+
+def upload_prebuilt(st, run, m, out_dir, engine, project, job_args, dry=False):
+    """Put the laptop build where the machine's job.py --assets --prebuilt finds it (runs/<run>/out/<out>/assets,
+    pulled before the job starts). Uploaded before anything is rented: the machine only renders. Returns the
+    stamp."""
+    parts, files = prebuilt_plan(m, os.path.abspath(out_dir), engine, project, job_args)
+    mb = sum(os.path.getsize(f) for f in files) / 1e6
+    print(f"== prebuilt: {out_dir} ({mb:.0f} MB) -> runs/{run}/out/{'/'.join(parts)}" + (" (dry run)" if dry else ""))
+    if not dry:
+        for f in files:
+            st.run("copyto", f, st.path("runs", run, "out", *parts, os.path.basename(f)))
+    return json.load(open(os.path.join(out_dir, "BUILD.json")))
+
+
 def seed_outputs(st, run, seeds, dry=False):
     """Copy earlier runs' outputs into this run's (storage-side, in order: a later seed wins for the same file), so
     its machine starts with them: job.py skips frames on disk, and --after-only works on them. Returns the seeds."""
@@ -910,6 +944,8 @@ def cmd_launch(a):
             proj = {**proj, "dir": proj["dir"] + "-project"}
         mode = "look" if a.look else "final" if a.final else "probe" if a.probe else \
             "assets" if a.assets else "preview"
+        if a.prebuilt and mode != "assets":
+            die("--prebuilt reviews a laptop build: only with --assets")
         run = run_id(m["name"], mode)
         job_args = MODES[mode] + ["--pack"] + a.job_args + skip_tasks(m, job_path, a.job_args)
         a.target = a.target or default_target(m, mode, a.job_args)
@@ -954,6 +990,11 @@ def cmd_launch(a):
                 with open(os.path.join(tmp, "mail.py"), "w") as fh:     # the machine's run-end email sender
                     fh.write(git(REPO, "show", f"{eng['commit']}:scripts/cloud_mail.py") + "\n")
                 st.run("copyto", os.path.join(tmp, "mail.py"), st.path("runs", run, "mail.py"))
+        if a.prebuilt:
+            job_args.append("--prebuilt")
+            spec["job_args"] = job_args
+            spec["prebuilt"] = upload_prebuilt(st, run, m, a.prebuilt, eng["commit"], proj["commit"], a.job_args,
+                                               a.dry_run)
         if a.seed:
             spec["seeds"] = seed_outputs(st, run, a.seed, a.dry_run)
         if not a.dry_run:
@@ -1364,6 +1405,10 @@ def main(argv=None):
                         "job's \"assets\" list, render its review views, bring the library units and ASSET_SHEET.png "
                         "back; approve them on the laptop (scripts/assets.py approve)")
     la.add_argument("--resume", metavar="RUN")
+    la.add_argument("--prebuilt", metavar="OUT",
+                    help="with --assets: review the laptop's build in OUT (scripts/assets.py build ... OUT) instead of "
+                         "rebuilding on the machine; refused unless OUT/BUILD.json is at the launch commits, clean, "
+                         "self-contained (packed) and covers -- --only (the machine checks it again)")
     la.add_argument("--seed", metavar="RUN", action="append",
                     help="start from this earlier run's outputs (repeatable, later wins): frames on disk are "
                          "skipped; with -- --after-only, only the manifest's after step runs on them")

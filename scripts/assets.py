@@ -45,11 +45,38 @@ def run_blender(args, slot=True):
 
 
 SHEET_JOBS = 3          # Blender processes sharing one GPU for the review views (--jobs auto on a GPU machine)
+PREBUILT_FILES = ("assets.blend", "assets.json", "ASSETS.md", "BUILD.json")   # what a review run takes from a laptop build
+
+
+def prebuilt_problems(stamp, engine, project, only=None):
+    """Why a laptop build (its OUT/BUILD.json `stamp`, modeling.build_stamp) cannot stand in for the GPU machine's
+    own build in a review run at commits `engine` / `project`; [] when it can. The run must stay what the commits
+    make: the same commits, no uncommitted change, every file packed inside the .blend, every asset asked for built
+    (and built without error)."""
+    out = []
+    if not stamp:
+        return ["no BUILD.json: rebuild it with scripts/assets.py build (the engine writes it)"]
+    for side, want in (("engine", engine), ("project", project)):
+        got = stamp.get(side) or {}
+        if got.get("commit") != want:
+            out.append(f"{side} built at {str(got.get('commit'))[:12]}, the launch is at {str(want)[:12]}: rebuild")
+        if got.get("dirty"):
+            out.append(f"{side} had uncommitted changes when it was built: commit, then rebuild")
+    if stamp.get("external"):
+        out.append(f"{len(stamp['external'])} file(s) outside the .blend (not packed): "
+                   + ", ".join(stamp["external"][:3]))
+    built = set(stamp.get("built") or [])
+    missing = sorted(set(only or stamp.get("assets") or []) - built)
+    if missing:
+        out.append(f"not built (or failed): {', '.join(missing)}")
+    if not only and stamp.get("only"):
+        out.append(f"built with --only {','.join(stamp['only'])}: the run asks for every asset")
+    return out
 
 
 def sheet_parts(out, only=None, jobs=1):
     """The assets to render split into at most `jobs` groups of balanced cost (heaviest first: a set seen from
-    inside costs ~12 per review frame, any other asset 2), so several Blender processes share one GPU: while one
+    inside costs ~18 per review frame, any other asset 2), so several Blender processes share one GPU: while one
     loads the file, syncs the scene or writes images (CPU), another renders."""
     rep = json.load(open(os.path.join(out, "assets.json")))
     names = [n for n, r in rep.items() if "error" not in r and (not only or n in only)]
@@ -58,7 +85,7 @@ def sheet_parts(out, only=None, jobs=1):
         e = rep[n].get("entry") or {}
         rf = e.get("review_frame")
         frames = len(rf) if isinstance(rf, (list, tuple)) else 1
-        return 12 * frames if e.get("role") == "set" else 2
+        return 18 * frames if e.get("role") == "set" else 2     # SET_REVIEW views: ~15 s each, 3 cameras
     parts = [[] for _ in range(max(1, min(jobs, len(names))))]
     load = [0] * len(parts)
     for n in sorted(names, key=cost, reverse=True):

@@ -464,3 +464,20 @@ def test_neon_camera_strength_and_spill(tmp_path):
     assert 0.3 < res["fit"] < 3.0 and abs(res["sat_fit"] - 0.4) < 0.01
     assert res["sat_hot"] < 0.4 < res["sat_dim"]
     assert all(abs(x - res["white_display"][0]) < 1e-3 for x in res["white_display"])
+
+
+def test_build_stamp_lists_what_the_blend_reads_from_disk(tmp_path):
+    """BUILD.json (modeling.build_stamp) names every file a saved build still reads from disk: a laptop build with
+    one is refused as a stand-in for the GPU machine's build (cloud.py launch --prebuilt)."""
+    src = tmp_path / "assets.json"
+    src.write_text('{"a": {"plugin": "x.y"}, "b": {"plugin": "x.z"}}')
+    res = run_blender(tmp_path, f"""
+        from worldkit import modeling
+        ext = bpy.data.images.new("ext", 4, 4); ext.source = "FILE"; ext.filepath = "/somewhere/tex.jpg"
+        packed = bpy.data.images.new("packed", 4, 4); packed.pack()
+        st = modeling.build_stamp({str(src)!r}, {{"a"}}, {{"a": {{}}, "b": {{"error": "boom"}}}})
+        RESULT = st
+    """)
+    assert res["external"] == ["/somewhere/tex.jpg"]
+    assert res["assets"] == ["a", "b"] and res["built"] == ["a"] and res["only"] == ["a"]
+    assert res["engine"]["commit"] and "dirty" in res["engine"] and res["blender"]

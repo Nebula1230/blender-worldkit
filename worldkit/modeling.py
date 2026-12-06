@@ -1226,8 +1226,14 @@ def _done(path):
         return False
 
 
-def render_views(name, out_dir, res=720, samples=64, dry=False, prefix=""):
-    """Render the asset's review views into out_dir/<name>/<prefix>view_<k>.png (GPU; dry: set up only)."""
+REVIEW = (720, 64)          # (px, samples) of a prop's square review views
+SET_REVIEW = (1080, 256)    # (width px, samples) of a set's 9:16 review views: the delivery frame, finely sampled
+#                             (the GPU idled through 720 px / 64 samples, 3 s a view, in a ~3 min run, 2026-12-06)
+
+
+def render_views(name, out_dir, res=None, samples=None, dry=False, prefix=""):
+    """Render the asset's review views into out_dir/<name>/<prefix>view_<k>.png (GPU; dry: set up only). A set
+    seen from inside renders at SET_REVIEW, anything else at REVIEW (res/samples override both)."""
     import bpy
     sc = bpy.context.scene
     col = bpy.data.collections.get(f"{PREFIX}{name}")
@@ -1244,6 +1250,8 @@ def render_views(name, out_dir, res=720, samples=64, dry=False, prefix=""):
     if not dry:
         from . import gpu
         gpu.assert_on_gpu(sc)
+    sw, ss = res or SET_REVIEW[0], samples or SET_REVIEW[1]
+    res, samples = res or REVIEW[0], samples or REVIEW[1]
     r.resolution_x = r.resolution_y = res
     r.resolution_percentage = 100
     sc.cycles.samples = samples
@@ -1255,7 +1263,8 @@ def render_views(name, out_dir, res=720, samples=64, dry=False, prefix=""):
     rcams = sorted((o for o in col.all_objects if o.type == "CAMERA" and o.get("wk_review_cam")),
                    key=lambda o: o.name)
     if rcams:                                     # a set seen from inside: its own review cameras, 9:16
-        r.resolution_x, r.resolution_y = res, int(res * 16 / 9)
+        r.resolution_x, r.resolution_y = sw, int(sw * 16 / 9)
+        sc.cycles.samples = ss
         for k, c in enumerate(rcams):
             sc.camera = c
             p = os.path.join(out_dir, name, f"{prefix}view_{k:02d}.png")
@@ -1264,6 +1273,7 @@ def render_views(name, out_dir, res=720, samples=64, dry=False, prefix=""):
                 r.filepath = p
                 bpy.ops.render.render(write_still=True)
         r.resolution_x = r.resolution_y = res
+        sc.cycles.samples = samples
         return paths
     roots = [o for o in col.objects if o.parent is None and (o.type == "MESH" or o.children)]
     if len(roots) >= EACH_MIN:                    # a library of pieces: one framed view per piece
@@ -1330,7 +1340,41 @@ def stage_build(src, out, only=None):
     with open(os.path.join(out, "ASSETS.md"), "w") as fh:
         fh.write(markdown(report))
     bpy.ops.wm.save_as_mainfile(filepath=os.path.join(out, "assets.blend"))
+    json.dump(build_stamp(src, only, report), open(os.path.join(out, "BUILD.json"), "w"), indent=1)
     return report
+
+
+def build_stamp(src, only, report):
+    """OUT/BUILD.json: what made this build (engine and project commits, uncommitted tracked changes or not, the
+    Blender version), the assets asked for and those built without error, and every file the saved .blend still
+    reads from disk (unpacked images, libraries, volumes, fonts). A review run can then take a laptop build instead
+    of rebuilding on the GPU machine (cloud.py launch --assets --prebuilt; scripts/assets.py prebuilt_problems)."""
+    import subprocess
+    import bpy
+
+    def repo(path):
+        path = getattr(path, "__file__", path)                  # a project module, a path; a dict has no repo
+        if not isinstance(path, (str, os.PathLike)):
+            return {}
+        d = path if os.path.isdir(path) else os.path.dirname(os.path.abspath(path))
+
+        def g(*a):
+            r = subprocess.run(["git", "-C", d, *a], capture_output=True, text=True)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        commit = g("rev-parse", "HEAD")
+        return {"commit": commit, "dirty": bool(g("status", "--porcelain", "--untracked-files=no"))} if commit else {}
+    external = set()
+    for im in bpy.data.images:
+        if im.source in {"FILE", "SEQUENCE", "MOVIE", "TILED"} and im.filepath and not im.packed_file:
+            external.add(bpy.path.abspath(im.filepath))
+    external |= {bpy.path.abspath(lib.filepath) for lib in bpy.data.libraries}
+    external |= {bpy.path.abspath(v.filepath) for v in bpy.data.volumes if v.filepath and not v.packed_file}
+    external |= {bpy.path.abspath(f.filepath) for f in bpy.data.fonts
+                 if f.filepath and f.filepath != "<builtin>" and not f.packed_file}
+    return {"engine": repo(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "project": repo(src),
+            "blender": bpy.app.version_string, "only": sorted(only) if only else None,
+            "assets": sorted(load_assets(src)), "built": sorted(n for n, r in report.items() if "error" not in r),
+            "external": sorted(external)}
 
 
 def markdown(report):

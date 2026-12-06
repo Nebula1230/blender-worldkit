@@ -562,10 +562,38 @@ def build_all(cmds, env, max_builds=None, shots=()):
     return len(failed)
 
 
+def _util_text(u):
+    return (f"mean {u['mean']:.0f} %, busy {u['busy']:.0%} of the time, peak {u['peak']:.0f} %, "
+            f"{u['mem_peak_mib']:.0f} MiB, {u['samples']} samples") if u else "not sampled (no nvidia-smi)"
+
+
+def prebuilt_check(path, aout, only):
+    """0 when OUT/assets holds a laptop build (cloud.py launch --prebuilt) made at this checkout's commits, clean,
+    self-contained and covering `only`; else print why and return 2 (the run stops: nothing unreproducible is
+    rendered)."""
+    import assets as _assets
+    p = os.path.join(aout, "BUILD.json")
+    stamp = json.load(open(p)) if os.path.exists(p) else None
+
+    def head(d):
+        r = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True)
+        return r.stdout.strip()
+    probs = _assets.prebuilt_problems(stamp, head(REPO), head(os.path.dirname(os.path.abspath(path))),
+                                      sorted(only) if only else None)
+    missing = [f for f in _assets.PREBUILT_FILES if not os.path.exists(os.path.join(aout, f))]
+    if missing:
+        probs.append(f"missing from the run: {', '.join(missing)}")
+    for x in probs:
+        print(f"--prebuilt: {x}", flush=True)
+    return 2 if probs else 0
+
+
 def run_assets(m, path, out, out_root, env, only, args):
     """job.py --assets: model, deepen and check every asset of the manifest's "assets" list (worldkit/modeling.py,
     CPU), render each one's review views (GPU), lay out OUT/assets/ASSET_SHEET.png and pack the run (the library
-    units it made come back with it). --only names assets. Returns the exit code."""
+    units it made come back with it). --only names assets. --prebuilt: OUT/assets already holds the laptop's build
+    (cloud.py launch --prebuilt): it is checked (prebuilt_check), not rebuilt. JOB_REPORT.md records the build and
+    sheet times and the GPU's utilisation over the sheet (worldkit.gpu.Utilization). Returns the exit code."""
     src = m.get("assets")
     if not src:
         print('--assets: the manifest has no "assets" entry (the ASSETS list, relative to job.json)', flush=True)
@@ -578,12 +606,25 @@ def run_assets(m, path, out, out_root, env, only, args):
     extra = ["--only", ",".join(sorted(only))] if only else []
     env = dict(env, WORLDKIT_GPU_MACHINE=env.get("WORLDKIT_GPU_MACHINE", "1"))
     print(f"== assets: {src} -> {aout}", flush=True)
-    rc = subprocess.call([sys.executable, tool, "build", src, aout] + extra, env=env)
-    if os.path.exists(os.path.join(aout, "assets.json")):
-        rc2 = subprocess.call([sys.executable, tool, "sheet", aout] + extra, env=env)
+    sys.path.insert(0, REPO)
+    from worldkit import gpu as _gpu
+    if "--prebuilt" in args:                                # the laptop's build, checked again here
+        rc, how = prebuilt_check(path, aout, only), "prebuilt"
+    else:
+        rc, how = subprocess.call([sys.executable, tool, "build", src, aout] + extra, env=env), "built here"
+    t_build = time.time() - t0
+    print(f"== assets: {how}, {t_build:.0f} s", flush=True)
+    util = {}
+    if rc == 0 or (how == "built here" and os.path.exists(os.path.join(aout, "assets.json"))):
+        t1 = time.time()
+        with _gpu.Utilization() as u:
+            rc2 = subprocess.call([sys.executable, tool, "sheet", aout] + extra, env=env)
+        util, t_sheet = u.summary, time.time() - t1
         rc = rc or rc2
+        print(f"== sheet: {t_sheet:.0f} s, GPU {_util_text(util)}", flush=True)
     with open(os.path.join(aout, "JOB_REPORT.md"), "w") as fh:
         fh.write(f"# Job report: {m.get('name')} (assets)\n\n- exit {rc}, {(time.time() - t0) / 60:.1f} min\n"
+                 f"- build: {how}, {t_build:.0f} s; sheet GPU {_util_text(util)}\n"
                  f"- see ASSETS.md (QA) and ASSET_SHEET.png (review), then on the laptop: "
                  f"python3 <engine>/scripts/assets.py approve --job <project>/job.json NAMES\n")
     if "--pack" in args or (m.get("results") or {}).get("auto_pack"):
