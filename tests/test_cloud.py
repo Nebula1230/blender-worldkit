@@ -875,3 +875,25 @@ def test_conclude_bills_to_the_last_heartbeat_when_the_end_was_not_recorded(monk
             return json.dumps({"ended": "", "time": "2026-12-05T17:28:05Z"})
     C.conclude("r", St())
     assert saved["ended"] == "2026-12-05T17:28:05Z" and saved["bill"]["hours"] < 0.4
+
+
+def test_bundle_is_pinned_at_the_launched_commit(tmp_path):
+    """A commit made while a launch uploads must not change what the machine checks out (2026-12-06 failure)."""
+    import subprocess
+    import cloud
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    def commit(msg):
+        (repo / "f.txt").write_text(msg)
+        subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg],
+                       check=True)
+        return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+    launched = commit("one")
+    commit("two")                                          # pushed while the launch was uploading
+    out = cloud.bundle_at(str(repo), "main", launched, str(tmp_path / "p.bundle"))
+    clone = tmp_path / "c"
+    subprocess.run(["git", "clone", "-q", "-b", "main", out, str(clone)], check=True)
+    head = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert head == launched

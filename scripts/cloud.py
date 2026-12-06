@@ -507,6 +507,20 @@ def git(repo, *args, check=True):
     return r.stdout.strip()
 
 
+def bundle_at(top, branch, commit, out):
+    """A git bundle of `branch` pinned at `commit` (the commit recorded at launch), whatever the branch points to by
+    now: a commit made while a launch uploads (2026-12-06: the machine cloned the newer head, refused it and the run
+    failed) never changes what runs. A throw-away bare repo borrows the checkout's objects (alternates: no copy)."""
+    common = git(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    with tempfile.TemporaryDirectory() as bare:
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True)
+        with open(os.path.join(bare, "objects", "info", "alternates"), "w") as fh:
+            fh.write(os.path.join(common, "objects") + "\n")
+        git(bare, "update-ref", f"refs/heads/{branch}", commit)
+        git(bare, "bundle", "create", out, branch)
+    return out
+
+
 def repo_state(path):
     top = git(path if os.path.isdir(path) else os.path.dirname(path), "rev-parse", "--show-toplevel")
     branch = git(top, "rev-parse", "--abbrev-ref", "HEAD")
@@ -932,7 +946,7 @@ def cmd_launch(a):
         if not a.dry_run:
             with tempfile.TemporaryDirectory() as tmp:
                 for side, r in (("engine", eng), ("project", proj)):
-                    git(r["top"], "bundle", "create", os.path.join(tmp, f"{side}.bundle"), r["branch"])
+                    bundle_at(r["top"], r["branch"], r["commit"], os.path.join(tmp, f"{side}.bundle"))
                 st.run("copy", tmp, st.path("runs", run, "code"))
                 with open(os.path.join(tmp, "boot.sh"), "w") as fh:     # the committed boot script, not the worktree
                     fh.write(git(REPO, "show", f"{eng['commit']}:scripts/cloud_boot.sh") + "\n")
