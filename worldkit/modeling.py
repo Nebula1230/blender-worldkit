@@ -1210,17 +1210,35 @@ def deepen_live(scene=None, src=None, project_dir=None, log_=None):
 _PLACED = {}
 
 
+def unit_ref(name, lock, mode=None):
+    """The library unit `place` shows for asset `name`: the approved one (`lock`), or with mode "latest"
+    ($WORLDKIT_ASSET_VERSIONS=latest: a preview of the current work, no approval and no paid CPU rebuild on the GPU
+    machine) the newest version whose QA did not fail. None when there is none (the asset is then built live)."""
+    from . import library as lib
+    mode = mode or os.environ.get("WORLDKIT_ASSET_VERSIONS", "approved")
+    if mode not in ("approved", "latest"):
+        raise ValueError(f"WORLDKIT_ASSET_VERSIONS={mode}: approved or latest")
+    if mode == "latest":
+        for v in reversed(lib._versions("model", name)):
+            if ((lib.get(f"model/{name}@{v}").get("params") or {}).get("qa_verdict")) != "error":
+                return f"model/{name}@{v}"
+    ent = lock.get(name)
+    return ent["ref"] if ent else None
+
+
 def _unit_collection(name, project_dir=None):
-    """The approved unit's collection (appended once), or None when the video has none approved."""
+    """The unit's collection (appended once; unit_ref picks it), or None when there is none."""
     import bpy
     from . import library as lib
     if name in _PLACED:
         return _PLACED[name]
     lock = read_lock(project_dir or os.environ.get("WORLDKIT_ASSET_DIR", os.getcwd()))
-    ent = lock.get(name)
-    if not ent:
+    ref = unit_ref(name, lock)
+    if not ref:
         return None
-    lib.load_blend(ent["ref"], collection=_hidden_collection())
+    if lock.get(name, {}).get("ref") != ref:
+        log(f"{name}: {ref} (WORLDKIT_ASSET_VERSIONS=latest; approved: {lock.get(name, {}).get('ref') or 'none'})")
+    lib.load_blend(ref, collection=_hidden_collection())
     col = bpy.data.collections.get(f"{PREFIX}{name}")
     if col is not None:
         for c in list(bpy.context.scene.collection.children):
@@ -1258,6 +1276,46 @@ def place(name, loc, yaw=0.0, scale=1.0, parent=None, project_dir=None, assets=N
     if parent is not None:
         e.parent = parent
     return e
+
+
+REVIEW_ONLY = ("wk_review_cam", "wk_stand_in")      # what an asset carries only for its own review render
+
+
+def add_unit(name, project_dir=None, assets=None, drop=()):
+    """Asset `name` added to the scene as real objects (its collection linked, not instanced: drivers, lights,
+    volumes, loops.check and sceneqa see it as if built here), without what it carries only for its review
+    (objects tagged REVIEW_ONLY, plus the project's own tags in `drop`, e.g. a prop the scene places itself).
+    The unit is the approved one, or the newest with $WORLDKIT_ASSET_VERSIONS=latest (unit_ref); with none, it is
+    built live from `assets` (logged), the same objects. The point: a scene made of rooms the asset stage already
+    built loads them in seconds instead of rebuilding them on the render machine's CPU while its GPU waits.
+    Returns the collection."""
+    import bpy
+    from . import library as lib
+    tags = tuple(REVIEW_ONLY) + tuple(drop)
+    lock = read_lock(project_dir or os.environ.get("WORLDKIT_ASSET_DIR", os.getcwd()))
+    ref = unit_ref(name, lock)
+    if ref:
+        got = lib.load_blend(ref)
+        col = next((c for c in got["collections"] if c.name.startswith(f"{PREFIX}{name}")), None)
+        if col is None:
+            raise KeyError(f"asset {name}: {ref} has no collection {PREFIX}{name}")
+        if col.name not in bpy.context.scene.collection.children:
+            bpy.context.scene.collection.children.link(col)
+        if lock.get(name, {}).get("ref") != ref:
+            log(f"{name}: {ref} (WORLDKIT_ASSET_VERSIONS=latest; approved: {lock.get(name, {}).get('ref') or 'none'})")
+        else:
+            log(f"{name}: approved {ref}")
+    else:
+        if not assets or name not in assets:
+            raise KeyError(f"asset {name}: no unit (approved or built) and no entry to build it live")
+        log(f"{name}: no unit yet, built live (run the asset stage: job.py --assets)")
+        col = build(name, assets[name])
+    gone = [o for o in col.all_objects if any(o.get(t) for t in tags)]
+    for o in gone:
+        bpy.data.objects.remove(o, do_unlink=True)
+    if gone:
+        log(f"{name}: {len(gone)} review-only object(s) left out")
+    return col
 
 
 def apply_lod(scene=None, px=LOD_PX, samples=6):

@@ -1042,6 +1042,9 @@ def cmd_launch(a):
             die("--prebuilt reviews a laptop build: only with --assets")
         if a.draft and not a.prebuilt:
             die("--draft relaxes --prebuilt's commit check: only with --prebuilt")
+        if mode == "final" and any(e.split("=", 1)[0] == "WORLDKIT_ASSET_VERSIONS" and not e.endswith("=approved")
+                                   for e in a.env):
+            die("WORLDKIT_ASSET_VERSIONS=latest shows unapproved assets: previews only, never a final")
         pre = prebuilt_plan(m, os.path.abspath(a.prebuilt), eng["commit"], proj["commit"], a.job_args,
                             {s: _commit_tree(r) for s, r in (("engine", eng), ("project", proj))}, a.draft) \
             if a.prebuilt else None                         # refused before anything is uploaded or rented

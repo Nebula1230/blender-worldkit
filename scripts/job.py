@@ -662,6 +662,8 @@ def main():
     if after_only and (no_after or probe):
         sys.exit("--after-only runs only the after step: not with --no-after or --probe")
     mode = "look" if "--look" in args else "preview" if "--preview" in args else "final"
+    if mode == "final" and not probe and os.environ.get("WORLDKIT_ASSET_VERSIONS", "approved") != "approved":
+        sys.exit("WORLDKIT_ASSET_VERSIONS=latest shows unapproved assets: previews only, never a final")
     if (probe or after_only) and mode != "final":
         sys.exit(f"{'--probe' if probe else '--after-only'} works on the final: not with --look or --preview")
     plan_only = "--plan" in args

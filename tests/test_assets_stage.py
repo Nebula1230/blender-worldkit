@@ -5,6 +5,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "scripts"))
 
@@ -513,3 +515,34 @@ def test_set_reviews_render_the_delivery_frame():
     """Set reviews render 1080 px wide (9:16) and finely sampled: at 720 px / 64 samples the GPU idled (2026-12-06)."""
     from worldkit import modeling as M
     assert M.SET_REVIEW[0] >= 1080 and M.SET_REVIEW[1] >= 256 and M.REVIEW == (720, 64)
+
+
+def test_unit_ref_latest_for_previews(tmp_path, monkeypatch):
+    """2026-12-07: a preview of the current rooms either showed the old approved units or rebuilt every new room on
+    the paid GPU machine's CPU (GPU idle). WORLDKIT_ASSET_VERSIONS=latest shows the newest unit whose QA did not
+    fail; the default stays the approved one."""
+    from worldkit import library as lib
+    from worldkit import modeling as M
+    monkeypatch.setattr(lib, "ROOT", str(tmp_path))
+    for v, verdict in ((1, "ok"), (2, "warn"), (3, "error")):
+        d = tmp_path / "model" / "room" / f"v{v}"
+        d.mkdir(parents=True)
+        (d / "item.json").write_text(json.dumps({"kind": "model", "name": "room", "version": v,
+                                                 "params": {"qa_verdict": verdict}, "files": []}))
+    lock = {"room": {"ref": "model/room@1"}}
+    assert M.unit_ref("room", lock, "approved") == "model/room@1"
+    assert M.unit_ref("room", lock, "latest") == "model/room@2"           # v3 failed QA
+    assert M.unit_ref("room", {}, "latest") == "model/room@2"
+    assert M.unit_ref("hall", {}, "latest") is None and M.unit_ref("room", {}, "approved") is None
+    monkeypatch.setenv("WORLDKIT_ASSET_VERSIONS", "newest")
+    with pytest.raises(ValueError):
+        M.unit_ref("room", lock)
+
+
+def test_final_refuses_latest_asset_versions(tmp_path):
+    """Unapproved units never reach a final: job.py stops before anything runs."""
+    (tmp_path / "job.json").write_text(json.dumps({"name": "x", "shots": [{"id": "A", "scene": "s.py"}]}))
+    r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "job.py"), str(tmp_path / "job.json")],
+                       capture_output=True, text=True, cwd=tmp_path,
+                       env=dict(os.environ, WORLDKIT_ASSET_VERSIONS="latest", WORLDKIT_OUT_ROOT=str(tmp_path)))
+    assert r.returncode != 0 and "never a final" in r.stderr
