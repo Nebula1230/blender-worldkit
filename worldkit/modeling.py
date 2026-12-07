@@ -1390,6 +1390,12 @@ def render_views(name, out_dir, res=None, samples=None, dry=False, prefix=""):
     rcams = sorted((o for o in col.all_objects if o.type == "CAMERA" and o.get("wk_review_cam")),
                    key=lambda o: o.name)
     if rcams:                                     # a set seen from inside: its own review cameras, 9:16
+        # lit by its own lights, on its own floor: the studio's grey slab (top at z 0) z-fought the room's floor
+        # (stripes) and filled every hole in it (a slotted floor's slots read as pale lids), and its 900 W key
+        # lit the room from outside (the pillar tide reviews, 2026-12-07)
+        for o in sc.objects:
+            if o.get("wk_studio") and o.type != "CAMERA":
+                o.hide_render = True
         r.resolution_x, r.resolution_y = sw, int(sw * 16 / 9)
         sc.cycles.samples = ss
         for k, c in enumerate(rcams):

@@ -1919,7 +1919,10 @@ def slotted_deck(room, holes, surface="floor", pit=0.45, kerb=0.035, max_cell=0.
         for a, b, c_, d_ in ((s0 - k, s1 + k, y0 - k, y0), (s0 - k, s1 + k, y1, y1 + k),
                              (s0 - k, s0, y0, y1), (s1, s1 + k, y0, y1)):
             ring = [(a, c_), (b, c_), (b, d_), (a, d_)]
-            _hexa(bm, [P(u, v, 0.0005) for u, v in ring] + [P(u, v, -0.006) for u, v in ring], km)
+            fs = _hexa(bm, [P(u, v, 0.0005) for u, v in ring] + [P(u, v, -0.006) for u, v in ring], km)
+            eds = list({e for f in fs for e in f.edges})             # an eased edge, never a razor (asset QA)
+            bmesh.ops.bevel(bm, geom=eds, offset=min(0.0015, k / 8), segments=1, affect="EDGES",
+                            clamp_overlap=True)
         corners = [(s0, y0), (s1, y0), (s1, y1), (s0, y1)]
         for q in range(4):                                   # the liner, facing into the slot
             (ua, va), (ub, vb) = corners[q], corners[(q + 1) % 4]

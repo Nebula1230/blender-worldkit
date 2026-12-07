@@ -435,7 +435,9 @@ round what fills the slot (a glow surface held under its washing-out strength li
 puts four at the slot's corners (`inset` from the liner, a quarter of the energy each) for a slot a column fills:
 a centre light sits inside the column and lights nothing (sceneqa `light_buried`: a light whose rays mostly leave
 through one object's back faces; volumes, rooms, glass, shadowless flames and its own lamp are looked through).
-Give the floor liner the glow material too when a column fills the slot: the bottom alone hides under it. `piston_field`
+Give the floor liner the glow material too when a column fills the slot: the bottom alone hides under it. A set's review views (modeling.render_views
+through its wk_review_cam cameras) render without the studio's grey slab and lights: the slab's top at z 0
+z-fought the room's floor and filled its slots. `piston_field`
 instances a unit (its foot at its origin, `length` up its Z) on each slot, sliding out of its surface by
 travel[0] + (travel[1] - travel[0]) * a * (0.5 + 0.5 sin(2 pi (s / wavelength - laps t) + phase)), `laps` whole
 waves a loop (negative: toward -s, against the camera), a = rest..1 with `gate`; ceiling units hang flipped.

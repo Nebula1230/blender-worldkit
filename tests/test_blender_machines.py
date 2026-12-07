@@ -119,6 +119,8 @@ def test_slotted_deck_and_pistons(tmp_path):
         deck = interiors.slotted_deck(room, holes, pit=0.4, collection=bpy.context.scene.collection,
                                       light={"energy": 20.0, "gate": "max(0, cos(p))", "rest": 0.25, "N": 240})
         lights = [o for o in deck.children if o.type == "LIGHT"]
+        from worldkit import modeling
+        razor = modeling.hard_share(deck.data)
         sc0 = bpy.context.scene
         sc0.frame_set(1); e_peak = lights[0].data.energy
         sc0.frame_set(121); e_rest = lights[0].data.energy
@@ -157,12 +159,13 @@ def test_slotted_deck_and_pistons(tmp_path):
         RESULT = {"lights": [len(lights), e_peak, e_rest, l_z, lights[0].visible_camera, bad_depth],
                   "shell_floor": shell_floor, "in_slot": hit(deck, pa, (0, 0, -1)), "beside": hit(deck, pb, (0, 0, -1)),
                   "ceil_slot": hit(ceil, pc, (0, 0, 1)), "mats": len(deck.data.materials),
-                  "t": {fr: tops(fr) for fr in (1, 31, 61, 121, 241)}}
+                  "t": {fr: tops(fr) for fr in (1, 31, 61, 121, 241)}, "razor": razor}
     """)
     n, e_peak, e_rest, l_z, seen, bad = res["lights"]
     assert n == 2 and abs(e_peak - 20.0) < 1e-3 and abs(e_rest - 5.0) < 1e-3 and not seen   # one per slot, gated
     assert all(abs(z + 0.15) < 1e-4 for z in l_z) and bad and "outside" in bad              # inside its pit
     assert res["shell_floor"] == 0
+    assert res["razor"] < 0.05, res["razor"]                   # the kerbs' edges eased (asset QA razor_edges)
     assert res["in_slot"] is not None and abs(res["in_slot"][0] + 0.4) < 1e-4   # down the slot: the pit's bottom
     assert res["beside"] is not None and abs(res["beside"][0]) < 1e-4            # beside it: the deck
     assert res["ceil_slot"] is not None and abs(res["ceil_slot"][0] - 5.9) < 1e-4
@@ -352,3 +355,29 @@ def test_door_onto_the_sky(tmp_path):
     errs = res["errs"]
     assert len(errs) == 4 and "shuts" in errs[0] and "N" in errs[1] and "whole" in errs[2] and "sides" in errs[3]
     assert res["ones"] == [[30.0, 1.0]]                                     # one side: all of it, away from the leaf
+
+
+def test_set_views_leave_the_studio_out(tmp_path):
+    """modeling.render_views: a set seen from inside (review cameras) renders lit by its own lights on its own
+    floor, without the studio's grey slab (it z-fought the room's floor and filled the slots of a slotted floor)
+    or its key / fill / rim; a prop keeps them."""
+    res = run_blender(tmp_path, f"""
+        from worldkit import interiors, modeling as M, prims
+        sc = bpy.context.scene
+        room = bpy.data.collections.new(M.PREFIX + "room"); sc.collection.children.link(room)
+        seg = interiors.Segment(12.0, 4.4, 5.5, radius=15.3, centre=0.0, name="r")
+        seg.shell([None, None, None], collection=room)
+        interiors.review_cameras(seg, collection=room)
+        prop = bpy.data.collections.new(M.PREFIX + "box"); sc.collection.children.link(prop)
+        prims.cube("box", size=1.0, location=(0, 0, 0.5)).users_collection[0].objects.unlink(bpy.data.objects["box"])
+        prop.objects.link(bpy.data.objects["box"])
+        out = {str(tmp_path / "views")!r}
+        M.render_views("room", out, dry=True)
+        in_set = sorted((o.name, o.hide_render) for o in sc.objects if o.get("wk_studio"))
+        M.render_views("box", out, dry=True)
+        in_prop = sorted((o.name, o.hide_render) for o in sc.objects if o.get("wk_studio"))
+        RESULT = {{"set": in_set, "prop": in_prop}}
+    """)
+    s, p = dict(res["set"]), dict(res["prop"])
+    assert s["wk_studio_floor"] and s["wk_key"] and s["wk_fill"] and s["wk_rim"] and not s["wk_cam"], s
+    assert not any(p.values()), p
