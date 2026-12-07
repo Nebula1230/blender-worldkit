@@ -57,16 +57,19 @@ def commit_tree(d, commit):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def prebuilt_problems(stamp, engine, project, only=None, trees=None):
-    """Why a laptop build (its OUT/BUILD.json `stamp`, modeling.build_stamp) cannot stand in for the GPU machine's
-    own build in a review run at commits `engine` / `project`; [] when it can. The run must stay what the commits
-    make: the same files (the stamp's tree equals the launch commit's tree in `trees` {"engine", "project"}: a build
-    made on uncommitted files that were then committed as they were is that commit's build), or else the same
-    commits with no uncommitted change; every file packed inside the .blend, every asset asked for built (and built
-    without error)."""
+def draft_note(drift, report, only=None):
+    """The JOB_REPORT / ASSETS.md lines of a draft review: why its build is not the launch commits' and the exact
+    library versions it shows, to approve as name@v (a plain name pins the latest version, maybe another build)."""
+    refs = [r.get("ref") for n, r in sorted((report or {}).items()) if r.get("ref") and (not only or n in only)]
+    return ["**DRAFT review**: this build is not the launch commits' build:"] + [f"  - {d}" for d in drift] + \
+        ["  Approve only what you saw, by version: " + (", ".join(x.split("/", 1)[-1] for x in refs) or "-")]
+
+
+def prebuilt_drift(stamp, engine, project, trees=None):
+    """How a laptop build differs from what the launch commits make ([] = it is their build): the same files (the
+    stamp's tree equals the launch commit's tree in `trees` {"engine", "project"}: a build made on uncommitted files
+    that were then committed as they were is that commit's build), or else the same commits, clean."""
     out = []
-    if not stamp:
-        return ["no BUILD.json: rebuild it with scripts/assets.py build (the engine writes it)"]
     for side, want in (("engine", engine), ("project", project)):
         got = stamp.get(side) or {}
         tree = (trees or {}).get(side)
@@ -76,6 +79,18 @@ def prebuilt_problems(stamp, engine, project, only=None, trees=None):
             out.append(f"{side} built at {str(got.get('commit'))[:12]}, the launch is at {str(want)[:12]}: rebuild")
         if got.get("dirty"):
             out.append(f"{side} had uncommitted changes when it was built: commit, then rebuild")
+    return out
+
+
+def prebuilt_problems(stamp, engine, project, only=None, trees=None, draft=False):
+    """Why a laptop build (its OUT/BUILD.json `stamp`, modeling.build_stamp) cannot stand in for the GPU machine's
+    own build in a review run at commits `engine` / `project`; [] when it can: no drift from the commits
+    (prebuilt_drift), every file packed inside the .blend, every asset asked for built (and built without error).
+    draft: the drift is allowed (a quick look at a build that the commits did not make; the report says so and names
+    the library versions it shows, see draft_note); a build that cannot render still is not."""
+    if not stamp:
+        return ["no BUILD.json: rebuild it with scripts/assets.py build (the engine writes it)"]
+    out = [] if draft else prebuilt_drift(stamp, engine, project, trees)
     if stamp.get("external"):
         out.append(f"{len(stamp['external'])} file(s) outside the .blend (not packed): "
                    + ", ".join(stamp["external"][:3]))

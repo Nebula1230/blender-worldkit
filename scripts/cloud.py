@@ -11,6 +11,7 @@ data and results each have their own home, so a machine is destroyed after every
     python3 scripts/cloud.py launch JOB.json --final --on-demand   # not a bid machine (bid is the default:
                                                                     # cheaper, may pause, resumes by itself)
     python3 scripts/cloud.py launch JOB.json --assets --prebuilt OUT -- --only a,b   # review the laptop build in OUT
+    python3 scripts/cloud.py launch JOB.json --assets --prebuilt OUT --draft -- ...  # ... even if not the commits' build
     python3 scripts/cloud.py launch --resume RUN            # same run (same commits) on a new machine: skips done frames
     python3 scripts/cloud.py status [RUN]                   # phase, frames, last log line, machine state, cost so far
     python3 scripts/cloud.py logs RUN [--job]               # the boot log (or job.py's log)
@@ -567,7 +568,7 @@ def _commit_tree(state):
     return _assets.commit_tree(state["top"], state["commit"]) if state.get("top") and state.get("commit") else ""
 
 
-def prebuilt_plan(m, out_dir, engine, project, job_args, trees=None):
+def prebuilt_plan(m, out_dir, engine, project, job_args, trees=None, draft=False):
     """(storage path parts under runs/<run>/out, [files]) for a laptop build reviewed by a run (--prebuilt), or die
     with every reason it cannot stand in for the machine's own build (scripts/assets.py prebuilt_problems)."""
     import assets as _assets
@@ -576,7 +577,10 @@ def prebuilt_plan(m, out_dir, engine, project, job_args, trees=None):
     only = None
     if "--only" in job_args and job_args.index("--only") + 1 < len(job_args):
         only = sorted(job_args[job_args.index("--only") + 1].split(","))
-    probs = _assets.prebuilt_problems(stamp, engine, project, only, trees)
+    probs = _assets.prebuilt_problems(stamp, engine, project, only, trees, draft)
+    if draft and stamp:
+        for d in _assets.prebuilt_drift(stamp, engine, project, trees) or ["(none: it is the commits' build)"]:
+            print(f"   DRAFT review, build drift: {d}")
     files = [os.path.join(out_dir, f) for f in _assets.PREBUILT_FILES]
     probs += [f"missing: {f}" for f in files if not os.path.exists(f)]
     rel = m.get("out", os.path.join("out", m.get("name", "job")))
@@ -1036,8 +1040,10 @@ def cmd_launch(a):
             "assets" if a.assets else "preview"
         if a.prebuilt and mode != "assets":
             die("--prebuilt reviews a laptop build: only with --assets")
+        if a.draft and not a.prebuilt:
+            die("--draft relaxes --prebuilt's commit check: only with --prebuilt")
         pre = prebuilt_plan(m, os.path.abspath(a.prebuilt), eng["commit"], proj["commit"], a.job_args,
-                            {s: _commit_tree(r) for s, r in (("engine", eng), ("project", proj))}) \
+                            {s: _commit_tree(r) for s, r in (("engine", eng), ("project", proj))}, a.draft) \
             if a.prebuilt else None                         # refused before anything is uploaded or rented
         run = run_id(m["name"], mode)
         job_args = MODES[mode] + ["--pack"] + a.job_args + skip_tasks(m, job_path, a.job_args)
@@ -1084,7 +1090,7 @@ def cmd_launch(a):
                     fh.write(git(REPO, "show", f"{eng['commit']}:scripts/cloud_mail.py") + "\n")
                 st.run("copyto", os.path.join(tmp, "mail.py"), st.path("runs", run, "mail.py"))
         if a.prebuilt:
-            job_args.append("--prebuilt")
+            job_args += ["--prebuilt"] + (["--draft"] if a.draft else [])
             spec["job_args"] = job_args
             spec["prebuilt"] = upload_prebuilt(st, run, pre, a.prebuilt, a.dry_run)
         if a.seed:
@@ -1521,6 +1527,11 @@ def main(argv=None):
                     help="with --assets: review the laptop's build in OUT (scripts/assets.py build ... OUT) instead of "
                          "rebuilding on the machine; refused unless OUT/BUILD.json is at the launch commits, clean, "
                          "self-contained (packed) and covers -- --only (the machine checks it again)")
+    la.add_argument("--draft", action="store_true",
+                    help="with --prebuilt: review a build the launch commits did not make (built before a later "
+                         "edit, or on uncommitted files): its drift is printed and written to the run's DRAFT.md with "
+                         "the library versions it shows (approve those as name@v); unpacked files, missing assets "
+                         "are still refused")
     la.add_argument("--seed", metavar="RUN", action="append",
                     help="start from this earlier run's outputs (repeatable, later wins): frames on disk are "
                          "skipped; with -- --after-only, only the manifest's after step runs on them")

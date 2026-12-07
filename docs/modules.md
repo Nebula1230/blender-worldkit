@@ -248,7 +248,9 @@ prototypes included: reads as snow or stars), `glass_lead` (a stained glass over
   run before renting, and the machine only renders it. It is refused (`assets.prebuilt_problems`, checked by
   `cloud.py` and again by `job.py`) unless it is made of the launch commits' files (same tree: a build made on
   uncommitted files that were then committed unchanged qualifies; else the same commits, clean), packed, and covers
-  `--only`. Any later edit of a file the build read means a rebuild.
+  `--only`. Any later edit of a file the build read means a rebuild, or `--draft`: a quick look at a build the
+  commits did not make (its drift printed and written to the run's DRAFT.md with the library versions shown;
+  approve those as `name@v`); an unpacked or incomplete build is still refused.
 - **Approval:** `<project>/assets.lock.json` pins `model/<name>@v`; `place()` uses the pinned unit, or builds the
   asset live (logged) when it is not approved yet.
 - **Live deepening** (shots that build kit objects with their own parameters: boats of every length, the hero block

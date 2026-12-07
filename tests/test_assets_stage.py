@@ -283,6 +283,21 @@ def test_prebuilt_build_made_before_its_commit_matches_it():
     assert A.prebuilt_problems(dirty, "e1", "p1") != []                 # no launch tree: the commit rule
 
 
+def test_draft_review_allows_drift_not_an_unusable_build():
+    """2026-12-07: a full laptop build made before a 3-room edit was refused and the user asked for the review
+    without a rebuild: --draft takes the drift (printed, DRAFT.md), never a build that can't render."""
+    import assets as A
+    drifted = _stamp(project={"commit": "p0", "dirty": True})
+    assert A.prebuilt_problems(drifted, "e1", "p1") != []
+    assert A.prebuilt_problems(drifted, "e1", "p1", draft=True) == []
+    assert A.prebuilt_drift(drifted, "e1", "p1") and A.prebuilt_drift(_stamp(), "e1", "p1") == []
+    for bad in (dict(external=["/x.jpg"]), dict(built=["crane"])):
+        assert A.prebuilt_problems(_stamp(**bad), "e1", "p1", ["room"], draft=True) != []
+    assert A.prebuilt_problems(None, "e1", "p1", draft=True) != []
+    note = A.draft_note(["project built at p0"], {"room": {"ref": "model/room@11"}, "x": {}}, ["room"])
+    assert note[0].startswith("**DRAFT") and "room@11" in note[-1]
+
+
 def test_repo_state_tree_equals_the_commit_that_records_the_files(tmp_path):
     """The stamp's tree for uncommitted changes is the tree of the commit made from them next, and asking for it
     changes nothing in the repo (no stash entry, the files and the index as they were)."""
@@ -349,9 +364,16 @@ def test_job_rechecks_the_prebuilt_on_the_machine(tmp_path):
     assert job.prebuilt_check(str(proj / "job.json"), str(aout), {"room"}) == 0
     (aout / "BUILD.json").write_text(json.dumps(dict(good, project={"commit": "old", "dirty": False})))
     assert job.prebuilt_check(str(proj / "job.json"), str(aout), {"room"}) == 2
+    # a draft review takes the drifted build, writes why and the versions it shows
+    (aout / "BUILD.json").write_text(json.dumps(dict(good, project={"commit": "old", "dirty": True})))
+    (aout / "assets.json").write_text(json.dumps({"room": {"ref": "model/room@11"}, "crane": {"ref": "model/crane@3"}}))
+    assert job.prebuilt_check(str(proj / "job.json"), str(aout), {"room"}, draft=True) == 0
+    note = (aout / "DRAFT.md").read_text()
+    assert "DRAFT review" in note and "project built at old" in note and "room@11" in note and "crane" not in note
     (aout / "BUILD.json").write_text(json.dumps(good))
     os.remove(aout / "assets.blend")
     assert job.prebuilt_check(str(proj / "job.json"), str(aout), {"room"}) == 2
+    assert job.prebuilt_check(str(proj / "job.json"), str(aout), {"room"}, draft=True) == 2   # unusable: still refused
 
 
 def test_gpu_utilization_summary():

@@ -567,7 +567,7 @@ def _util_text(u):
             f"{u['mem_peak_mib']:.0f} MiB, {u['samples']} samples") if u else "not sampled (no nvidia-smi)"
 
 
-def prebuilt_check(path, aout, only):
+def prebuilt_check(path, aout, only, draft=False):
     """0 when OUT/assets holds a laptop build (cloud.py launch --prebuilt) made from this checkout's files (same tree, or same commits and clean),
     self-contained and covering `only`; else print why and return 2 (the run stops: nothing unreproducible is
     rendered)."""
@@ -579,8 +579,16 @@ def prebuilt_check(path, aout, only):
         r = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True)
         return r.stdout.strip()
     proj = os.path.dirname(os.path.abspath(path))
-    probs = _assets.prebuilt_problems(stamp, head(REPO), head(proj), sorted(only) if only else None,
-                                      {"engine": _assets.commit_tree(REPO, "HEAD"), "project": _assets.commit_tree(proj, "HEAD")})
+    trees = {"engine": _assets.commit_tree(REPO, "HEAD"), "project": _assets.commit_tree(proj, "HEAD")}
+    probs = _assets.prebuilt_problems(stamp, head(REPO), head(proj), sorted(only) if only else None, trees, draft)
+    if draft and stamp:
+        drift = _assets.prebuilt_drift(stamp, head(REPO), head(proj), trees)
+        rp = os.path.join(aout, "assets.json")
+        note = _assets.draft_note(drift, json.load(open(rp)) if os.path.exists(rp) else {}, only)
+        with open(os.path.join(aout, "DRAFT.md"), "w") as fh:
+            fh.write("\n".join(note) + "\n")
+        for x in note:
+            print(f"--prebuilt: {x}", flush=True)
     missing = [f for f in _assets.PREBUILT_FILES if not os.path.exists(os.path.join(aout, f))]
     if missing:
         probs.append(f"missing from the run: {', '.join(missing)}")
@@ -610,7 +618,9 @@ def run_assets(m, path, out, out_root, env, only, args):
     sys.path.insert(0, REPO)
     from worldkit import gpu as _gpu
     if "--prebuilt" in args:                                # the laptop's build, checked again here
-        rc, how = prebuilt_check(path, aout, only), "prebuilt"
+        draft = "--draft" in args
+        rc, how = prebuilt_check(path, aout, only, draft), "prebuilt (DRAFT: not the launch commits' build)" \
+            if draft else "prebuilt"
     else:
         rc, how = subprocess.call([sys.executable, tool, "build", src, aout] + extra, env=env), "built here"
     t_build = time.time() - t0
@@ -628,6 +638,9 @@ def run_assets(m, path, out, out_root, env, only, args):
                  f"- build: {how}, {t_build:.0f} s; sheet GPU {_util_text(util)}\n"
                  f"- see ASSETS.md (QA) and ASSET_SHEET.png (review), then on the laptop: "
                  f"python3 <engine>/scripts/assets.py approve --job <project>/job.json NAMES\n")
+        dp = os.path.join(aout, "DRAFT.md")
+        if os.path.exists(dp):
+            fh.write("\n" + open(dp).read())
     if "--pack" in args or (m.get("results") or {}).get("auto_pack"):
         try:
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
