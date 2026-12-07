@@ -36,8 +36,9 @@ LEVELS = (0.8, 1.0)
 WINDOW_S = 1200
 
 
-def render_left(out_dir, manifest, every=None, only=None, now=None):
-    """(hours left, frames left, [shots not measured yet]) for the shots of the job still to render."""
+def render_left(out_dir, manifest, every=None, only=None, now=None, mode="final"):
+    """(hours left, frames left, [shots not measured yet]) for the shots of the job still to render, on the frames
+    `mode` renders (costplan.wanted_frames: the step job.py renders with)."""
     now = time.time() if now is None else now
     m = manifest if isinstance(manifest, dict) else json.load(open(manifest))
     shots = [s for s in m.get("shots", []) if not only or s["id"] in only]
@@ -47,8 +48,7 @@ def render_left(out_dir, manifest, every=None, only=None, now=None):
         recs = costplan.records(sd)
         recs_all += list(recs.values())
         rng = costplan.shot_range(s, [out_dir])
-        step = int(every or s.get("final_every") or m.get("final_every") or 1)
-        want = set(range(rng[0], rng[1] + 1, step)) if rng else set()
+        want = costplan.wanted_frames(mode, s, m, rng, every)
         left = len(want - set(recs) - costplan.frames_on_disk(sd))
         sec, _ = costplan.per_frame(recs)
         rows.append((s["id"], left, sec))
@@ -103,14 +103,16 @@ def active_hours(state, now, tick):
 
 
 def check(out_dir, manifest, price, budget, state, now=None, every=None, only=None, log_text="", tick=300,
-          render=True):
+          render=True, mode="final"):
     """(text for status.json, [warning lines to send]); `state` (a dict, kept by the caller) carries the active time
     and the levels already warned."""
     now = time.time() if now is None else now
     act = active_hours(state, now, tick)
     # an --after-only run renders nothing (2026-12-04: the realism-only F/G run, without --every, counted 214 frames
     # of the step-2 render as still to do)
-    r_h, n_left, unknown = render_left(out_dir, manifest, every, only, now) if render else (0.0, 0, [])
+    # the asset stage renders review views, not the shots' frames (its --only names assets, not shots)
+    render = render and mode != "assets"
+    r_h, n_left, unknown = render_left(out_dir, manifest, every, only, now, mode) if render else (0.0, 0, [])
     passes = {t: realism_left(log_text, t) for t in PASSES}
     left = r_h + sum(h for h in passes.values() if h)
     proj = price * (act + left)
@@ -161,7 +163,7 @@ def main(argv=None):
                        "final" if a.mode == "probe" else a.mode)
     text, warn = check(out, m, a.price, a.budget, state, every=a.every,
                        only=set(a.only.split(",")) if a.only else None, log_text=log_text, tick=a.tick,
-                       render=not a.no_render)
+                       render=not a.no_render, mode=a.mode)
     with open(a.state + ".tmp", "w") as fh:
         json.dump(state, fh)
     os.replace(a.state + ".tmp", a.state)

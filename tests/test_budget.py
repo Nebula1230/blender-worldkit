@@ -114,3 +114,47 @@ def test_after_only_runs_count_no_render(tmp_path):
     assert "150 frame(s)" in text
     text, _ = budget.check(str(tmp_path), m, 0.5, 5.0, {}, now=NOW, log_text=REALISM_LOG, render=False)
     assert "0 frame(s)" in text and "realism 1.0 h" in text
+
+
+def test_each_mode_counts_the_frames_it_renders(tmp_path):
+    # 2026-12-07: a 3-frame preview (preview_every 560) was projected at all 1680 frames of the final and emailed
+    # "BUDGET 80 %: $1.88 of $2" for an $0.08 run
+    _shot(tmp_path, "A", [_rec(0, 60.0, NOW - 100, first=True)])
+    m = {"preview_every": 560, "look_every": 24, "shots": [{"id": "A", "frames": "0-1679"}]}
+    count = {mode: budget.render_left(str(tmp_path), m, now=NOW, mode=mode)[1]
+             for mode in ("preview", "look", "final", "probe")}
+    assert count == {"preview": 2, "look": 69, "final": 1679, "probe": 2}      # frame 0 is done in each
+    assert budget.render_left(str(tmp_path), {"shots": m["shots"]}, now=NOW, mode="preview")[1] == 140 - 1
+    assert budget.render_left(str(tmp_path), m, every=840, now=NOW, mode="preview")[1] == 1        # --every wins
+    text, warn = budget.check(str(tmp_path), m, 0.33, 2.0, {}, now=NOW, mode="preview")
+    assert "2 frame(s)" in text and warn == []
+
+
+def test_the_asset_stage_counts_no_shot_frames(tmp_path):
+    _shot(tmp_path, "A", [])
+    m = {"shots": [{"id": "A", "frames": "0-1679"}]}
+    text, warn = budget.check(str(tmp_path), m, 0.33, 2.0, {}, now=NOW, mode="assets")
+    assert "0 frame(s)" in text and warn == []
+
+
+def test_the_cli_passes_the_mode(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(budget, "check", lambda *a, **k: (seen.update(k), ("ok", []))[1])
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps({"out": "o", "shots": []}))
+    budget.main(["check", "--out-root", str(tmp_path), "--mode", "preview", "--job", str(job), "--price", "0.3",
+                 "--budget", "2", "--state", str(tmp_path / "s.json")])
+    assert seen["mode"] == "preview"
+
+
+def test_probe_frames_match_render_scene(tmp_path):
+    # the probe's frames are picked by render_scene.sh; the budget counts them with costplan.probe_frames
+    import subprocess
+    import costplan
+    src = open(os.path.join(REPO, "scripts", "render_scene.sh")).read()
+    fn = src[src.index("probe_frames() {"):]
+    fn = fn[:fn.index("\n}\n") + 3]
+    for fs, fe, step in ((0, 1679, 1), (0, 1679, 560), (10, 10, 1), (0, 9, 2), (5, 6, 4), (100, 399, 7), (0, 1, 1)):
+        out = subprocess.run(["bash", "-c", fn + f"probe_frames {fs} {fe} {step}"], capture_output=True, text=True,
+                             check=True).stdout.strip()
+        assert {int(x) for x in out.split(",")} == costplan.probe_frames(fs, fe, step), (fs, fe, step, out)

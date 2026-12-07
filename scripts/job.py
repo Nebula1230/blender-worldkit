@@ -99,6 +99,7 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOBS = os.path.join(REPO, "jobs")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import costplan  # noqa: E402
 import gpuplan  # noqa: E402
 
 
@@ -749,14 +750,11 @@ def main():
                "--quality", q, "--out", os.path.join(out, mode, s["id"]), "--jobs", jobs]
         if s.get("frames"):
             cmd += ["--frames", s["frames"]]
+        every = costplan.mode_step(mode, s, m, every_cli)     # the step budget.py counts with too
         if mode == "look":
-            every = every_cli or s.get("look_every", m.get("look_every", 15))
             cmd += ["--look"]
         elif mode == "preview":
-            every = every_cli or s.get("preview_every", m.get("preview_every", 12))
             cmd += ["--stillcheck"]
-        else:
-            every = every_cli or s.get("final_every", m.get("final_every", 1))
         if int(every) > 1 or mode == "look":
             cmd += ["--every", str(every)]
         if "--rebuild" in args:
@@ -1227,8 +1225,6 @@ def main():
         lines += [f"- shot {sid}: {l}" for sid, ls in oom for l in ls]
     os.makedirs(os.path.join(out, mode), exist_ok=True)
     if probe:                                                # what the final still costs, from these measures
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import costplan
         price = float(os.environ["WK_PRICE"]) if re.fullmatch(r"[0-9.]+", os.environ.get("WK_PRICE", "")) else None
         ptext = costplan.markdown(costplan.plan(m, [os.path.join(out, mode)], int(every_cli) if every_cli else None,
                                                 price))

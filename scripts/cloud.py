@@ -1305,14 +1305,37 @@ def _vast_state(vast, iid):
     return None
 
 
+def status_line(run, rec, remote, marker, local=None, gone=False):
+    """The run's one-line state from what is known: its heartbeat in storage, else (fetch purges storage) the copy
+    fetch kept and the result it recorded, else whether its machine still exists. 2026-12-07: a finished, fetched
+    preview read "no status yet (the machine is starting)" and was taken for a job that never ran."""
+    s = remote or local
+    head = f"{s['phase']} at {s['time']}, {s['frames']} frame(s); {s['detail']}" if s else None
+    result = marker or rec.get("result")
+    if rec.get("fetched") and not remote:
+        return (f"run {run}: finished and fetched {rec['fetched'][:16]} (storage cleaned; logs in {os.path.join(STATE, run)})"
+                + (f"; last status {head}" if head else "") + (f"  [{result}]" if result else ""))
+    if not s:
+        if gone:
+            return (f"run {run}: never reported and its machine is gone (it died before its first heartbeat): "
+                    f"cloud.py logs {run}")
+        return f"run {run}: no status yet (the machine is starting or pulling the image)"
+    return f"run {run}: {head}" + (f"  [{result}]" if result else "")
+
+
 def cmd_status(a):
     st = Store(store_conf())
     run = a.run or last_run() or die("no run: give RUN")
     rec = load_runs().get(run, {})
     s = json.loads(st.cat("runs", run, "status.json") or "null")
     done = "DONE" if st.exists("runs", run, "DONE") else "FAILED" if st.exists("runs", run, "FAILED") else None
-    print(f"run {run}: " + (f"{s['phase']} at {s['time']}, {s['frames']} frame(s); {s['detail']}" if s else
-                            "no status yet (the machine is starting or pulling the image)") + (f"  [{done}]" if done else ""))
+    local = None
+    if not s and rec.get("fetched"):
+        try:
+            local = json.load(open(os.path.join(STATE, run, "status.json")))
+        except (OSError, ValueError):
+            pass
+    print(status_line(run, rec, s, done, local, machine_gone(rec) if not s and not rec.get("fetched") else False))
     if rec.get("provider") == "docker":
         print(f"container {rec['instance']}: {_docker_state(rec['instance']) or 'gone'}")
     elif rec.get("instance") and os.path.isfile(os.path.join(CONF, "vast_key")):
@@ -1422,12 +1445,15 @@ def cmd_logs(a):
 def cmd_fetch(a):
     st = Store(store_conf())
     run = a.run or last_run() or die("no run: give RUN")
-    if not (st.exists("runs", run, "DONE") or st.exists("runs", run, "FAILED")) and not a.partial:
+    result = "DONE" if st.exists("runs", run, "DONE") else "FAILED" if st.exists("runs", run, "FAILED") else None
+    if not result and not a.partial:
         # PUSHED: the job ended and its outputs are complete in storage, then the machine died before DONE (killed
         # during the model-cache upload, 2026-12-04): final once the machine is gone
         if not (st.exists("runs", run, "PUSHED") and machine_gone(load_runs().get(run, {}))):
             die(f"{run} is still running (cloud.py status {run}); --partial fetches what is there now")
         print(f"{run}: the machine ended after pushing its outputs (no DONE marker): importing them")
+        result = "PUSHED"
+    result = result or "PARTIAL"
     spec = json.loads(st.cat("runs", run, "run.json") or "null") or die(f"no run {run} in storage")
     job = a.job or load_runs().get(run, {}).get("job") or die("which local manifest? --job JOB.json")
     dest = os.path.join(STATE, run)
@@ -1462,7 +1488,7 @@ def cmd_fetch(a):
         st.run("purge", st.path("runs", run))
         print(f"storage cleaned: runs/{run} (logs kept in {dest})")
     save_run(run, {"fetched": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                   "mode": spec.get("mode")})
+                   "mode": spec.get("mode"), "result": result})
     return 0
 
 
@@ -1488,7 +1514,7 @@ def cmd_list(a):
         total += (b or {}).get("total", 0)
         print(f"  {r:<40} {x.get('instance')!s:<12} {(x.get('offer') or {}).get('gpu_name', x.get('provider', ''))!s:<10}"
               + (f" ~${b['total']:.2f}{'' if x.get('ended') else ' so far'}" if b else "")
-              + (f"  fetched {x['fetched'][:16]}" if x.get("fetched") else "")
+              + (f"  fetched {x['fetched'][:16]}" + (f" ({x['result']})" if x.get("result") else "") if x.get("fetched") else "")
               + (f"  [{x['end_reason']}]" if x.get("end_reason") else ""))
     if runs:
         print(f"  total ~${total:.2f}")

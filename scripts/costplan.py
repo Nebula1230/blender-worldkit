@@ -69,6 +69,36 @@ def shot_range(shot, dirs):
     return None
 
 
+STEP_DEFAULT = {"look": 15, "preview": 12, "final": 1, "probe": 1}
+
+
+def mode_step(mode, shot, manifest, every=None):
+    """The frame step a mode renders a shot at: --every, else the shot's then the job's "<mode>_every", else the
+    mode's default (a probe measures the final: final_every). job.py renders with it and budget.py counts with it
+    (2026-12-07: a 3-frame preview was projected at all 1680 frames of the final and emailed a budget warning)."""
+    key = "final" if mode == "probe" else mode
+    return int(every or shot.get(f"{key}_every") or manifest.get(f"{key}_every") or STEP_DEFAULT.get(key, 1))
+
+
+def probe_frames(fs, fe, step):
+    """The frames a probe renders (render_scene.sh probe_frames): the middle of the range on the step grid and the
+    one after it (before it at the end)."""
+    step = max(1, step)
+    mid = fs + step * (((fe - fs) // step) // 2)
+    nxt = mid + step if mid + step <= fe else mid - step
+    return {mid} if nxt < fs or nxt == mid else {mid, nxt}
+
+
+def wanted_frames(mode, shot, manifest, rng, every=None):
+    """The frames `mode` renders of a shot whose range is `rng` (None: unknown, nothing counted)."""
+    if not rng:
+        return set()
+    step = mode_step(mode, shot, manifest, every)
+    if mode == "probe":
+        return probe_frames(rng[0], rng[1], step)
+    return set(range(rng[0], rng[1] + 1, step))
+
+
 def per_frame(recs):
     """(seconds per frame, basis) from frame records, or (None, why)."""
     if not recs:
@@ -99,7 +129,7 @@ def plan(manifest, dirs, every=None, price=None):
     for s in m.get("shots", []):
         sid = s["id"]
         rng = shot_range(s, dirs)
-        step = int(every or s.get("final_every") or m.get("final_every") or 1)
+        step = mode_step("final", s, m, every)
         recs, done = {}, set()
         for d in dirs:                  # frames done add up; the timing is the LAST folder's with records (the
             sd = os.path.join(d, sid)   # quality the frames left will use: a guide probe after a stopped final)

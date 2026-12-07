@@ -921,3 +921,19 @@ def test_profiles_rank_machines_by_what_the_work_needs():
     assert not keep                                                                       # 0.5 h / 0.36 > 80 % of 1 h
     assert C.profile_of("assets", "render") == "review" and C.profile_of("final", "render") == "render"
     assert C.profile_of("preview", "gen3d") == "gen3d" and C.profile_of("final", "ai", "x:ai-1") == "ai"
+
+
+def test_status_line_says_what_is_known():
+    # 2026-12-07: fetch purges the run's storage, then `status` read "no status yet (the machine is starting)" for a
+    # finished preview, taken for a job that never ran
+    beat = {"phase": "done", "time": "2026-12-07T21:38:03Z", "frames": 3, "detail": "exit 0"}
+    fetched = {"fetched": "2026-12-07T21:38:38+00:00", "result": "DONE"}
+    line = C.status_line("r", fetched, None, None, beat)
+    assert "finished and fetched 2026-12-07T21:38" in line and "done at" in line and "[DONE]" in line
+    assert "starting" not in line
+    assert "finished and fetched" in C.status_line("r", {"fetched": "2026-12-07T21:38:38"}, None, None, None)
+    assert "never reported" in C.status_line("r", {"instance": 1}, None, None, None, gone=True)
+    assert "starting" in C.status_line("r", {"instance": 1}, None, None, None, gone=False)
+    running = C.status_line("r", {"fetched": "x"}, dict(beat, phase="render"), None)       # a --partial fetch
+    assert running.startswith("run r: render at") and "fetched" not in running
+    assert C.status_line("r", {}, beat, "FAILED").endswith("[FAILED]")
