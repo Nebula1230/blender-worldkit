@@ -248,19 +248,23 @@ def _remove(ob):
 
 def scatter(room, kit, count, seed=0, surface="floor", s_range=None, lane=(0.8, 0.5, 2.8), keep_out=(), gap=0.08,
             flat=0.025, slope_deg=15.0, frames=None, support=None, tries=160, step=0.1, collection=None,
-            prefix=None, log=print):
+            prefix=None, N=None, start=1, log=print):
     """Set down `count` props drawn at random (seeded) from `kit` where each fits (see the module). Kit entries:
     "asset" (Poly Haven id; with "parts", "expect", "max_polys", "height") or "make" (name -> object), "weight"
     (1), "max" (copies at most), "where": "free" (anywhere, any yaw), "wall" (its back to a wall, facing in) or
     "hang" (on a wall at a height in "at", default (0.9, 1.8); no support), "rise" (0.05: how high a support may
     be: a step, a crate, a table), "scale" (a factor or a (lo, hi) range), "front" (its front axis, "-y"),
     "turn" (yaw jitter of a wall or hung prop, 0.25 rad; a free prop with "turn" keeps its yaw within it),
-    "off" (its gap to the wall, 0.02). lane = (half width, z0, z1): the camera's path along the room, y = 0,
+    "off" (its gap to the wall, 0.02), "slide" (how far a "wall" prop may stand out from its wall over what lines
+    it: 0.35 m; an armchair before a bookcase: 0.9), "life" (a motion, life.apply: {"kind": "rock" | "sway" | "spin" | "bob" |
+    "scurry", ...}; needs the loop length `N` and its `start`: the prop gets the room its motion sweeps, life.reach,
+    and a scurrying one is set down along the room). lane = (half width, z0, z1): the camera's path along the room, y = 0,
     in corridor coordinates (None: no lane); keep_out: more corridor boxes ((s0, s1), (y0, y1), (z0, z1)) kept
     clear. support: a callable taking the object a ray lands on (else any solid thing or the enclosure).
     Big props go down first, then hung ones, then those that may stand on something (rise > 0.1: on what went
     down before). Returns the objects set down (ob["wk_clutter"]: the entry's "name" or asset); the others are removed
     and logged."""
+    from . import life
     from . import polyhaven as ph
     if surface not in _SURFACES:
         raise ValueError(f"clutter.scatter: a surface is one of {_SURFACES}, not {surface!r}")
@@ -269,6 +273,11 @@ def scatter(room, kit, count, seed=0, surface="floor", s_range=None, lane=(0.8, 
             raise ValueError(f"clutter.scatter: a kit entry has an 'asset' or a 'make', not {e}")
         if e.get("where", "free") not in ("free", "wall", "hang"):
             raise ValueError(f"clutter.scatter: 'where' is free, wall or hang, not {e.get('where')!r}")
+        if "life" in e:
+            if N is None:
+                raise ValueError("clutter.scatter: a kit entry with a 'life' moves in the loop: give N (and start)")
+            if e["life"].get("kind") not in life.KINDS:
+                raise ValueError(f"clutter.scatter: 'life' kind is one of {life.KINDS}, not {e['life'].get('kind')!r}")
     rnd = random.Random(seed)
     col = collection or bpy.context.collection
     prefix = prefix or f"{room.name}_clutter"
@@ -296,6 +305,9 @@ def scatter(room, kit, count, seed=0, surface="floor", s_range=None, lane=(0.8, 
         ob.matrix_world = Matrix.Translation((0.0, 0.0, -1000.0)) @ Matrix.Diagonal(
             (*(ob.scale * sc_),)).to_4x4()                          # parked far below while the spots are tried
         lo_, hi_ = _local_box(ob)
+        if "life" in e:                                          # the room its motion sweeps, kept clear too
+            dx, dy, dz = life.reach(e["life"], lo_, hi_)
+            lo_, hi_ = lo_ - Vector((dx, dy, 0.0)), hi_ + Vector((dx, dy, dz))
         sc = ob.scale.x
         props.append((e, ob, lo_ / sc, hi_ / sc, sc))
 
@@ -376,7 +388,30 @@ def scatter(room, kit, count, seed=0, surface="floor", s_range=None, lane=(0.8, 
             return None
         return box
 
-    for e, ob, lo_, hi_, sc in props:
+    def hopeless(B, C, edge, rise):
+        """Whether a box set down at h = 0 fails wherever its support lifts it (0..rise): the room's sides, the
+        lane, keep_out, the solid points and the props down before, over the part of its height it fills at
+        every lift. Cheap (numpy): the 9 support rays are cast only for spots that pass."""
+        if C[:, 1].min() < -Wh - 0.01 or C[:, 1].max() > Wh + 0.01:
+            return True
+        cb = (C[:, 0].min(), C[:, 0].max(), C[:, 1].min(), C[:, 1].max(), C[:, 2].min() + rise, C[:, 2].max())
+        if cb[4] >= cb[5]:
+            return False
+        if lane is not None:
+            half, z0, z1 = lane
+            if cb[3] > -half and cb[2] < half and cb[5] > z0 and cb[4] < z1:
+                return True
+        if any(_overlap(cb, (a[0], a[1], b[0], b[1], c[0], c[1])) for a, b, c in keep_out):
+            return True
+        g0 = 0.005 if edge == u_lo else gap
+        g1 = 0.005 if edge == u_hi else gap
+        box = (B[:, 0].min() - gap, B[:, 0].max() + gap, B[:, 1].min() - g0, B[:, 1].max() + g1,
+               B[:, 2].min() + rise, B[:, 2].max())
+        if _hits(P, box, 0.012):
+            return True
+        return any(_overlap((box[0], box[1], box[2], box[3], box[4] + 0.012, box[5]), b) for b in boxes)
+
+    for n_, (e, ob, lo_, hi_, sc) in enumerate(props):
         where = e.get("where", "free")
         front = _FRONT[e.get("front", "-y")]
         turn = e.get("turn", 0.25)
@@ -390,6 +425,8 @@ def scatter(room, kit, count, seed=0, surface="floor", s_range=None, lane=(0.8, 
             if where == "free":
                 u = rnd.uniform(u_lo, u_hi)
                 yaw = rnd.uniform(-turn, turn) if "turn" in e else rnd.uniform(-math.pi, math.pi)
+                if e.get("life", {}).get("kind") == "scurry":         # its run (its box's x) along the room
+                    yaw = 0.0
             else:
                 edge = rnd.choice((u_lo, u_hi))
                 u = edge
@@ -400,9 +437,11 @@ def scatter(room, kit, count, seed=0, surface="floor", s_range=None, lane=(0.8, 
             if where != "free":                                   # its back to the wall, `off` from it
                 u += (edge + off - B[:, 1].min()) if edge == u_lo else (edge - off - B[:, 1].max())
             # a wall prop slides off its wall over what stands there (a skirting, a dado, a pipe): hung ones
-            # 12 cm at most (still on the wall), standing ones 35 cm
+            # 12 cm at most (still on the wall), standing ones 35 cm, or "slide" m (an armchair before a bookcase)
             slides = (0.0,) if where == "free" else (0.0, 0.02, 0.04, 0.07, 0.12) + (
                 (0.18, 0.25, 0.35) if where == "wall" else ())
+            if where == "wall" and e.get("slide", 0.35) > 0.35:
+                slides += tuple(0.35 + 0.08 * (i + 1) for i in range(int((e["slide"] - 0.35) / 0.08) + 1))
             for d in slides:
                 ud = u + (d if edge == u_lo else -d) if edge is not None else u
                 M = frame_of(s, ud, h, yaw, lo_, hi_, sc)
@@ -412,6 +451,8 @@ def scatter(room, kit, count, seed=0, surface="floor", s_range=None, lane=(0.8, 
                     break
                 hh = h
                 if where != "hang":
+                    if hopeless(B, C, edge, rise):
+                        continue
                     hh = support_at(B, s, ud, rise)
                     if hh is None:
                         continue
@@ -431,6 +472,8 @@ def scatter(room, kit, count, seed=0, surface="floor", s_range=None, lane=(0.8, 
         ob["wk_clutter"] = e.get("name") or e.get("asset") or "prop"      # which kit entry: a project lights candles
         boxes.append(ok[1])
         placed.append(ob)
+        if "life" in e:
+            life.apply(ob, e["life"], N, start=start, seed=seed * 1009 + n_, room=room, surface=surface)
         bpy.context.view_layer.update()                          # what comes next may stand on it
     log(f"clutter {prefix}: {len(placed)}/{len(picks)} set down"
         + (f"; no room for {', '.join(missed)}" if missed else ""))

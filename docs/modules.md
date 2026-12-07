@@ -478,6 +478,50 @@ Unplaced props are removed and logged (`clutter <prefix>: 11/12 set down; no roo
 `interiors.book_pile(name, book_variants(...), n, rnd)`: books lying flat in a pile, biggest at the bottom, each
 turned a little (an empty with the books as children): a "make" for a library's or a church's clutter. Obstacles are
 sampled once for static things and at every frame for moving ones, one point per 4 cm cell (`vox`).
+A kit entry's `"life"` makes the prop move in the loop (`clutter.scatter(..., N=N, start=start)`; worldkit.life):
+the spot it gets also holds what its motion sweeps (`life.reach`: a rocking chair's tilt and rise, a rat's whole
+run, on the floor all along), and a scurrying prop is set down along the room.
+
+## life: signs of life, all periodic in the loop
+
+```python
+from worldkit import life
+life.rock(chair, N, amp=0.08, laps=11)                   # on its rockers: about its base, rising as it tilts
+life.rock(camera, N, axis="z", at="top", amp=0.6, laps=4) # a security camera panning
+life.sway(sign, N, amp=0.06, laps=13, axes="y")          # about its top, along its wall
+life.spin(fan, N, laps=120); life.bob(lantern, N, amp=0.03)
+life.scurry(rat, room, N, run=1.4, laps=5, front="-y")   # dash, pause and turn round, dash back, facing its way
+life.swarm(lamp, N, n=6, kind="moth" | "fly")            # round a lamp, outside its bounds; wings beating
+life.swarm(point, N, n=36, kind="firefly", radius=(5, 1.4, 0.45), yaw=heading)   # blinking (["wk_glow"])
+life.steam(point, N, height=0.5, width=0.2)              # a rising wisp (volume, two noises cross-faded)
+kit = [{"asset": "Rockingchair_01", "life": {"kind": "rock", "amp": 0.08, "laps": 11}}, ...]   # through clutter
+```
+Every motion is a driver of the loop phase with integer laps (`loops.check` stays []). Props move about a pivot
+empty (`life.pivot`: their base, top, centre or a point, from their bounds; never the scan's own origin), so a
+rocking chair rolls on its rockers instead of sinking into the floor and a scurrying rat turns round in its own
+surface's frame (a ceiling, an Escher wall). `life.reach(spec, lo, hi)` is the room a motion needs beyond the prop's
+box at rest (`spin` only about z for a prop set down). Swarms and steam are effects (`wk_fx`): no obstacle, no
+support. Insects keep `clear` m outside the lamp's bounding sphere; fireflies blink on their own rhythms (an object
+attribute read by one shared material).
+
+## vessels: turned, painted ware (amphorae, kraters, lekythoi, hydriai, jars, goblets)
+
+```python
+from worldkit import vessels
+ob = vessels.vessel("amphora", height=0.72, shape="neck_amphora",         # or [(radius, z)] fractions
+                    bands=[{"z": (0.035, 0.12), "pattern": "rays"}, {"z": (0.4, 0.55), "pattern": "meander"},
+                           {"z": (0.62, 0.66), "pattern": "lines", "n": 3}],
+                    clay=(0.62, 0.33, 0.17), glaze=(0.03, 0.025, 0.02), seed=1)   # plug-in: props.vessel
+```
+A silhouette (`SHAPES`, smoothed control points) turned with a real wall (up the outside, over a rounded lip, down
+the inside to a floor above the foot), handles swept from inside the wall out and back in (`HANDLES`: "vertical"
+neck-to-shoulder, "loop" ears below the rim), and the paint as a packed texture laid along the outer profile:
+bands between heights (fractions), each motif (`PATTERNS`: meander, zigzag, wave, dots, rays, tongues, lattice,
+checker, lines, solid) repeated round so its tiles stay about square, edges wobbling like a brush. Glaze shines and
+stands a hair proud, the clay is matte with firing patches, rubbed-off glaze shows the clay; inside and handles
+are glazed. The profile and the paint are pure numpy (tests/test_vessels.py).
+A clutter "wall" prop may stand out from its wall over what lines it with `"slide"` (m): an armchair before a
+bookcase.
 
 ## neon: glowing tubes, halo rings, chasing pulses
 
@@ -914,7 +958,7 @@ python3 scripts/video.py bundle video.yaml --list    # make_bundle.py on the com
 - **Sections**: `meta` (name, fps, length, formats), `assets` (`use: commercial | personal`, licences, ai, items), `kits`, `plugins`, `vars`, `worlds` (named recipes: steps, config, sky, extends), `cast` (carried for the characters plug-ins), `heroes` (builder or `from: "@wall.hero"`, mark, focus), `shots` (id, span or dur, world, steps, camera, hero, cards, config, sky, quality, text, label, voice, sound, transition, beats), `pipeline` (stage order and skips, carried), `post` (reel.json sections), `render` (job.json), `bundle`.
 - **Steps** run stage by stage (setup, shot, after_shot, after_camera, ground, water, detail, scatter, preset, atmosphere) in spec order; a step's result is `@<id>` for later steps (`@wall.hero`: a dict key, list index or attribute). Camera keys and their ease/settle times are shot-relative by default (`relative: false` for paths shared across shots).
 - **Licences**: `assets.use` defaults to `commercial`, and then `check` fails on any plug-in, asset or model whose licence is non-commercial or unknown. `use: personal` allows them, `compile` sets `WORLDKIT_ALLOW_NONCOMMERCIAL=1` in job.json (and `WORLDKIT_ALLOW_AI=1` with `assets.ai`), and the build labels them in `OUT/CREDITS.md`; `CREDITS.spec.md` lists every item with its class. Switching a video to commercial is one line.
-- **Example**: `examples/specs/demo_cairo.yaml` (3 shots, a medieval Cairo wall, its reused casing block as the hero with a revealed mark, light cards, camera keys and a path, post overlay and sound cues). Tests: `python3 -m pytest tests` (pure Python).
+- **Example**: `examples/specs/demo_cairo.yaml` (3 shots, a medieval Cairo wall, its reused casing block as the hero with a revealed mark, light cards, camera keys and a path, post overlay and sound cues). Tests: `python3 -m pytest tests` (pure Python); `scripts/ci_local.sh` runs them as the CI does (clean venv from `requirements-ci.txt`, no Blender) — run it before pushing to main. CI runs once per commit: pushes to main, pull requests, or by hand.
 
 ## characters: any person or creature, one casting API
 

@@ -184,3 +184,30 @@ def test_book_pile_lies_flat_and_scatters(tmp_path):
         assert abs(b["z"][0] - z) < 2e-3 and abs(b["z"][1] - b["z"][0] - b["t"]) < 2e-3, b   # flat, stacked
         z = b["z"][1]
     assert len(res["lows"]) == 3 and all(abs(lo) < 2e-3 for lo in res["lows"])
+
+
+def test_wall_prop_stands_before_what_lines_the_wall(tmp_path):
+    """A "wall" prop with "slide" stands out from its wall over a bookcase (an armchair before the shelves), its
+    back to the wall, facing in; without it, it finds no room there."""
+    res = run_blender(tmp_path, SETUP + """
+        room = interiors.Segment(6.0, 4.0, 3.0, name="r")
+        room.shell([None, None, None])
+        for side, y in (("-y", -1.7), ("+y", 1.7)):                  # bookcases 0.6 m deep along both walls
+            room.place(box(f"case{side}", 5.2, 0.6, 2.0), 0.0, y, 0.0)
+        chair = lambda n: box(n, 0.7, 0.75, 0.9)
+        far = clutter.scatter(room, [{"make": chair, "name": "chair", "where": "wall", "slide": 0.9}], 2, seed=1,
+                              lane=(0.5, 0.0, 2.8))
+        out = [{"lo": aabb(o)[0], "hi": aabb(o)[1], "front": list(o.matrix_world.to_3x3() @ Vector((0, -1, 0)))}
+               for o in far]
+        near = clutter.scatter(room, [{"make": chair, "name": "chair2", "where": "wall"}], 2, seed=1,
+                               lane=(0.5, 0.0, 2.8), prefix="near")
+        RESULT = {"far": out, "near": len(near)}
+    """)
+    assert res["near"] == 0                                         # 35 cm is not enough past a 60 cm case
+    assert len(res["far"]) == 2
+    for p in res["far"]:
+        lo, hi = p["lo"], p["hi"]
+        inner = hi[1] if hi[1] < 0 else lo[1]
+        assert (hi[1] < -0.5 and lo[1] > -1.4 - 0.08 - 1e-3) or (lo[1] > 0.5 and hi[1] < 1.4 + 0.08 + 1e-3), p
+        assert p["front"][1] * (1 if hi[1] < 0 else -1) > 0.9, p    # facing into the room
+        assert abs(inner) > 0.5 - 1e-3
