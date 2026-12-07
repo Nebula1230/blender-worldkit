@@ -609,8 +609,43 @@ def device(scale=None):
     rq = os.environ.get("WORLDKIT_RENDER_QUALITY")
     if rq:
         render_quality(sc, rq)
+    if os.environ.get("WORLDKIT_RENDER_VARIANT"):           # scripts/variants.py: one cost-breakdown variant
+        variant(sc, os.environ["WORLDKIT_RENDER_VARIANT"])
     if scale:
         sc.render.resolution_percentage = int(scale)
+
+
+def variant(sc, spec):
+    """Render-time variants for a cost breakdown (scripts/variants.py, WORLDKIT_RENDER_VARIANT): what a frame's GPU
+    time is spent on, measured instead of guessed (2026-12-07: a 70 s loop measured 32 s per final frame, 18 h, and
+    nothing said why). Names joined by "+" (scripts/variants.py VARIANTS lists them):
+      base         as built
+      no_volumes   every material's and the world's Volume output unplugged (haze, mist, fog, shafts)
+      fast         the gpu_fast preset's samples, noise threshold, bounces and clamps
+      few_bounces  max 6, diffuse 2, glossy 2, transmission 4, no volume bounce
+      no_denoise   the denoiser off (its share of the frame)"""
+    for v in [x for x in (spec or "").split("+") if x and x != "base"]:
+        if v == "no_volumes":
+            n = 0
+            for idb in list(bpy.data.materials) + list(bpy.data.worlds):
+                nt = getattr(idb, "node_tree", None) if getattr(idb, "use_nodes", False) else None
+                for node in (nt.nodes if nt else ()):
+                    if node.type in ("OUTPUT_MATERIAL", "OUTPUT_WORLD") and "Volume" in node.inputs:
+                        for link in list(node.inputs["Volume"].links):
+                            nt.links.remove(link)
+                            n += 1
+            print(f"VARIANT no_volumes: {n} volume output(s) unplugged", flush=True)
+        elif v == "fast":
+            render_quality(sc, "gpu_fast")
+        elif v == "few_bounces":
+            c = sc.cycles
+            c.max_bounces, c.diffuse_bounces, c.glossy_bounces, c.transmission_bounces = 6, 2, 2, 4
+            c.volume_bounces = 0
+        elif v == "no_denoise":
+            sc.cycles.use_denoising = False
+        else:
+            raise ValueError(f"render variant {v!r}: base, no_volumes, fast, few_bounces or no_denoise")
+    print("VARIANT", spec or "base", flush=True)
 
 
 def look_pass(sc):

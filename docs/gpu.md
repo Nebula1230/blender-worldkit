@@ -82,6 +82,7 @@ bash scripts/cloud_setup.sh                                   # once: rclone + t
 python3 scripts/cloud.py check --registry ghcr.io/<user>      # keys, tools, bucket, images
 python3 scripts/cloud.py launch ../reels/vid/gpu/job.json --look --gpu RTX_4090 --hours 2 --registry ghcr.io/<user>
 python3 scripts/cloud.py status                               # phase, frames, cost so far; after fetch: "finished and fetched" + the result (fetch cleans storage)
+python3 scripts/cloud.py launch job.json --probe --env WORLDKIT_PROBE_VARIANTS=no_volumes,fast,few_bounces   # where a final frame's GPU time goes: VARIANTS.md (scripts/variants.py)
 python3 scripts/cloud.py fetch                                # results.py import, destroy, clean the bucket
 ```
 

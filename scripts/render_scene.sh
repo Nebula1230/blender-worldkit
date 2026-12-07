@@ -175,6 +175,13 @@ RC=0
 python3 "$GP" --render "$OUT" "${RANGE[@]}" --jobs "$JOBS" --start "$START" --slots "$SLOTS" --blender "$BL" \
   ${SCALE:+--scale "$SCALE"} "${LOOKFLAG[@]}" "${CPUFLAG[@]}" || RC=$?
 T_RENDER=$(( $(now) - T_RENDER0 ))
+# a probe with WORLDKIT_PROBE_VARIANTS: the same frames once per render-time variant, timed (scripts/variants.py:
+# OUT/VARIANTS.md, where the frame's GPU time goes)
+if [[ $PROBE == 1 && -n "${WORLDKIT_PROBE_VARIANTS:-}" && $RC == 0 ]]; then
+  say "3b/4 cost breakdown: ${WORLDKIT_PROBE_VARIANTS} on frames $FRAME_LIST"
+  python3 "$REPO/scripts/variants.py" "$OUT" --frames "$FRAME_LIST" --variants "$WORLDKIT_PROBE_VARIANTS" \
+    --blender "$BL" || echo "cost breakdown incomplete (not fatal): $OUT/VARIANTS.md"
+fi
 
 # ------------------------------------------------------------------ 4. report
 say "4/4 report"
