@@ -29,13 +29,13 @@ def closed(me):
     return ok
 
 
-def solid(obj, voxel=0.025, max_polys=30000, miss=1, smooth=4, collection=None, name=None):
+def solid(obj, voxel=0.025, max_polys=30000, miss=1, smooth=4, collection=None, name=None, inset=0.0):
     """A watertight solid copy of `obj` (a scan: open, folded, overlapping shells), in world space: the voxels (`voxel`
     m) it encloses (at most `miss` of 10 rays from a voxel escape: a crease or a hole does not empty it), meshed
     (Geometry Nodes points -> volume -> mesh, smoothed `smooth` times, decimated to about `max_polys` faces), with the
     scan's UVs (each face mapped through the scan triangle nearest its centre: no texture smeared across a
-    UV seam) and each face's material taken from the nearest scan face. Returns the
-    new object (the source is left as it was)."""
+    UV seam) and each face's material taken from the nearest scan face; `inset` m pulled in along its normals (a
+    core under the scan's own skin: voronoi skin=). Returns the new object (the source is left as it was)."""
     import bmesh
     import bpy
     from mathutils import Vector
@@ -118,6 +118,10 @@ def solid(obj, voxel=0.025, max_polys=30000, miss=1, smooth=4, collection=None, 
     bpy.data.meshes.remove(old)
     bpy.data.node_groups.remove(ng)
     out.name = name
+    if inset:
+        nrm = [v.normal.copy() for v in out.vertices]
+        for v, nv in zip(out.vertices, nrm):
+            v.co -= nv * inset
     out.materials.clear()                                   # the volume mesh comes with one empty slot
     for m in obj.data.materials:
         out.materials.append(m)
@@ -144,21 +148,51 @@ def solid(obj, voxel=0.025, max_polys=30000, miss=1, smooth=4, collection=None, 
     return ob
 
 
+def _islands(bm):
+    """The faces of `bm` grouped by connection through shared edges."""
+    seen, out = set(), []
+    for f0 in bm.faces:
+        if f0 in seen:
+            continue
+        isl, stack = [], [f0]
+        seen.add(f0)
+        while stack:
+            f = stack.pop()
+            isl.append(f)
+            for e in f.edges:
+                for g in e.link_faces:
+                    if g not in seen:
+                        seen.add(g)
+                        stack.append(g)
+        out.append(isl)
+    return out
+
+
 def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep_original=False, solidify="auto",
-            voxel=0.025, max_polys=30000):
+            voxel=0.025, max_polys=30000, skin=True):
     """Voronoi pieces of `obj` (a mesh), as new objects at the original's transform. Seeds are random points inside
     the mesh (rejection by ray parity). solidify: "auto" cuts a solid copy (`solid`, `voxel`, `max_polys`) when
-    `obj` is not watertight (closed), True always, False never. Returns the pieces (empty cells dropped)."""
+    `obj` is not watertight (closed), True always, False never. skin (with a solid copy): each piece also takes the
+    scan's own surface cut by the same cell, over a core pulled 0.6 voxel inside it, so a piece shows the scan's
+    detail and texture, not the voxel copy's softened one (the hall's first statue read melted, 2026-12-07); its
+    cut faces are the core's. Each piece: wk_volume (its core's), wk_skin_area. Returns the pieces (empty cells
+    dropped)."""
     import bmesh
     import bpy
     from mathutils import Vector
     rnd = random.Random(seed)
     source = obj
+    bm_skin = None
     if solidify is True or (solidify == "auto" and not closed(obj.data)):
-        obj = solid(obj, voxel=voxel, max_polys=max_polys, collection=collection)
+        obj = solid(obj, voxel=voxel, max_polys=max_polys, collection=collection,
+                    inset=0.6 * voxel if skin else 0.0)
         obj.hide_render = obj.hide_viewport = True
         if not keep_original:
             source.hide_render = source.hide_viewport = True
+        if skin:                                        # the scan's surface, in the solid's (world) space
+            bm_skin = bmesh.new()
+            bm_skin.from_mesh(source.evaluated_get(bpy.context.evaluated_depsgraph_get()).data)
+            bm_skin.transform(source.matrix_world @ obj.matrix_world.inverted())
     me = obj.data
     bm0 = bmesh.new()
     bm0.from_mesh(me)
@@ -199,6 +233,7 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
     for i, s in enumerate(seeds):
         bm = bm0.copy()
         near = sorted((t for j, t in enumerate(seeds) if j != i), key=lambda t: (t - s).length)[:neighbours]
+        planes = [((s + t) * 0.5, (t - s).normalized()) for t in near]
         for t in near:
             nrm = (t - s).normalized()
             mid = (s + t) * 0.5
@@ -216,11 +251,38 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
         for f in fill_holes(bm):                                # a cut whose fill failed: close what is left
             f.material_index = inside_idx
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-        vol = sum(f.verts[0].co.dot(f.verts[k].co.cross(f.verts[k + 1].co)) / 6.0
-                  for f in bm.faces for k in range(1, len(f.verts) - 1))
-        if vol < 0:                                  # recalc can pick inside-out on a sliver: the volume decides
-            bmesh.ops.reverse_faces(bm, faces=bm.faces)
+        vol = 0.0
+        for isl in _islands(bm):                     # each island by its own volume (a cell can hold two: a sliver
+            v_i = sum(f.verts[0].co.dot(f.verts[k].co.cross(f.verts[k + 1].co)) / 6.0   # wound inside out
+                      for f in isl for k in range(1, len(f.verts) - 1))                  # under a bigger one)
+            if abs(v_i) < 1e-7:                      # dust (under 0.1 cm3): dropped
+                bmesh.ops.delete(bm, geom=isl, context="FACES")
+                continue
+            if v_i < 0:                              # recalc can pick inside-out on a sliver: the volume decides
+                bmesh.ops.reverse_faces(bm, faces=isl)
+            vol += abs(v_i)
+        bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
+        if len(bm.faces) < 4:
+            bm.free()
+            continue
         c = sum((v.co for v in bm.verts), Vector()) / len(bm.verts)
+        skin_area = 0.0
+        if bm_skin is not None:                          # the scan's own surface in this cell, over the core
+            sk = bm_skin.copy()
+            for co, no in planes:
+                bmesh.ops.bisect_plane(sk, geom=list(sk.verts) + list(sk.edges) + list(sk.faces), plane_co=co,
+                                       plane_no=no, clear_outer=True)
+                if not sk.faces:
+                    break
+            if sk.faces:
+                skin_area = sum(f.calc_area() for f in sk.faces)
+                tmp = bpy.data.meshes.new("_skin_tmp")
+                sk.to_mesh(tmp)
+                for lay in tmp.uv_layers[:1]:
+                    lay.name = "UVMap"                   # one UV map with the core's
+                bm.from_mesh(tmp)
+                bpy.data.meshes.remove(tmp)
+            sk.free()
         for v in bm.verts:
             v.co -= c                                    # origin at the piece's centre (it turns about itself)
         pm = bpy.data.meshes.new(f"{obj.name}_piece{i:03d}")
@@ -234,8 +296,12 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
         po.location = obj.matrix_world @ c
         po["wk_centroid"] = list(c)
         po["wk_rest"] = list(po.location)
+        po["wk_volume"] = abs(vol)
+        po["wk_skin_area"] = skin_area
         pieces.append(po)
     bm0.free()
+    if bm_skin is not None:
+        bm_skin.free()
     if obj is not source:                                   # the solid copy has done its work: no hidden helper
         me_s = obj.data                                     # left in the scene (sceneqa took it for ground)
         bpy.data.objects.remove(obj, do_unlink=True)

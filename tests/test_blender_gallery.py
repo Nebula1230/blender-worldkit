@@ -8,7 +8,7 @@ from test_blender_motion import run_blender
 def test_fracture_open_scan_is_cut_solid_and_bursts_clear(tmp_path):
     """fracture.voronoi on an open, two-material mesh (a scan open at its base) cuts a solid copy: the pieces hold the
     figure's volume (the gothic statue's pieces were hollow: 0.05 of 0.17 m3, 2026-12-07), keep its materials and
-    UVs. burst: the pieces part, then fly; at the peak none is in the clear tube or under the floor; periodic."""
+    UVs, and wear the scan's own surface as their skin (the voxel copy alone read melted). burst: the pieces part, then fly; at the peak none is in the clear tube or under the floor; periodic."""
     res = run_blender(tmp_path, """
         import math, bmesh
         from mathutils import Vector
@@ -27,8 +27,7 @@ def test_fracture_open_scan_is_cut_solid_and_bursts_clear(tmp_path):
         was_closed = fracture.closed(me)
         core = bpy.data.materials.new("core"); core.use_nodes = True
         pieces = fracture.voronoi(scan, n=24, seed=3, inside=core, voxel=0.04, keep_original=True)
-        def vol(o):
-            b = bmesh.new(); b.from_mesh(o.data); v = b.calc_volume(signed=True); b.free(); return v
+        skin_ref = sum(f.area for f in me.polygons)                      # the scan's surface (pieces' skins)
         solid_left = bpy.data.objects.get("scan_solid") is not None
         bpy.context.view_layer.update()
         tops = [(f.material_index) for p in pieces for f in p.data.polygons
@@ -61,7 +60,8 @@ def test_fracture_open_scan_is_cut_solid_and_bursts_clear(tmp_path):
             q = Vector(q)
             worst_tube = min(worst_tube, math.hypot(q.y, q.z - 1.0) - r - 0.3)
             worst_floor = min(worst_floor, q.z - r)
-        RESULT = {"was_closed": was_closed, "n": len(pieces), "volume": sum(vol(p) for p in pieces),
+        RESULT = {"was_closed": was_closed, "n": len(pieces), "volume": sum(p["wk_volume"] for p in pieces),
+                  "skin": sum(p["wk_skin_area"] for p in pieces) / skin_ref,
                   "shown": shown, "solid_left": solid_left, "uv": uv_layers,
                   "top_share": top_share, "inside_slot": [m.name for m in pieces[0].data.materials],
                   "rest_err": max((Vector(a) - Vector(p["wk_rest"])).length for a, p in zip(rest, pieces)),
@@ -73,7 +73,8 @@ def test_fracture_open_scan_is_cut_solid_and_bursts_clear(tmp_path):
     n = res["n"]                                       # the scan until the cracks open, then the pieces; and back
     assert res["shown"] == {"1": [True, 0], "2": [False, n], "61": [False, n], "240": [True, 0]}
     sphere = 4 / 3 * 3.14159265 * 0.5 ** 3
-    assert res["n"] >= 18 and 0.8 * sphere < res["volume"] < 1.1 * sphere, res["volume"]
+    assert res["n"] >= 18 and 0.7 * sphere < res["volume"] < 1.05 * sphere, res["volume"]   # a core under the skin
+    assert 0.97 < res["skin"] < 1.03, res["skin"]                     # the scan's own surface, whole, on the pieces
     assert res["uv"] >= 1 and res["top_share"] > 0.95 and res["inside_slot"] == ["top", "low", "core"]
     assert res["rest_err"] < 1e-4 and res["loop_err"] < 1e-4 and res["moved"] > 0.2
     assert res["tube"] > -1e-3 and res["floor"] > -1e-3
@@ -189,3 +190,27 @@ def test_sceneqa_ground_skips_hidden_helpers(tmp_path):
         RESULT = sorted(o.name for o in Q.ground_objects(bpy.context.scene, cls))
     """)
     assert res == ["floor_slab"]
+
+
+def test_inverted_qa_judges_closed_parts_only(tmp_path):
+    """modeling.closed_volume: the signed volume of a mesh's closed components only. A closed core under an open
+    skin (a fracture piece) is judged by its core; a core wound inside out is still caught."""
+    res = run_blender(tmp_path, """
+        import bmesh
+        from worldkit import modeling
+        def piece(flip):
+            bm = bmesh.new()
+            bmesh.ops.create_cube(bm, size=0.2)
+            if flip:
+                bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
+            r = bmesh.ops.create_grid(bm, x_segments=4, y_segments=4, size=0.6)   # a big open skin, facing down
+            bmesh.ops.reverse_faces(bm, faces=list({f for v in r["verts"] for f in v.link_faces}))
+            bmesh.ops.translate(bm, verts=r["verts"], vec=(0, 0, 0.3))
+            me = bpy.data.meshes.new("p"); bm.to_mesh(me); bm.free()
+            return me
+        good, bad = piece(False), piece(True)
+        RESULT = [modeling.signed_volume(good), list(modeling.closed_volume(good)), list(modeling.closed_volume(bad))]
+    """)
+    whole, (vg, ng), (vb, nb) = res
+    assert whole < 0                                   # the whole mesh's sum is fooled by the open skin
+    assert abs(vg - 0.008) < 1e-6 and ng == 6 and abs(vb + 0.008) < 1e-6 and nb == 6

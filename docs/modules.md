@@ -268,7 +268,7 @@ animated by drivers. No add-on (Cell Fracture is an extension) and no simulation
 A source that is not watertight (`closed`: a scan, open and made of overlapping shells) is cut from `solid(obj)`:
 the voxels it encloses (at most `miss` of 10 rays escape), meshed through Geometry Nodes (points -> volume -> mesh),
 smoothed, decimated, each face's UVs mapped through the nearest scan triangle and its material from the nearest
-scan face; the copy is deleted once cut (cut straight, a scan gives hollow eggshell pieces). `burst` drives each
+scan face; the copy is deleted once cut (cut straight, a scan gives hollow eggshell pieces). With `skin` (default) each piece also wears the scan's own surface cut by the same cell, over the core pulled 0.6 voxel inside it: the scan's detail and texture outside, the core's cut faces (`inside`) in the breaks; each core island is wound by its own volume, dust slivers dropped (`wk_volume`, `wk_skin_area` per piece). The asset QA judges `inverted` on a mesh's closed parts only (`modeling.closed_volume`). `burst` drives each
 piece out from the centre and back with the loop (`gate`; `crack_gate` parts them `crack` m first), turning; at the
 peak no piece is in a `clear` tube (the camera and the companion fly through the cloud: `clear_of` moves it out
 the shortest way) and `limit(q, r)` keeps it in the room (`Segment.clamp(..., floors=)`: off a pedestal); `whole`

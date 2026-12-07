@@ -339,6 +339,39 @@ def signed_volume(me):
     return vol
 
 
+def closed_volume(me):
+    """(signed volume, closed faces) of the closed parts of a mesh only (connected components whose every edge has
+    exactly two faces): a fracture piece is a closed core under an open scan skin, whose open faces make the whole
+    mesh's signed volume meaningless (one read -0.003 m3 and failed as inverted, 2026-12-07)."""
+    from collections import defaultdict
+    edge_faces = defaultdict(list)
+    for p in me.polygons:
+        for ek in p.edge_keys:
+            edge_faces[ek].append(p.index)
+    parent = list(range(len(me.polygons)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for fs in edge_faces.values():
+        for f in fs[1:]:
+            a, b = find(fs[0]), find(f)
+            if a != b:
+                parent[a] = b
+    bad = {find(fs[0]) for fs in edge_faces.values() if len(fs) != 2}
+    vol, n = 0.0, 0
+    for p in me.polygons:
+        if find(p.index) in bad:
+            continue
+        n += 1
+        vs = [me.vertices[i].co for i in p.vertices]
+        for k in range(1, len(vs) - 1):
+            vol += vs[0].dot(vs[k].cross(vs[k + 1])) / 6.0
+    return vol, n
+
+
 def open_share(me):
     """Share of edges that are open or non-manifold (not exactly two faces)."""
     import numpy as np
@@ -944,8 +977,8 @@ def qa(col, entry):
             add("open_mesh", o.name, f"{open_share:.0%} of edges open or non-manifold", "fine for cards and cloth; "
                 "a solid with holes shows black seams", "info")
         elif len(me.polygons) > 3 and not o.get("wk_enclosure"):   # (an enclosure faces in on purpose)
-            vol = signed_volume(me)                            # closed mesh: < 0 = inside out
-            if vol < 0:
+            vol, n_closed = closed_volume(me)                  # its closed parts: < 0 = inside out
+            if n_closed > 3 and vol < 0:
                 add("inverted", o.name, f"signed volume {vol:.3f} m3", "normals point inside: recalculate outside",
                     "error")
         hs = hard_share(me)                                # (folded paper / sheet metal: its creases are the design)

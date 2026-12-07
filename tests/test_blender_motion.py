@@ -447,8 +447,9 @@ def test_voronoi_fracture_pieces_fill_the_solid(tmp_path):
 
 
 def test_fracture_of_an_open_scan_gives_solid_pieces(tmp_path):
-    """A scan open at its base (the shatter hall's bust): closed before cutting, so pieces are solids, never shells,
-    and none is inside out."""
+    """A scan open at its base (the shatter hall's bust): cut from a solid copy, so every piece has a closed core
+    (never a shell) wound outward, the cores hold the figure's volume; the open part of a piece is the scan's own
+    skin over its core (fracture.voronoi skin=, 2026-12-07)."""
     res = run_blender(tmp_path, """
         import bmesh
         from worldkit import fracture, modeling
@@ -458,8 +459,11 @@ def test_fracture_of_an_open_scan_gives_solid_pieces(tmp_path):
         bm.to_mesh(me); bm.free()
         ob = bpy.data.objects.new("scan", me); bpy.context.scene.collection.objects.link(ob)
         pieces = fracture.voronoi(ob, n=20, seed=2)
-        vols = [modeling.signed_volume(p.data) for p in pieces]
-        RESULT = {"n": len(pieces), "neg": sum(v <= 0 for v in vols), "open": max(modeling.open_share(p.data) for p in pieces),
-                  "sum": sum(vols)}
+        cores = [modeling.closed_volume(p.data) for p in pieces]
+        RESULT = {"n": len(pieces), "neg": sum(v <= 0 for v, _ in cores), "coreless": sum(n < 4 for _, n in cores),
+                  "sum": sum(v for v, _ in cores), "skin": sum(p["wk_skin_area"] for p in pieces)}
     """)
-    assert res["n"] >= 15 and res["neg"] == 0 and res["open"] < 0.02 and res["sum"] > 3.5, res
+    # cores: 0.6 voxel inside the skin, voxels by the open base left out (rays escape): ~80 % of 4.19 m3; a shell
+    # cut (the bug this guards) held ~30 %
+    assert res["n"] >= 15 and res["neg"] == 0 and res["coreless"] == 0 and res["sum"] > 0.7 * 4.19, res
+    assert res["skin"] > 0.9 * 4 * 3.14159 * 0.9, res                 # the scan's surface (open base) on the pieces
