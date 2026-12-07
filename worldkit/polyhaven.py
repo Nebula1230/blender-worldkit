@@ -51,6 +51,16 @@ def files(asset_id):
     return data
 
 
+def hdri(asset_id, res="1k"):
+    """Path of a sky (equirectangular .hdr) at `res`: the local copy when there is one (no network: a build on a
+    machine without access still finds it), else fetched."""
+    local = os.path.join(ROOT, asset_id, res, f"{asset_id}_{res}.hdr")
+    if os.path.exists(local) and os.path.getsize(local) > 0:
+        return local
+    url = files(asset_id)["hdri"][res]["hdr"]["url"]
+    return _fetch(url, os.path.join(ROOT, asset_id, res, os.path.basename(url)))
+
+
 def search(kind="models", categories=None):
     """Asset ids of a type ('hdris', 'textures', 'models'), optionally filtered by category."""
     url = f"{API}/assets?t={kind}" + (f"&c={categories}" if categories else "")

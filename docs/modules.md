@@ -405,6 +405,8 @@ tt = I.on_surface(room, objs, "+y", s, 3.0, yaw=math.pi / 2, turn=0.8, gate=loop
 st = I.stair("flight", steps=7, rise=0.17, going=0.28, width=0.9, landing=0.9, rails="both", mat=stone,
              trim=marble, rail_mat=oak)                                 # st["wk_stair"] = {top, length, width}
 frame, leaf = I.doorway("door", width=0.8, height=2.0, mat=stone, leaf_mat=paint, metal=brass)   # open 65 deg
+sky = lookdev.sky_portal("dawn", polyhaven.hdri("qwantani_dawn_puresky"), level=0.85, clamp=2.5, yaw=-1.0)
+frame, leaf = I.doorway("door", beyond=sky, beyond_light={"energy": 45}, sway=(0.1, 16, 0.0), N=N)   # onto a sky
 I.clock_hands(clock, N, turns={"hour": -1, "minute": -12, "second": -36})   # a scan's hands, run backwards
 deck = I.slotted_deck(room, [(s, y, 0.5, 0.5), ...], pit=0.5, mat=concrete, kerb_mat=steel, pit_mat=iron,
                       glow_mat=furnace, light={"energy": 22, "temperature": 1800, "gate": g, "N": N, "at": "corners"})
@@ -419,7 +421,12 @@ the pieces' farthest corner from the pivot (`wk_lift`): a flat 1.8 m flight sank
 mass (steps, landing, sloped soffit `waist` under the pitch), proud treads with a nosing, a closed string each
 side, balusters (`per_tread`), newels at the foot, the landing and its end, a moulded handrail `rail_height` over the
 nosings. `doorway`: a free-standing frame with a casing on both faces and a panelled leaf (four raised panels a
-face, knobs) whose origin is its hinge. `clock_hands` turns each hand a whole number of turns per loop about the
+face, knobs) whose origin is its hinge; `beyond` fills its opening with a shadowless pane (a door onto
+somewhere else), `beyond_light` lights the room from it both ways (two unseen area lights, the sky's colour),
+`sway` stirs the open leaf in a draught (periodic). `lookdev.sky_portal` shows a photographed sky through a
+surface: the view direction in the object's own frame (a door on a wall or a ceiling shows a sky turned with
+it) samples the HDRI, its 0..50 degree band held at `level` x its median, clamped (the sun disc); m["wk_sky_colour"]
+is its mean colour (`lookdev.sky_stats`). `polyhaven.hdri(id, res)` finds a sky on disk before fetching it. `clock_hands` turns each hand a whole number of turns per loop about the
 axis across the face (its thinnest axis), clockwise seen from the side the hands are on; negative runs it
 backwards; a hand pivoted off the face's centre raises. `slotted_deck` cuts a floor or ceiling on a grid through
 the slots' edges (cells at most `max_cell` m along a ring), lines each slot `pit` m deep over a glowing bottom and

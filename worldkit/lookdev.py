@@ -401,6 +401,81 @@ def laylight(name, colour=(0.9, 0.94, 1.0), strength=1.0, frost=0.25, scale=1.5,
     return m
 
 
+def sky_stats(path, band=(0.0, 50.0), clamp=2.5):
+    """Median luminance and mean colour (luminance 1) of an equirectangular sky between elevations band (degrees),
+    the sun excluded (pixels over `clamp` x the median). Cached per path."""
+    import numpy as np
+    key = ("sky", path, band, clamp)
+    if key in _IMG_MEAN:
+        return _IMG_MEAN[key]
+    img = bpy.data.images.load(path, check_existing=True)
+    w, h = img.size
+    px = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(px)
+    px = px.reshape(h, w, 4)[..., :3]                        # row 0: the bottom (nadir), the last: the zenith
+    el = (np.arange(h) + 0.5) / h * 180.0 - 90.0
+    rows = px[(el >= band[0]) & (el <= band[1])].reshape(-1, 3)
+    lum = rows @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    med = float(np.median(lum))
+    if med <= 0:
+        raise ValueError(f"sky_stats: {path} is black between {band} degrees")
+    keep = rows[lum <= clamp * med]
+    c = keep.mean(axis=0)
+    c = c / max(1e-6, float(c @ np.array([0.2126, 0.7152, 0.0722])))
+    out = (med, tuple(float(x) for x in c))
+    _IMG_MEAN[key] = out
+    return out
+
+
+def sky_portal(name, path, level=0.8, clamp=2.5, yaw=0.0):
+    """A window onto a photographed sky (an equirectangular HDRI): what the camera sees through the surface is the
+    sky in that direction, measured in the object's own frame (local Z up: a pane on a set standing on a wall or
+    hanging from a ceiling shows a sky that turns with it), turned `yaw` radians. Emission only, its horizon band
+    (sky_stats, 0..50 degrees) held at `level` x its median and everything clamped to `clamp` x that (the sun
+    disc would wash out white). Tagged wk_sky_portal; m["wk_sky_colour"] is the sky's mean colour (luminance 1), to
+    light what the window opens on. A camera-visible glow (sceneqa emissive_visible)."""
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    med, col = sky_stats(path, clamp=clamp)
+    img = bpy.data.images.load(path, check_existing=True)
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    N, L = m.node_tree.nodes, m.node_tree.links
+    N.remove(N["Principled BSDF"])
+    geo = N.new("ShaderNodeNewGeometry")
+    neg = N.new("ShaderNodeVectorMath")
+    neg.operation = "SCALE"
+    neg.inputs["Scale"].default_value = -1.0
+    L.new(geo.outputs["Incoming"], neg.inputs[0])            # the view direction, through the pane
+    vt = N.new("ShaderNodeVectorTransform")
+    vt.vector_type, vt.convert_from, vt.convert_to = "VECTOR", "WORLD", "OBJECT"
+    L.new(neg.outputs[0], vt.inputs[0])
+    mp = N.new("ShaderNodeMapping")
+    mp.vector_type = "VECTOR"
+    mp.inputs["Rotation"].default_value = (0.0, 0.0, yaw)
+    L.new(vt.outputs[0], mp.inputs["Vector"])
+    env = N.new("ShaderNodeTexEnvironment")
+    env.image = img
+    L.new(mp.outputs[0], env.inputs["Vector"])
+    norm = N.new("ShaderNodeVectorMath")
+    norm.operation = "SCALE"
+    norm.inputs["Scale"].default_value = 1.0 / med
+    L.new(env.outputs["Color"], norm.inputs[0])
+    cap = N.new("ShaderNodeVectorMath")
+    cap.operation = "MINIMUM"
+    cap.inputs[1].default_value = (clamp, clamp, clamp)
+    L.new(norm.outputs[0], cap.inputs[0])
+    em = N.new("ShaderNodeEmission")
+    em.inputs["Strength"].default_value = level
+    L.new(cap.outputs[0], em.inputs["Color"])
+    L.new(em.outputs[0], N["Material Output"].inputs["Surface"])
+    m["wk_sky_portal"] = True
+    m["wk_sky_colour"] = col
+    m["wk_sky_level"] = level
+    return m
+
+
 def night_clouds(name, N=None, start=1, base=(0.004, 0.006, 0.011), glow=(0.15, 0.125, 0.105), strength=1.0,
                  scale=0.3, detail=6.0, cover=(0.38, 0.72)):
     """A night sky of low cloud for a ceiling or a dome: dark gaps (`base`) and cloud lit from below by a city's

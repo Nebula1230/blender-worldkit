@@ -1,6 +1,7 @@
 """Rooms that breathe and rooms with many gravities, in Blender: a fluted column, a real flight with its
 landing and balustrade, a free-standing panelled door, set pieces standing on any surface of a room and locking
 into place, a floor with slots, and columns sliding out of them in a periodic wave. Skipped without Blender."""
+import math
 from test_blender_motion import run_blender
 
 
@@ -276,3 +277,78 @@ def test_slot_lights_round_a_column(tmp_path):
     assert "cand_light" not in buried, buried                                  # so is a flame (no shadow)
     assert n == 4 and all(abs(e - 5.0) < 1e-6 for e in es)
     assert len(res["errs"]) == 2 and "'ring'" in res["errs"][0] and "inset" in res["errs"][1]
+
+
+def test_door_onto_the_sky(tmp_path):
+    """lookdev.sky_portal: a photographed sky through a surface, seen along the view in the object's own frame,
+    held at `level` x the horizon band's median, the sun clamped; its mean colour kept. doorway(beyond=,
+    beyond_light=, sway=): a shadowless pane filling the opening, area lights shining out of it both ways (or
+    one side, all the energy) in the sky's colour, unseen; the leaf stirs round open_deg, periodic; bad sways raise."""
+    res = run_blender(tmp_path, """
+        import math, os
+        from mathutils import Vector
+        from worldkit import interiors, lookdev
+        w, h = 64, 32
+        img = bpy.data.images.new("sky", w, h, float_buffer=True)
+        px = []
+        for r in range(h):
+            el = (r + 0.5) / h * 180 - 90
+            for c in range(w):
+                if el < 0:
+                    px += [0.05, 0.05, 0.05, 1]
+                elif r == h - 6 and c == 10:
+                    px += [500.0, 450.0, 400.0, 1]               # the sun
+                else:
+                    px += [0.2, 0.4, 1.0, 1]
+        img.pixels[:] = px
+        path = os.path.join(os.getcwd(), "sky_test.hdr") if os.access(os.getcwd(), os.W_OK) else "/tmp/sky_test.hdr"
+        img.filepath_raw, img.file_format = path, "HDR"
+        img.save()
+        med, col = lookdev.sky_stats(path)
+        m = lookdev.sky_portal("door_sky", path, level=0.9, clamp=2.5)
+        nodes = {n.bl_idname: n for n in m.node_tree.nodes}
+        vt = nodes["ShaderNodeVectorTransform"]
+        fr, leaf = interiors.doorway("door", width=0.8, height=2.0, open_deg=60, beyond=m,
+                                     beyond_light={"energy": 40.0, "subject": "landing"}, sway=(0.12, 3, 0.0), N=240)
+        sc = bpy.context.scene
+        def rz(f):
+            sc.frame_set(f)
+            return leaf.rotation_euler.z
+        bpy.context.view_layer.update()
+        pane = bpy.data.objects[fr["wk_beyond"]]
+        lights = [o for o in fr.children if o.type == "LIGHT"]
+        shine = sorted(round((o.matrix_world.to_3x3() @ Vector((0, 0, -1))).y, 4) for o in lights)
+        one, _l = interiors.doorway("one", beyond=m, beyond_light={"energy": 30.0, "sides": ("+",)})
+        bpy.context.view_layer.update()
+        ones = [[o.data.energy, round((o.matrix_world.to_3x3() @ Vector((0, 0, -1))).y, 4)] for o in one.children
+                if o.type == "LIGHT"]
+        errs = []
+        for kw in ({"sway": (1.2, 3, 0.0), "N": 240}, {"sway": (0.1, 3, 0.0)}, {"sway": (0.1, 2.5, 0.0), "N": 240},
+                   {"beyond_light": {"energy": 1.0, "sides": ("up",)}}):
+            try:
+                interiors.doorway("bad", open_deg=60, **kw)
+            except ValueError as e:
+                errs.append(str(e))
+        RESULT = {"med": med, "col": list(col), "sky": [m.get("wk_sky_portal"), vt.convert_from, vt.convert_to,
+                  nodes["ShaderNodeEmission"].inputs["Strength"].default_value],
+                  "pane": [pane.parent.name, pane.visible_shadow, list(pane.dimensions)],
+                  "lights": [len(lights), [o.data.energy for o in lights], shine, [o.visible_camera for o in lights],
+                             list(lights[0].data.color), [o.get("worldkit_card_subject") for o in lights]],
+                  "rz": [rz(1), rz(21), rz(241)], "errs": errs, "ones": ones}
+    """)
+    lum = 0.2126 * 0.2 + 0.7152 * 0.4 + 0.0722 * 1.0
+    assert abs(res["med"] - lum) < 0.01 * lum                             # the sun does not move it (RGBE: 1 %)
+    c = res["col"]
+    assert abs(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] - 1.0) < 1e-3 and c[2] > 2 * c[0]   # blue, no sun
+    assert res["sky"][:3] == [True, "WORLD", "OBJECT"] and abs(res["sky"][3] - 0.9) < 1e-6
+    par, shadow, dims = res["pane"]
+    assert par == "door" and not shadow and abs(dims[0] - 0.8) < 1e-4 and abs(dims[2] - 2.0) < 1e-4
+    n, es, shine, cam, colour, subj = res["lights"]
+    assert subj == ["landing", "landing"]                                   # weighed against what it lights
+    assert n == 2 and es == [20.0, 20.0] and shine == [-1.0, 1.0] and not any(cam)
+    assert colour[2] > colour[0] and abs(max(colour) - 1.0) < 1e-6          # the sky's colour
+    r1, r21, r241 = res["rz"]
+    assert abs(r1 + math.radians(60)) < 1e-4 and abs(r21 - (r1 + 0.12)) < 1e-3 and abs(r241 - r1) < 1e-6
+    errs = res["errs"]
+    assert len(errs) == 4 and "shuts" in errs[0] and "N" in errs[1] and "whole" in errs[2] and "sides" in errs[3]
+    assert res["ones"] == [[30.0, 1.0]]                                     # one side: all of it, away from the leaf

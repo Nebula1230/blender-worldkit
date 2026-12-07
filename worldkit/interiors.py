@@ -1753,12 +1753,21 @@ def stair(name, steps=8, rise=0.17, going=0.28, width=1.0, landing=1.0, nosing=0
 
 
 def doorway(name, width=0.9, height=2.1, jamb=0.1, depth=0.14, casing=0.09, open_deg=65.0, mat=None,
-            leaf_mat=None, metal=None, collection=None):
+            leaf_mat=None, metal=None, beyond=None, beyond_light=None, sway=None, N=None, start=1, collection=None):
     """A free-standing door (in an Escher room it opens onto the same room): a frame (two jambs and a head,
     `jamb` m thick, `depth` m deep, a bevelled casing round both faces) on the floor, its opening `width` x
     `height` centred on the origin along X, and a panelled leaf (four raised panels a face, a knob each side)
     hung on the -X jamb, open by `open_deg` toward -Y. Returns (frame, leaf): the leaf's origin is its hinge
-    (turn rotation_euler.z), parented to the frame. Materials: mat (frame), leaf_mat, metal (knobs)."""
+    (turn rotation_euler.z), parented to the frame. Materials: mat (frame), leaf_mat, metal (knobs).
+    beyond: a material filling the opening (a door onto somewhere else: lookdev.sky_portal), a pane casting no
+    shadow (frame["wk_beyond"]); beyond_light: {"energy", "colour", "subject", "sides"} area lights in the
+    opening shining out of it, unseen (colour: the sky portal's own, else white), the energy shared between
+    `sides` ("+", "-": +Y the side away from the open leaf, -Y the leaf's own side, where a light in the opening
+    burns the leaf by its hinge; default both): what is beyond lights the room; "subject": the object it is there
+    to light (the landing it stands on: sceneqa light_spill weighs the pools it makes against that one, not the
+    far wall along its axis).
+    sway: (radians, laps, phase): the open leaf stirs as in a draught, open_deg + radians * sin(laps p + phase),
+    periodic in `N` frames (needed)."""
     bm = bmesh.new()
     bm.loops.layers.uv.new("UVMap")
     w2, d2 = width / 2, depth / 2
@@ -1795,6 +1804,50 @@ def doorway(name, width=0.9, height=2.1, jamb=0.1, depth=0.14, casing=0.09, open
     leaf.parent = frame
     leaf.location = (-w2 + 0.004, 0.0, 0.0)
     leaf.rotation_euler = (0.0, 0.0, -math.radians(open_deg))
+    if sway:
+        from . import loops
+        if N is None:
+            raise ValueError(f"doorway {name}: a swaying leaf needs the loop length N")
+        amp, laps, ph = sway
+        if int(laps) != laps or laps == 0:
+            raise ValueError(f"doorway {name}: sway laps {laps} must be a whole number (periodic)")
+        if not (0 < math.radians(open_deg) - abs(amp) and math.radians(open_deg) + abs(amp) < math.pi):
+            raise ValueError(f"doorway {name}: a {amp} rad sway from {open_deg} deg shuts the leaf or folds it back")
+        loops.driver(leaf, "rotation_euler", 2, N, f"{-math.radians(open_deg):.5f} + {amp:.4f}*sin(p*{int(laps)} + "
+                     f"{ph:.3f})", start=start)
+    if beyond is not None:
+        bm = bmesh.new()
+        uv = bm.loops.layers.uv.new("UVMap")
+        vs = [bm.verts.new(v) for v in ((-w2, 0.0, 0.0), (w2, 0.0, 0.0), (w2, 0.0, height), (-w2, 0.0, height))]
+        f = bm.faces.new(vs)
+        for lp, t in zip(f.loops, ((0, 0), (1, 0), (1, 1), (0, 1))):
+            lp[uv].uv = t
+        pane = _obj(f"{name}_beyond", bm, [beyond], collection)
+        pane.parent = frame
+        pane.visible_shadow = False
+        frame["wk_beyond"] = pane.name
+    if beyond_light:
+        unknown = set(beyond_light) - {"energy", "colour", "subject", "sides"}
+        if unknown:
+            raise ValueError(f"doorway {name}: unknown beyond_light keys {sorted(unknown)}")
+        sides = tuple(beyond_light.get("sides", ("+", "-")))
+        if not sides or set(sides) - {"+", "-"} or len(set(sides)) != len(sides):
+            raise ValueError(f"doorway {name}: beyond_light sides are '+' and/or '-', not {sides!r}")
+        col_ = beyond_light.get("colour") or (beyond.get("wk_sky_colour") if beyond is not None else None) or (1, 1, 1)
+        mx_ = max(col_)
+        for sy in [1 if sd == "+" else -1 for sd in sides]:
+            ld = bpy.data.lights.new(f"{name}_beyond{'+' if sy > 0 else '-'}", "AREA")
+            ld.shape, ld.size, ld.size_y = "RECTANGLE", width, height
+            ld.energy, ld.color = float(beyond_light["energy"]) / len(sides), tuple(c / mx_ for c in col_)
+            lo = bpy.data.objects.new(ld.name, ld)
+            (collection or bpy.context.collection).objects.link(lo)
+            lo.parent = frame
+            lo.location = (0.0, sy * 0.004, height / 2)
+            lo.rotation_euler = (sy * math.pi / 2, 0.0, 0.0)        # its -Z (the way it shines) along sy * Y
+            lo.visible_camera = False
+            lo.visible_glossy = False
+            if beyond_light.get("subject"):
+                lo["worldkit_card_subject"] = str(beyond_light["subject"])
     return frame, leaf
 
 

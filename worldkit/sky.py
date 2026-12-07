@@ -110,8 +110,7 @@ def cloud_cover(px, s_el, s_phi, min_el=8.0, sun_clear=25.0):
 
 
 def _hdr(asset_id, res):
-    url = ph.files(asset_id)["hdri"][res]["hdr"]["url"]
-    return ph._fetch(url, os.path.join(ph.ROOT, asset_id, res, os.path.basename(url)))
+    return ph.hdri(asset_id, res)
 
 
 def _cache_path():
