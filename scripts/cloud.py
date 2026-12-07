@@ -301,9 +301,12 @@ class Vast:
 
 # ------------------------------------------------------------------ pure parts (tests/test_cloud.py)
 def vast_query(gpu=None, min_vram=None, disk_gb=80, datacenter=False, extra="", base=DEFAULT_QUERY, min_ram=64,
-               min_cpus=16):
-    """Vast search query. Vast's query units are GB for gpu_ram and cpu_ram (the offers it returns give MB)."""
-    q = [base, f"disk_space>={int(disk_gb)}"]
+               min_cpus=16, gpus=1):
+    """Vast search query. Vast's query units are GB for gpu_ram and cpu_ram (the offers it returns give MB).
+    gpus: cards per machine (a final's frames split over them: 4 cards, a quarter of the wait, about the same $)."""
+    if int(gpus) < 1:
+        raise ValueError(f"gpus {gpus}: at least 1")
+    q = [re.sub(r"\bnum_gpus=\d+", f"num_gpus={int(gpus)}", base), f"disk_space>={int(disk_gb)}"]
     if min_ram:      # scene builds and big textures need host RAM: the Lightning L4 box (29 GB) ran out
         q.append(f"cpu_ram>={float(min_ram):g}")
     if min_cpus:     # the CPU prebuilds the next shot while the GPU renders
@@ -1121,7 +1124,8 @@ def cmd_launch(a):
     min_ram = a.min_ram if a.min_ram is not None else pr["min_ram"]
     min_cpus = a.min_cpus if a.min_cpus is not None else pr["min_cpus"]
     gpu = a.gpu if a.gpu is not None else ("RTX_4090" if profile == "ai" else None)     # ai: as before (14B on a 4090)
-    query = vast_query(gpu, min_vram, a.disk, a.datacenter, a.query or "", min_ram=min_ram, min_cpus=min_cpus)
+    query = vast_query(gpu, min_vram, a.disk, a.datacenter, a.query or "", min_ram=min_ram, min_cpus=min_cpus,
+                       gpus=a.gpus)
     a.interruptible = bid_machine(mode, a.interruptible)
     offers = vast.offers(query, a.interruptible) or []
     if not offers:
@@ -1596,6 +1600,9 @@ def main(argv=None):
     la.add_argument("--disk", type=float, help="GB of disk (default 120 on the ai image, 80 on the others)")
     la.add_argument("--datacenter", action="store_true", help="datacenter hosts only (safer for keys, pricier)")
     la.add_argument("--query", help="extra Vast search filters, e.g. 'geolocation in [FR,DE,NL]'")
+    la.add_argument("--gpus", type=int, default=1,
+                    help="cards per machine (default 1): a final's frames split over them, e.g. 4 = a quarter of the "
+                         "wait for about the same $ (the plan fits renders per card from the measured VRAM)")
     la.add_argument("--hours", type=float, help="expected run time, for the cost estimate (default 1)")
     la.add_argument("--max-hours", type=float, default=12.0, help="time cap on the machine (default 12)")
     la.add_argument("--up-gb", type=float, default=3.0, help="GB of results, for the cost estimate")

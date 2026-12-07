@@ -46,6 +46,12 @@ def test_vast_query():
     assert "cpu_ram>=64 " in q and "cpu_cores_effective>=16 " in q                # the default host minimums
     q = C.vast_query("RTX_4090", min_ram=0, min_cpus=0)
     assert "cpu_ram" not in q and "cpu_cores" not in q
+    assert "num_gpus=1 " in C.vast_query("RTX_4090")
+    q = C.vast_query("RTX_4090", gpus=4)                       # a final split over 4 cards (2026-12-08)
+    assert "num_gpus=4 " in q and "num_gpus=1" not in q
+    with pytest.raises(ValueError):
+        C.vast_query(gpus=0)
+    assert C.main.__code__ and "--gpus" in open(C.__file__).read()
 
 
 def test_rank_counts_bandwidth_and_storage():
