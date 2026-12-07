@@ -93,6 +93,17 @@ python3 scripts/cloud.py fetch                                # results.py impor
 
 **What `launch` does:** refuses tracked uncommitted changes (`--allow-dirty` runs the last commit); writes git bundles of the engine and project at their commits (pushed or not; the machine needs no GitHub access); syncs data and inputs (`--no-sync` skips it); checks the image is public; lists the matching Vast offers ranked by **estimated cost of the run** (price × `--hours` + the host's bandwidth prices × GB moved + its storage price); asks before renting (`--yes`). Filters: `--gpu RTX_4090,L40S`, `--min-vram`, `--disk` (120 GB on the ai image, else 80), `--datacenter`, `--query '<vast filters>'`. `--max-hours` (12) caps the machine.
 
+**The search follows the work (`--profile`, cloud.py `PROFILES`).** Each kind of run sets its own minimums and how
+offers are compared: `review` (`--assets`: short renders each after loading and syncing a heavy set, ~65 % CPU:
+16 GB VRAM, 48 GB RAM, 12 cores), `render` (preview / look / final / probe, ~85 % GPU: 16 GB, 64 GB, 16 cores),
+`gen3d` (TRELLIS: 24 GB VRAM), `ai` (the realism image: the 4090 by default, ranked by $ per realism chunk). Without
+`--gpu`, every card type competes: an offer's speed for the work is 1 / (gpu share / its GPU's Cycles speed + cpu
+share / its CPU's per-core speed) against an RTX 4090 on a current desktop CPU (`GPU_CYCLES`, Blender Open Data
+medians; `CPU_CORE`, by CPU model, since Vast's cpu_ghz is unreliable), the run's hours are `--hours` / that speed,
+and offers are ranked by $ for the whole run; one too slow (under the profile's `min_speed`, or past 80 % of
+`--max-hours`) is dropped. A 4090 on a 2016 Xeon wins a render and loses a review to a slower card on a current CPU.
+`--gpu`, `--min-vram`, `--min-ram`, `--min-cpus` still override. The offers table shows each one's speed and CPU.
+
 **On the machine** (`scripts/cloud_boot.sh`): clones the bundles, pulls data and inputs, pulls `runs/<run>/out` (resume), runs `job.py <job> --<mode> --pack`, pushes `out/` every 2 min and at the end, writes `PUSHED` (the outputs are final), uploads new model files to the model cache (15 min cap, `WK_MODEL_UPLOAD_S`), writes `DONE`/`FAILED`, destroys itself (`--keep` keeps it for debugging). A machine that dies after `PUSHED` (killed during the model-cache upload) loses nothing: `fetch` imports a run with `PUSHED` once its machine is gone. Every way out of the script destroys it: the job's end, a failure, the time cap, and a crash of the script itself (exit trap). SIGTERM is the exception: the host stopping the container (an outbid interruptible), which restarts and resumes, so it only pushes the outputs. A machine whose boot never starts (image pull stuck, broken host) cannot destroy itself: the guard below covers that case, so it needs this computer on.
 
 **Run-end email (optional):** `python3 scripts/cloud.py keys mail` saves an SMTP account in `~/.config/worldkit/mail` (host, port 465/587, user, app password, from, to). `launch` then hands it to the machine (base64 in `WK_MAIL`, like the storage keys) and the machine itself emails when its job succeeds or fails, just before destroying itself: result and reason, GPU, duration and compute cost, frame count, where the outputs are, the fetch command, the last 40 log lines. Nothing is sent from the laptop. A machine that never boots sends nothing (the guard destroys it). Use an app password or a dedicated sender: the password travels to the rented machine.

@@ -373,6 +373,89 @@ def realism_ranker(st, offers):
     return lambda o: sp[id(o)][0] / top
 
 
+# ------------------------------------------------------------------ what a job needs from a machine
+# Cycles (OptiX) throughput per card, relative to an RTX 4090 (Blender Open Data medians, rounded; cards without RT
+# cores fall back to CUDA). Matched by substring of Vast's gpu_name, most specific first. A card that is not listed
+# gets its FP32 TFLOPS / the 4090's x 0.6 (a guess, shown as "flops").
+GPU_CYCLES = [("RTX 5090", 1.35), ("RTX 6000Ada", 0.95), ("RTX 5880Ada", 0.8), ("RTX 5000Ada", 0.65),
+              ("RTX 4500Ada", 0.5), ("RTX 4000Ada", 0.33), ("RTX 4090", 1.0), ("RTX 5080", 0.8),
+              ("RTX 4080S", 0.72), ("RTX 4080", 0.7), ("RTX 4070S Ti", 0.58), ("RTX 4070 Ti", 0.55),
+              ("RTX 4070S", 0.5), ("RTX 4070", 0.45), ("RTX 4060 Ti", 0.33), ("RTX 3090 Ti", 0.52),
+              ("RTX 3090", 0.48), ("RTX 3080 Ti", 0.46), ("RTX 3080", 0.42), ("RTX A6000", 0.47),
+              ("RTX A5000", 0.38), ("RTX A4500", 0.33), ("RTX A4000", 0.27), ("L40S", 0.9), ("L40", 0.85),
+              ("L4", 0.25), ("A10", 0.3), ("Titan RTX", 0.25), ("Q RTX 8000", 0.22), ("Q RTX 6000", 0.22),
+              ("Q RTX 5000", 0.18), ("A100", 0.3), ("A800", 0.3), ("H100", 0.4), ("H200", 0.45),
+              ("V100", 0.18), ("P100", 0.07), ("P40", 0.07), ("CMP", 0.0)]
+# per-core speed of the host CPU, relative to a current desktop core (Ryzen 7950X): loading a scene, building the
+# BVH, syncing it to Cycles and writing images run mostly on one core. Regex on Vast's cpu_name, first match wins.
+CPU_CORE = [(r"Ryzen (5|7|9) [79]\d{3}|Core.*i[579]-1[34]\d{3}|Threadripper.*7\d{3}", 1.0),
+            (r"Ryzen (5|7|9) 5\d{3}|Core.*i[579]-12\d{3}|EPYC 9\w{3}", 0.85),
+            (r"Threadripper PRO 5\d{3}|Xeon.*(Gold|Platinum|Silver) [4-8][45]\d{2}|XEON.*PLATINUM 8[45]\d{2}", 0.78),
+            (r"Threadripper (PRO )?3\d{3}|EPYC 7\w{2}3|Xeon.*(Gold|Platinum|Silver) [4-8]3\d{2}|Core.*i9-(9|10|11)\d{3}",
+             0.7),
+            (r"EPYC 7\w{2}2|Xeon.*(Gold|Platinum|Silver) [4-8]2\d{2}|Xeon.*W-\d{4}|Core.*i[3579]-(10|11)\d{3}", 0.6),
+            (r"Xeon.*(Gold|Platinum|Silver|Bronze) [3-8]1\d{2}|Core.*i[3579]-[6789]\d{3}|EPYC 7\w{2}1", 0.5),
+            (r"E5-\d{4}[A-Z]? v4", 0.45), (r"E5-\d{4}[A-Z]? v3", 0.4), (r"E5-\d{4}[A-Z]? v2", 0.33)]
+CPU_UNKNOWN = 0.55
+# what each kind of run spends its time on (shares of the reference machine's time: they add up to 1) and the least
+# it needs. review: the asset stage's review views, short renders each after loading and syncing a heavy set (CPU);
+# render: preview / look / final / probe frames (GPU); gen3d: TRELLIS image or text to 3D (GPU, 16 GB+).
+PROFILES = {
+    "review": {"gpu": 0.35, "cpu": 0.65, "min_vram": 16.0, "min_ram": 48.0, "min_cpus": 12.0, "min_speed": 0.3},
+    "render": {"gpu": 0.85, "cpu": 0.15, "min_vram": 16.0, "min_ram": 64.0, "min_cpus": 16.0, "min_speed": 0.35},
+    "gen3d": {"gpu": 0.9, "cpu": 0.1, "min_vram": 24.0, "min_ram": 48.0, "min_cpus": 8.0, "min_speed": 0.3},
+}
+
+
+def gpu_speed(offer):
+    """(Cycles throughput relative to an RTX 4090, "table" | "flops") of an offer's card."""
+    name = str(offer.get("gpu_name") or "")
+    hit = next((v for k, v in GPU_CYCLES if k.upper() in name.upper()), None)
+    if hit is not None:
+        return hit, "table"
+    return 0.6 * float(offer.get("total_flops") or 0) / 82.6, "flops"
+
+
+def cpu_speed(offer):
+    """Per-core speed of an offer's CPU relative to a current desktop core (CPU_CORE; CPU_UNKNOWN if unmatched)."""
+    import re
+    name = str(offer.get("cpu_name") or "")
+    return next((v for pat, v in CPU_CORE if re.search(pat, name, re.I)), CPU_UNKNOWN)
+
+
+def profile_of(mode, target, image=""):
+    """The kind of work a run does: review (asset stage), gen3d, ai (render + realism pass: realism_ranker), render."""
+    if ":ai-" in image or target == "ai":
+        return "ai"
+    if target == "gen3d":
+        return "gen3d"
+    return "review" if mode == "assets" else "render"
+
+
+def work_speed(profile, offer):
+    """How fast this offer does a profile's work relative to the reference machine (an RTX 4090 with a current desktop
+    CPU): its GPU and CPU shares of the time each scaled by that part's speed (Amdahl)."""
+    pr = PROFILES[profile]
+    g, c = gpu_speed(offer)[0], cpu_speed(offer)
+    if g <= 0 or c <= 0:
+        return 0.0
+    return 1.0 / (pr["gpu"] / g + pr["cpu"] / c)
+
+
+def profile_offers(profile, offers, hours, max_hours):
+    """Offers fast enough for a profile: work speed at least its min_speed and the run's hours on it within 80 % of
+    the machine's time cap. Returns (kept, speed function, a one-line summary per card)."""
+    sp = {id(o): work_speed(profile, o) for o in offers}
+    keep = [o for o in offers if sp[id(o)] >= PROFILES[profile]["min_speed"]
+            and hours / max(sp[id(o)], 1e-6) <= 0.8 * max_hours]
+    cards = {}
+    for o in keep:
+        cards.setdefault(o.get("gpu_name"), (sp[id(o)], gpu_speed(o)))
+    line = ", ".join(f"{n} x{v:.2f} (gpu {g:.2f} {src})" for n, (v, (g, src)) in
+                     sorted(cards.items(), key=lambda x: -x[1][0]))
+    return keep, (lambda o: sp[id(o)]), line
+
+
 def _ts(x):
     """ISO time (or epoch seconds) -> epoch seconds; None when absent."""
     if x in (None, ""):
@@ -930,6 +1013,7 @@ def cmd_launch(a):
             die(f"{run} already finished: python3 scripts/cloud.py fetch {run}")
         image, job_local = spec["image"], load_runs().get(run, {}).get("job")
         down_gb = spec.get("down_gb", 5.0)
+        mode = spec.get("mode") or "preview"          # (unset here, bid_machine below raised on every resume)
     else:
         if not a.job:
             die("launch needs JOB.json (or --resume RUN)")
@@ -1013,12 +1097,26 @@ def cmd_launch(a):
     if a.disk is None:     # the ai image is 47 GB unpacked, its models ~40 GB more (model cache): 120; else 80
         a.disk = 120.0 if ":ai-" in image else 80.0
     hours = a.hours or 1.0
-    query = vast_query(a.gpu, a.min_vram, a.disk, a.datacenter, a.query or "", min_ram=a.min_ram,
-                       min_cpus=a.min_cpus)
+    # what the run needs from a machine depends on its work (PROFILES): the minimums come from it unless given,
+    # and every card type able to do it competes on $ for the whole run (its speed for that work, table-based)
+    profile = a.profile or profile_of(mode, a.target, image)
+    pr = PROFILES.get(profile, PROFILES["render"])
+    min_vram = a.min_vram if a.min_vram is not None else (None if profile == "ai" else pr["min_vram"])
+    min_ram = a.min_ram if a.min_ram is not None else pr["min_ram"]
+    min_cpus = a.min_cpus if a.min_cpus is not None else pr["min_cpus"]
+    gpu = a.gpu if a.gpu is not None else ("RTX_4090" if profile == "ai" else None)     # ai: as before (14B on a 4090)
+    query = vast_query(gpu, min_vram, a.disk, a.datacenter, a.query or "", min_ram=min_ram, min_cpus=min_cpus)
     a.interruptible = bid_machine(mode, a.interruptible)
     offers = vast.offers(query, a.interruptible) or []
     if not offers:
         die(f"no offer matches: {query}")
+    if profile != "ai":
+        n0 = len(offers)
+        offers, work, cards = profile_offers(profile, offers, hours, a.max_hours)
+        if not offers:
+            die(f"no offer fast enough for {profile} work within --max-hours {a.max_hours:g} ({n0} matched {query})")
+        print(f"== {profile} work: {len(offers)}/{n0} offers fast enough; speed per card (x the 4090 + desktop CPU "
+              f"reference, by GPU {pr['gpu']:.0%} / CPU {pr['cpu']:.0%} of the time): {cards}")
     bad = bad_hosts()
     skipped = [o for o in offers if is_bad(o, bad)]
     offers = [o for o in offers if not is_bad(o, bad)] or die(f"every matching offer is a host that failed before "
@@ -1026,15 +1124,21 @@ def cmd_launch(a):
     if skipped:
         print(f"== {len(skipped)} offer(s) skipped: hosts that failed a run before ({_bad_file()})")
     # the ai image runs the realism pass: with several card types allowed, the cheapest per chunk wins
-    speed = realism_ranker(st, offers) if ":ai-" in image and len({o.get("gpu_name") for o in offers}) > 1 else None
+    if profile == "ai":
+        speed = realism_ranker(st, offers) if len({o.get("gpu_name") for o in offers}) > 1 else None
+    else:
+        speed = work
     ranked = rank(offers, hours, down_gb, a.up_gb, a.disk, a.interruptible, speed)
-    print(f"== offers for: {query}   (estimate for {hours:g} h, {down_gb:.1f} GB in, {a.up_gb:g} GB out)")
-    print("   id          gpu              $/h     est $   rel    down Mb/s  $/GB in  where")
+    print(f"== offers for: {query}   (estimate for {hours:g} h on the reference machine / the offer's speed, "
+          f"{down_gb:.1f} GB in, {a.up_gb:g} GB out)")
+    print("   id          gpu              $/h     speed  est $   rel    down Mb/s  $/GB in  cpu                       where")
     for o in ranked[:8]:
+        sp_ = speed(o) if speed else 1.0
         print(f"   {o.get('id'):<11} {str(o.get('gpu_name'))[:16]:<16} {float(o.get('dph_total') or 0):<7.3f} "
-              f"{estimate(o, hours / max(0.05, speed(o)) if speed else hours, down_gb, a.up_gb, a.disk, a.interruptible):<7.2f} "
+              f"{sp_:<6.2f} {estimate(o, hours / max(0.05, sp_), down_gb, a.up_gb, a.disk, a.interruptible):<7.2f} "
               f"{float(o.get('reliability2') or o.get('reliability') or 0):<6.3f} {float(o.get('inet_down') or 0):<10.0f} "
-              f"{float(o.get('inet_down_cost') or 0):<8.4f} {o.get('geolocation', '')}")
+              f"{float(o.get('inet_down_cost') or 0):<8.4f} {str(o.get('cpu_name') or '').strip()[:25]:<25} "
+              f"{o.get('geolocation', '')}")
     best = ranked[0]
     bid = None
     if a.interruptible:
@@ -1423,10 +1527,14 @@ def main(argv=None):
                          "renders and then redraws; else render)")
     la.add_argument("--image", help="explicit image tag (default: the target's tag for the current setup)")
     la.add_argument("--registry")
-    la.add_argument("--gpu", default="RTX_4090", help="GPU name(s), comma-separated (Vast names: RTX_4090,L40S)")
-    la.add_argument("--min-vram", type=float, help="GB of GPU memory")
-    la.add_argument("--min-ram", type=float, default=64.0, help="GB of host RAM (64; 0 = any)")
-    la.add_argument("--min-cpus", type=float, default=16.0, help="CPU cores for the instance (16; 0 = any)")
+    la.add_argument("--profile", choices=("review", "render", "gen3d", "ai"),
+                    help="the kind of work, which sets the machine search (default: review for --assets, gen3d for "
+                         "--target gen3d, ai for the realism image, else render; see PROFILES)")
+    la.add_argument("--gpu", help="GPU name(s), comma-separated (Vast names: RTX_4090,L40S); default: any card fast "
+                                  "enough for the profile, ranked by $ for the whole run")
+    la.add_argument("--min-vram", type=float, help="GB of GPU memory (default: the profile's)")
+    la.add_argument("--min-ram", type=float, help="GB of host RAM (default: the profile's; 0 = any)")
+    la.add_argument("--min-cpus", type=float, help="CPU cores for the instance (default: the profile's; 0 = any)")
     la.add_argument("--disk", type=float, help="GB of disk (default 120 on the ai image, 80 on the others)")
     la.add_argument("--datacenter", action="store_true", help="datacenter hosts only (safer for keys, pricier)")
     la.add_argument("--query", help="extra Vast search filters, e.g. 'geolocation in [FR,DE,NL]'")

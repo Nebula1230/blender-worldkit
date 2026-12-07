@@ -897,3 +897,27 @@ def test_bundle_is_pinned_at_the_launched_commit(tmp_path):
     subprocess.run(["git", "clone", "-q", "-b", "main", out, str(clone)], check=True)
     head = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     assert head == launched
+
+
+def test_profiles_rank_machines_by_what_the_work_needs():
+    """A review (CPU-bound loads and syncs) and a render (GPU-bound) pick different machines: a 4090 on an old Xeon
+    wins a render but loses a review to a slower card on a current CPU; cards too slow for the run are dropped."""
+    old_4090 = {"id": 1, "gpu_name": "RTX 4090", "cpu_name": "Xeon® E5-2695 v4 ", "dph_total": 0.43}
+    tr_4000 = {"id": 2, "gpu_name": "RTX 4000Ada", "cpu_name": "AMD Ryzen Threadripper PRO 5975WX 32-Cores",
+               "dph_total": 0.22}
+    p40 = {"id": 3, "gpu_name": "Tesla P40", "cpu_name": "Xeon® Gold 6146 ", "dph_total": 0.10}
+    odd = {"id": 4, "gpu_name": "Mystery GPU", "cpu_name": "Unknown CPU", "dph_total": 0.2, "total_flops": 41.3}
+    assert C.gpu_speed(old_4090) == (1.0, "table") and C.gpu_speed(odd) == (pytest.approx(0.3), "flops")
+    assert C.cpu_speed(old_4090) == 0.45 and C.cpu_speed(tr_4000) == 0.78 and C.cpu_speed(odd) == C.CPU_UNKNOWN
+    assert C.cpu_speed({"cpu_name": "AMD EPYC 7B12 64-Core Processor"}) == 0.6           # letters in the model
+    assert C.cpu_speed({"cpu_name": "Xeon® Gold 6248R "}) == 0.6                         # 2nd gen, not 4th
+    assert C.cpu_speed({"cpu_name": "Xeon® Gold 5418Y"}) == 0.78
+    offers = [old_4090, tr_4000, p40]
+    for profile, best in (("review", 2), ("render", 1)):
+        keep, work, line = C.profile_offers(profile, offers, hours=0.2, max_hours=1.0)
+        assert [o["id"] for o in keep] == [1, 2], (profile, line)                        # the P40: too slow
+        assert C.rank(keep, 0.2, 0, 0, 0, speed=work)[0]["id"] == best, profile
+    keep, _w, _l = C.profile_offers("render", [tr_4000], hours=0.5, max_hours=1.0)
+    assert not keep                                                                       # 0.5 h / 0.36 > 80 % of 1 h
+    assert C.profile_of("assets", "render") == "review" and C.profile_of("final", "render") == "render"
+    assert C.profile_of("preview", "gen3d") == "gen3d" and C.profile_of("final", "ai", "x:ai-1") == "ai"
