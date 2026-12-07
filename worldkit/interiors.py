@@ -79,6 +79,41 @@ class Segment:
         ob.rotation_euler = Euler((pitch, roll, base + turn + yaw), "XYZ")
         return ob
 
+    def surface_matrix(self, surface, s, u=0.0, h=0.0):
+        """The world matrix of a point on one of the room's surfaces taken as a floor (an Escher room: each surface
+        with its own gravity): local Z its normal into the room (that surface's up), local X along +s, local Y
+        across. surface: "floor" or "ceiling" (u = y), "-y" or "+y" wall (u = z); h: off that surface along its
+        normal."""
+        H, Wh = self.height, self.width / 2
+        if surface == "floor":
+            y, z = u, h
+        elif surface == "ceiling":
+            y, z = u, H - h
+        elif surface in ("-y", "+y"):
+            sg = 1 if surface == "+y" else -1
+            y, z = sg * (Wh - h), u
+        else:
+            raise ValueError(f"surface_matrix {self.name}: a surface is floor, ceiling, -y or +y, not {surface!r}")
+        p, _ = self.frame(s, y, z)
+        t = (self.frame(s + 0.01, y, z)[0] - self.frame(s - 0.01, y, z)[0]).normalized()
+        if surface == "floor":
+            up = Vector((0.0, 0.0, 1.0))
+        elif surface == "ceiling":
+            up = Vector((0.0, 0.0, -1.0))
+        else:
+            up = (self.frame(s, y - sg * 1.0, z)[0] - p).normalized()
+        ax = up.cross(t).normalized()
+        tx = ax.cross(up)
+        m = Matrix((tx, ax, up)).transposed().to_4x4()
+        m.translation = p
+        return m
+
+    def place_on(self, ob, surface, s, u=0.0, h=0.0, yaw=0.0):
+        """Stand ob on a surface (surface_matrix): its local Z along that surface's up, local X along +s turned by
+        `yaw` about that up."""
+        ob.matrix_world = self.surface_matrix(surface, s, u, h) @ Matrix.Rotation(yaw, 4, "Z")
+        return ob
+
     def place_across(self, ob, s):
         """Put an across-the-corridor piece (local X across toward +y, local Y along +s), e.g. an arch_portal."""
         p, base = self.frame(s, 0.0, 0.0)
@@ -98,9 +133,13 @@ class Segment:
         return self.width / 2 * (1 if side in ("+y", "+", 1) else -1)
 
     # ---- shell and air
-    def shell(self, mats, steps=24, collection=None, ends=""):
+    def shell(self, mats, steps=24, collection=None, ends="", omit=()):
         """Floor, ceiling and both walls (mats: floor, wall, ceiling), faces toward the inside; tagged wk_enclosure
-        (the camera travels inside it). ends: "-", "+" or "-+" closes those ends of the room with a wall."""
+        (the camera travels inside it). ends: "-", "+" or "-+" closes those ends of the room with a wall. omit:
+        "floor" and/or "ceiling" left out (a slotted_deck stands in for it)."""
+        for o in omit:
+            if o not in ("floor", "ceiling"):
+                raise ValueError(f"shell {self.name}: omit 'floor' or 'ceiling', not {o!r}")
         bm = bmesh.new()
         n = steps if self.radius else 1
         L, Wh, H = self.length, self.width / 2, self.height
@@ -111,6 +150,8 @@ class Segment:
         for i in range(n):
             for quad, mi in (((fi[i], fo[i], fo[i + 1], fi[i + 1]), 0), ((ci[i], ci[i + 1], co[i + 1], co[i]), 2),
                              ((fi[i], fi[i + 1], ci[i + 1], ci[i]), 1), ((fo[i], co[i], co[i + 1], fo[i + 1]), 1)):
+                if (mi == 0 and "floor" in omit) or (mi == 2 and "ceiling" in omit):
+                    continue
                 bm.faces.new(quad).material_index = mi
         if "-" in ends:
             bm.faces.new((fi[0], ci[0], co[0], fo[0])).material_index = 1
@@ -1583,3 +1624,428 @@ def flutter(objs, N, window, start=1, seed=0, radius=(0.4, 1.4), height=(0.6, 2.
             loops.driver(ob, "rotation_euler", ax, N, f"{r0:.4f} + ({w})*{a:.2f}*sin(p*{sp + ax} + {ph_ + ax:.3f})",
                          start)
     return objs
+
+
+# ------------------------------------------------------------------ rooms whose surfaces are floors (Escher)
+def on_surface(room, objs, surface, s, u=0.0, h=0.0, yaw=0.0, turn=0.0, gate=None, N=None, start=1,
+               collection=None, name=None):
+    """A set piece standing on one of the room's surfaces with its own gravity (a flight up a wall, a landing on
+    the ceiling): `objs`, built around the origin with local Z up, become children of a turntable on
+    room.surface_matrix(surface, s, u, h), turned `yaw` about that surface's up. With `turn` (radians) and a
+    driver expression `gate` (loops.window) it stands turned by turn * (1 - gate) and locks into place as the
+    gate opens (periodic in N). On a ring's outer wall (concave: a flat piece's ends sink into it, 3 cm for a
+    1.8 m flight, 2026-12-07) the frame stands off the wall by the sag under the pieces' farthest corner from
+    the pivot, whatever the turn (tt["wk_lift"]). Returns the turntable empty (its parent is the surface frame)."""
+    from . import loops
+    col = collection or bpy.context.collection
+    name = name or f"{room.name}_{surface}_set"
+    lift = 0.0
+    if room.radius and surface == "+y":
+        bpy.context.view_layer.update()                        # children's matrices (a door's leaf)
+        reach = 0.0
+        for o in objs:                                         # corners in the set's own frame (built at the origin)
+            m = o.matrix_basis if o.parent is None else o.matrix_world
+            parts = [o] + [c for c in o.children_recursive if c.type == "MESH"]
+            for q in parts:
+                mq = m if q is o else m @ (o.matrix_world.inverted() @ q.matrix_world)
+                if q.type != "MESH":
+                    continue
+                for c in q.bound_box:
+                    v = mq @ Vector(c)
+                    reach = max(reach, math.hypot(v.x, v.y))
+        lift = reach * reach / (2 * (room.radius + room.width / 2)) + 0.005
+    base = bpy.data.objects.new(f"{name}_frame", None)
+    col.objects.link(base)
+    base.matrix_world = room.surface_matrix(surface, s, u, h + lift)
+    tt = bpy.data.objects.new(name, None)
+    col.objects.link(tt)
+    tt.parent = base
+    tt.rotation_mode = "XYZ"
+    tt.rotation_euler = (0.0, 0.0, yaw)
+    for o in objs:
+        o.parent = tt
+        o.matrix_parent_inverse = Matrix()
+    tt["wk_surface"] = surface
+    tt["wk_lift"] = lift
+    if gate and turn:
+        if N is None:
+            raise ValueError(f"on_surface {name}: a gate needs the loop length N")
+        loops.driver(tt, "rotation_euler", 2, N, f"{yaw:.5f} + {turn:.5f}*(1 - {gate})", start=start)
+    return tt
+
+
+def stair(name, steps=8, rise=0.17, going=0.28, width=1.0, landing=1.0, nosing=0.025, waist=0.16, string=0.05,
+          rails="both", rail_height=0.9, per_tread=2, mat=None, trim=None, rail_mat=None, collection=None):
+    """A real flight with its landing, built at the origin climbing along +X: `steps` risers of `rise` m (the last
+    one up to the landing, `landing` m deep, at steps * rise), treads `going` m deep with a `nosing`, a sloped
+    soffit `waist` m under the pitch, a closed string (`string` m thick) along each side, and on the `rails`
+    sides ("both", "-y", "+y" or "") a balustrade: turned balusters (`per_tread` a tread), newel posts at the
+    foot, the landing and its end, a moulded handrail `rail_height` m over the nosings. Origin at the foot of the
+    first riser on the centre line, local Z up. Materials: mat (the flight's mass), trim (treads, strings,
+    newels), rail_mat (balusters, handrail). ob["wk_stair"] = {top, length, width}."""
+    if steps < 2 or rise <= 0 or going <= 0:
+        raise ValueError(f"stair {name}: at least 2 steps of positive rise and going")
+    if rails not in ("both", "-y", "+y", ""):
+        raise ValueError(f"stair {name}: rails is 'both', '-y', '+y' or '', not {rails!r}")
+    top = steps * rise
+    xl = (steps - 1) * going                                  # the landing's front (the last riser)
+    xe = xl + landing
+    m = rise / going
+    ca = math.cos(math.atan(m))
+    zb = top - waist                                          # the landing's underside
+    off = waist / ca
+    if zb <= 0:
+        raise ValueError(f"stair {name}: a {waist} m waist is deeper than the {top:.2f} m flight")
+    x1 = (zb - rise + off) / m                                # where the soffit meets the landing's underside
+    tail = [(0.0, rise - off)] if rise - off > 0 else [((off - rise) / m, 0.0)]
+    out = [(0.0, 0.0)]
+    for i in range(steps):
+        out += [(i * going, (i + 1) * rise), ((i + 1) * going if i < steps - 1 else xe, (i + 1) * rise)]
+    out += [(xe, zb), (x1, zb)] + tail
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    w2 = width / 2
+    prims.prism_bm(bm, out, -w2, w2, 0)
+    ti = 1 if trim else 0
+    ri = (2 if trim else 1) if rail_mat else ti
+    th = 0.035
+    for i in range(steps - 1):                                # treads, proud of the mass, with their nosing
+        z = (i + 1) * rise
+        prims.prism_bm(bm, [(i * going - nosing, z - th + 0.012), ((i + 1) * going, z - th + 0.012),
+                            ((i + 1) * going, z + 0.012), (i * going - nosing, z + 0.012)], -w2, w2, ti)
+    prims.prism_bm(bm, [(xl - nosing, top - th + 0.012), (xe, top - th + 0.012), (xe, top + 0.012),
+                        (xl - nosing, top + 0.012)], -w2, w2, ti)
+    c = 0.08                                                  # the string stands this far over the nosings
+
+    def z_string(x):
+        return (rise + x * m if x < xl else top) + c
+
+    def z_rail(x):
+        return (rise + x * m if x < xl else top) + rail_height
+
+    sides = {"both": (-1, 1), "-y": (-1,), "+y": (1,), "": ()}[rails]
+    for sg in (-1, 1):
+        y0, y1 = sorted((sg * w2, sg * (w2 + string)))
+        prims.prism_bm(bm, [(0.0, 0.0), (0.0, z_string(0.0)), (xl, top + c), (xe, top + c), (xe, zb), (x1, zb)]
+                       + tail, y0, y1, ti)
+    for sg in sides:
+        y = sg * (w2 + string / 2)
+        xs = [i * going + going * (k + 0.5) / per_tread for i in range(steps - 1) for k in range(per_tread)]
+        n_l = max(1, int((landing - 0.2) / (going / per_tread)))
+        xs += [xl + 0.1 + (landing - 0.2) * (k + 0.5) / n_l for k in range(n_l)]
+        length = rail_height - c - 0.05
+        kz = length / BALUSTER[-1][1]
+        for x in xs:
+            if abs(x - xl) < 0.06:
+                continue
+            _lathe_into(bm, [(r, zz * kz) for r, zz in BALUSTER], Matrix.Translation((x, y, z_string(x))), mi=ri)
+        for x in (0.07, xl, xe - 0.07):                       # newels: the foot, the landing, its end
+            z0 = z_string(x) if x != xl else top + c
+            kp = (rail_height - c + 0.14) / POST[-1][1]
+            _lathe_into(bm, [(r * 0.6, zz * kp) for r, zz in POST], Matrix.Translation((x, y, z0)), segments=16,
+                        mi=ti)
+        rail = [Vector((0.07, y, z_rail(0.07))), Vector((xl, y, top + rail_height)),
+                Vector((xe - 0.07, y, top + rail_height))]
+        prims.sweep_bm(bm, prims.section("rail", 1.2), rail, mat_index=ri)
+    ob = _obj(name, bm, [x for x in (mat, trim, rail_mat) if x], collection)
+    ob["wk_stair"] = {"top": top, "length": xe, "width": width + 2 * string}
+    return ob
+
+
+def doorway(name, width=0.9, height=2.1, jamb=0.1, depth=0.14, casing=0.09, open_deg=65.0, mat=None,
+            leaf_mat=None, metal=None, collection=None):
+    """A free-standing door (in an Escher room it opens onto the same room): a frame (two jambs and a head,
+    `jamb` m thick, `depth` m deep, a bevelled casing round both faces) on the floor, its opening `width` x
+    `height` centred on the origin along X, and a panelled leaf (four raised panels a face, a knob each side)
+    hung on the -X jamb, open by `open_deg` toward -Y. Returns (frame, leaf): the leaf's origin is its hinge
+    (turn rotation_euler.z), parented to the frame. Materials: mat (frame), leaf_mat, metal (knobs)."""
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    w2, d2 = width / 2, depth / 2
+    for sx in (-1, 1):
+        _box(bm, jamb, depth, height + jamb, (sx * (w2 + jamb / 2), 0.0, (height + jamb) / 2), bevel=0.004)
+    _box(bm, width + 2 * jamb, depth, jamb, (0.0, 0.0, height + jamb / 2), bevel=0.004)
+    ct = 0.022
+    for sy in (-1, 1):                                       # the casing (architrave) round each face
+        y = sy * (d2 + ct / 2)
+        for sx in (-1, 1):
+            _box(bm, casing, ct, height + casing, (sx * (w2 + casing / 2 - 0.01), y, (height + casing) / 2),
+                 bevel=0.006)
+        _box(bm, width + 2 * casing - 0.02, ct, casing, (0.0, y, height + casing / 2 - 0.01), bevel=0.006)
+    frame = _obj(name, bm, [mat] if mat else [], collection)
+    lw, lh, lt = width - 0.008, height - 0.012, 0.042
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    _box(bm, lw, lt, lh, (lw / 2, 0.0, lh / 2 + 0.006), bevel=0.003)
+    mx, mz = 0.12, 0.14
+    pw = (lw - 3 * mx) / 2
+    ph_lo, ph_hi = 0.95 * (lh - 3 * mz) * 0.42, 0.95 * (lh - 3 * mz) * 0.58
+    for sy in (-1, 1):
+        for col_ in (0, 1):
+            x = mx + pw / 2 + col_ * (pw + mx)
+            for z0, hh in ((mz, ph_lo), (2 * mz + ph_lo, ph_hi)):
+                _box(bm, pw, 0.012, hh, (x, sy * (lt / 2 + 0.004), z0 + hh / 2 + 0.006), bevel=0.005)
+    ki = 1 if metal else 0
+    for sy in (-1, 1):
+        tmp_m = Matrix.Translation((lw - 0.07, sy * (lt / 2 + 0.006), 1.0)) @ Matrix.Rotation(
+            -sy * math.pi / 2, 4, "X")
+        _lathe_into(bm, [(0.018, 0.0), (0.012, 0.02), (0.01, 0.04), (0.028, 0.055), (0.03, 0.07), (0.0, 0.075)],
+                    tmp_m, segments=16, mi=ki)
+    leaf = _obj(f"{name}_leaf", bm, [m for m in (leaf_mat or mat, metal) if m], collection)
+    leaf.parent = frame
+    leaf.location = (-w2 + 0.004, 0.0, 0.0)
+    leaf.rotation_euler = (0.0, 0.0, -math.radians(open_deg))
+    return frame, leaf
+
+
+# ------------------------------------------------------------------ slots in a floor, and what slides out of them
+def _hexa(bm, pts, mi):
+    """A box from 8 corners: (a0, a1, a2, a3) one end ring, (b0..b3) the other, same winding."""
+    vs = [bm.verts.new(p) for p in pts]
+    a, b = vs[:4], vs[4:]
+    fs = [bm.faces.new(a), bm.faces.new(list(reversed(b)))]
+    for i in range(4):
+        fs.append(bm.faces.new((a[i], b[i], b[(i + 1) % 4], a[(i + 1) % 4])))
+    bmesh.ops.recalc_face_normals(bm, faces=fs)
+    for f in fs:
+        f.material_index = mi
+    return fs
+
+
+def slotted_deck(room, holes, surface="floor", pit=0.45, kerb=0.035, max_cell=0.6, mat=None, kerb_mat=None,
+                 pit_mat=None, glow_mat=None, light=None, collection=None, name=None):
+    """A floor (or a ceiling) with rectangular slots: holes [(s, y, ls, ly)] (centre, size along and across), each
+    lined `pit` m deep behind the surface (pit_mat) over a bottom (glow_mat: e.g. a warm emission, a furnace
+    under the slots), with a metal kerb `kerb` m wide round its rim, 6 mm proud (kerb_mat). The deck is cut on
+    a grid through every slot's edges, its cells at most `max_cell` m along a ring so it follows the curve. Use
+    it with room.shell(omit=(surface,)). light: {"energy", "temperature", "depth", "gate", "rest", "N", "start"}: a
+    point light in each pit, `depth` m behind the surface (unseen by the camera), leaking out round what fills the
+    slot (a glow surface alone, held under its washing-out strength, lights little), its power rest..1 with the
+    driver expression `gate`. Returns the object (slots: mat, kerb, pit, glow; ob["wk_slot_lights"])."""
+    if surface not in ("floor", "ceiling"):
+        raise ValueError(f"slotted_deck: surface is 'floor' or 'ceiling', not {surface!r}")
+    H, L, Wh = room.height, room.length, room.width / 2
+    sg = 1.0 if surface == "floor" else -1.0                 # the room side of the surface
+
+    def P(s, y, d):                                          # d: behind the surface (into the pit)
+        return room.frame(s, y, -d if sg > 0 else H + d)[0]
+    for s, y, ls, ly in holes:
+        if abs(y) + ly / 2 + kerb > Wh or abs(s) + ls / 2 + kerb > L / 2:
+            raise ValueError(f"slotted_deck: the slot at ({s}, {y}) runs past the room")
+    rects = [(s - ls / 2, s + ls / 2, y - ly / 2, y + ly / 2) for s, y, ls, ly in holes]
+    sc = sorted({-L / 2, L / 2} | {r[0] for r in rects} | {r[1] for r in rects})
+    cuts = []
+    for a, b in zip(sc[:-1], sc[1:]):
+        n = max(1, math.ceil((b - a) / max_cell)) if room.radius else 1
+        cuts += [a + (b - a) * i / n for i in range(n)]
+    cuts.append(sc[-1])
+    yc = sorted({-Wh, Wh} | {r[2] for r in rects} | {r[3] for r in rects})
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    grid = [[bm.verts.new(P(s, y, 0.0)) for y in yc] for s in cuts]
+    deck = []
+    for i in range(len(cuts) - 1):
+        for j in range(len(yc) - 1):
+            cs, cy = (cuts[i] + cuts[i + 1]) / 2, (yc[j] + yc[j + 1]) / 2
+            if any(r[0] < cs < r[1] and r[2] < cy < r[3] for r in rects):
+                continue
+            f = bm.faces.new((grid[i][j], grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]))
+            f.normal_update()
+            if f.normal.z * sg < 0:
+                f.normal_flip()
+            deck.append(f)
+    prims.box_uv(bm, deck)
+    bmesh.ops.delete(bm, geom=[v for row in grid for v in row if not v.link_faces], context="VERTS")
+    km, pm, gm = 1, 2, 3
+    for s0, s1, y0, y1 in rects:
+        k = kerb
+        for a, b, c_, d_ in ((s0 - k, s1 + k, y0 - k, y0), (s0 - k, s1 + k, y1, y1 + k),
+                             (s0 - k, s0, y0, y1), (s1, s1 + k, y0, y1)):
+            ring = [(a, c_), (b, c_), (b, d_), (a, d_)]
+            _hexa(bm, [P(u, v, 0.0005) for u, v in ring] + [P(u, v, -0.006) for u, v in ring], km)
+        corners = [(s0, y0), (s1, y0), (s1, y1), (s0, y1)]
+        for q in range(4):                                   # the liner, facing into the slot
+            (ua, va), (ub, vb) = corners[q], corners[(q + 1) % 4]
+            f = bm.faces.new((bm.verts.new(P(ua, va, 0.0)), bm.verts.new(P(ub, vb, 0.0)),
+                              bm.verts.new(P(ub, vb, pit)), bm.verts.new(P(ua, va, pit))))
+            f.material_index = pm
+            f.normal_update()
+            mid = P((s0 + s1) / 2, (y0 + y1) / 2, pit / 2)
+            if f.normal.dot(mid - f.calc_center_median()) < 0:
+                f.normal_flip()
+        f = bm.faces.new([bm.verts.new(P(u, v, pit)) for u, v in corners])
+        f.material_index = gm
+        f.normal_update()
+        if f.normal.z * sg < 0:
+            f.normal_flip()
+    mats = [mat, kerb_mat or mat, pit_mat or mat, glow_mat or pit_mat or mat]
+    ob = _obj(name or f"{room.name}_{surface}_deck", bm, [m for m in mats if m] if all(mats) else
+              [m for m in mats if m][:1], collection)
+    ob["wk_enclosure"] = True
+    ob["wk_slots"] = [list(map(float, h)) for h in holes]
+    if light:
+        from . import loops
+        unknown = set(light) - {"energy", "temperature", "depth", "gate", "rest", "N", "start", "radius"}
+        if unknown:
+            raise ValueError(f"slotted_deck {ob.name}: unknown light keys {sorted(unknown)}")
+        e, depth = float(light.get("energy", 20.0)), float(light.get("depth", min(0.15, pit / 2)))
+        if not 0 < depth < pit:
+            raise ValueError(f"slotted_deck {ob.name}: a slot light {depth} m deep is outside its {pit} m pit")
+        gate, rest = light.get("gate"), float(light.get("rest", 0.3))
+        if gate and light.get("N") is None:
+            raise ValueError(f"slotted_deck {ob.name}: a gated slot light needs the loop length N")
+        n = 0
+        for s, y, ls, ly in holes:
+            ld = bpy.data.lights.new(f"{ob.name}_slot{n}", "POINT")
+            ld.energy, ld.color = e, kelvin(light.get("temperature", 1900.0))
+            ld.shadow_soft_size = float(light.get("radius", min(ls, ly) / 4))
+            lo = bpy.data.objects.new(ld.name, ld)
+            (collection or bpy.context.collection).objects.link(lo)
+            lo.location = P(s, y, depth)
+            lo.visible_camera = False
+            lo.parent = ob
+            if gate:
+                loops.driver(ld, "energy", None, light["N"], f"{e:.3f}*({rest:.4f} + {1 - rest:.4f}*{gate})",
+                             start=light.get("start", 1))
+            n += 1
+        ob["wk_slot_lights"] = n
+    return ob
+
+
+def piston_field(room, spots, unit, N, length, travel=(0.3, 2.4), laps=4, wavelength=7.0, gate=None, rest=0.35,
+                 start=1, collection=None, name="pistons"):
+    """Columns (any `unit`: its foot at its origin, `length` m long up its local Z) sliding out of slots in the
+    floor and the ceiling in a travelling wave, a breathing machine: spots [(s, y, surface, phase)] (surface
+    "floor" or "ceiling": hanging). Each shows travel[0] + (travel[1] - travel[0]) * a * (0.5 + 0.5 sin(2 pi
+    (s / wavelength - laps t) + phase)) m out of its surface, t = (frame - start) / N: `laps` whole waves a loop
+    (periodic), a = rest..1 with the driver expression `gate` (the room's peak). The rest of it is behind the
+    surface, in a slotted_deck's pit. Geometry Nodes on a point cloud, one instanced unit (hidden). Returns the
+    holder; holder["wk_pistons"] keeps the parameters."""
+    from . import loops
+    if travel[1] > length:
+        raise ValueError(f"piston_field {name}: travel {travel[1]} m is longer than the {length} m unit")
+    pts, at_s, flip, yaw, phase = [], [], [], [], []
+    for s, y, surface, ph in spots:
+        if surface not in ("floor", "ceiling"):
+            raise ValueError(f"piston_field {name}: a spot's surface is 'floor' or 'ceiling', not {surface!r}")
+        p, yw = room.frame(s, y, 0.0 if surface == "floor" else room.height)
+        pts.append(tuple(p))
+        at_s.append(float(s))
+        flip.append(0.0 if surface == "floor" else 1.0)
+        yaw.append(float(yw))
+        phase.append(float(ph))
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(len(pts))
+    me.vertices.foreach_set("co", [c for p in pts for c in p])
+    for an, vals in (("wk_s", at_s), ("wk_flip", flip), ("wk_yaw", yaw), ("wk_phase", phase)):
+        me.attributes.new(an, "FLOAT", "POINT").data.foreach_set("value", vals)
+    me.update()
+    holder = bpy.data.objects.new(name, me)
+    (collection or bpy.context.collection).objects.link(holder)
+    unit.hide_render = unit.hide_viewport = True
+    ng = bpy.data.node_groups.new(f"{name}_tide", "GeometryNodeTree")
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    n_, l_ = ng.nodes, ng.links
+    gi, go = n_.new("NodeGroupInput"), n_.new("NodeGroupOutput")
+
+    def op(kind, a, b=None):
+        m = n_.new("ShaderNodeMath")
+        m.operation = kind
+        for i, v in enumerate((a, b)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                m.inputs[i].default_value = v
+            else:
+                l_.new(v, m.inputs[i])
+        return m.outputs[0]
+
+    def attr(nm):
+        a = n_.new("GeometryNodeInputNamedAttribute")
+        a.data_type = "FLOAT"
+        a.inputs["Name"].default_value = nm
+        return a.outputs["Attribute"]
+
+    st = n_.new("GeometryNodeInputSceneTime")
+    t = op("DIVIDE", op("SUBTRACT", st.outputs["Frame"], float(start)), float(N))
+    arg = op("ADD", op("MULTIPLY", op("SUBTRACT", op("DIVIDE", attr("wk_s"), float(wavelength)),
+                                      op("MULTIPLY", t, float(laps))), 2 * math.pi), attr("wk_phase"))
+    wave = op("ADD", op("MULTIPLY", op("SINE", arg), 0.5), 0.5)
+    amp = n_.new("ShaderNodeValue")
+    amp.name = amp.label = "wk_piston_amp"
+    amp.outputs[0].default_value = 1.0
+    if gate:
+        loops.driver(amp.outputs[0], "default_value", None, N, f"({rest:.4f} + {1 - rest:.4f}*{gate})", start=start)
+    shown = op("ADD", op("MULTIPLY", op("MULTIPLY", wave, amp.outputs[0]), float(travel[1] - travel[0])),
+               float(travel[0]))
+    dz = op("MULTIPLY", op("SUBTRACT", shown, float(length)), op("SUBTRACT", 1.0, op("MULTIPLY", attr("wk_flip"), 2.0)))
+    off = n_.new("ShaderNodeCombineXYZ")
+    l_.new(dz, off.inputs["Z"])
+    sp = n_.new("GeometryNodeSetPosition")
+    l_.new(gi.outputs[0], sp.inputs["Geometry"])
+    l_.new(off.outputs[0], sp.inputs["Offset"])
+    rot = n_.new("ShaderNodeCombineXYZ")
+    l_.new(op("MULTIPLY", attr("wk_flip"), math.pi), rot.inputs["X"])
+    l_.new(attr("wk_yaw"), rot.inputs["Z"])
+    e2r = n_.new("FunctionNodeEulerToRotation")
+    l_.new(rot.outputs[0], e2r.inputs[0])
+    oi = n_.new("GeometryNodeObjectInfo")
+    oi.inputs["Object"].default_value = unit
+    oi.inputs["As Instance"].default_value = True
+    oi.transform_space = "ORIGINAL"
+    iop = n_.new("GeometryNodeInstanceOnPoints")
+    l_.new(sp.outputs[0], iop.inputs["Points"])
+    l_.new(oi.outputs["Geometry"], iop.inputs["Instance"])
+    l_.new(e2r.outputs[0], iop.inputs["Rotation"])
+    l_.new(iop.outputs[0], go.inputs[0])
+    holder.modifiers.new("tide", "NODES").node_group = ng
+    holder["wk_pistons"] = {"length": float(length), "travel": list(map(float, travel)), "laps": int(laps),
+                            "wavelength": float(wavelength), "rest": float(rest)}
+    holder["wk_enclosure"] = True                            # the camera passes between them
+    return holder
+
+
+def clock_hands(clock, N, turns=None, start=1):
+    """Run a scanned clock's hands (polyhaven.place(..., merge=False): one child per part, each on its own pivot):
+    `turns` {name fragment: whole clockwise turns per loop of N frames, seen from the front: the side the hands
+    are on} (negative: backwards; default an hour hand once
+    back, the minute hand 12 times, the second hand 36), about the axis across the clock's face (its thinnest
+    measured axis). A hand whose pivot is off the face's centre, or that is already turned, raises (it would
+    orbit). Returns {part: hand}."""
+    from . import loops
+    turns = turns or {"hour": -1, "minute": -12, "second": -36}
+    for frag, t in turns.items():
+        if int(t) != t:
+            raise ValueError(f"clock_hands {clock.name}: {frag} turns {t}: a whole number per loop (periodic)")
+    kids = [c for c in clock.children if c.type == "MESH"]
+    body = [c for c in kids if not any(f in c.get("wk_part", c.name) for f in turns)]
+    if not body:
+        raise ValueError(f"clock_hands {clock.name}: no clock body among its parts")
+    cs = [Vector(c) for b in body for c in (b.matrix_basis @ Vector(x) for x in b.bound_box)]
+    lo = Vector([min(c[i] for c in cs) for i in range(3)])
+    hi = Vector([max(c[i] for c in cs) for i in range(3)])
+    size = hi - lo
+    axis = min(range(3), key=lambda i: size[i])
+    mid = (lo + hi) / 2
+    out = {}
+    for c in kids:
+        part = c.get("wk_part", c.name)
+        frag = next((f for f in turns if f in part), None)
+        if frag is None:
+            continue
+        off = [abs(c.location[i] - mid[i]) for i in range(3) if i != axis]
+        if max(off) > 0.1 * max(size):
+            raise ValueError(f"clock_hands {clock.name}: {part}'s pivot is {max(off):.3f} m off the face's centre")
+        if any(abs(a) > 1e-3 for i, a in enumerate(c.rotation_euler) if i != axis):
+            raise ValueError(f"clock_hands {clock.name}: {part} is already turned off the face's axis")
+        r0 = c.rotation_euler[axis]
+        front = sum((c.matrix_basis @ Vector(x))[axis] for x in c.bound_box) / 8 - mid[axis]
+        sg = 1.0 if front >= 0 else -1.0                        # the hands lie in front of the face
+        # clockwise seen from the front is a negative turn about the front's direction
+        loops.driver(c, "rotation_euler", axis, N, f"{r0:.5f} - {sg * int(turns[frag]):.1f}*p", start=start)
+        out[part] = c
+    missing = [f for f in turns if not any(f in p for p in out)]
+    if missing:
+        raise ValueError(f"clock_hands {clock.name}: no hand for {missing}")
+    return out

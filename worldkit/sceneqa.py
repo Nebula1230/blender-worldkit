@@ -165,6 +165,9 @@ def _is_default_grey(m):
     b = next((n for n in m.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
     if b is None or b.inputs["Base Color"].is_linked:
         return False
+    tw = b.inputs.get("Transmission Weight")
+    if tw is not None and (tw.is_linked or tw.default_value > 0.5):
+        return False                                  # clear glass is white on purpose (a scan's lamp glass)
     c = tuple(b.inputs["Base Color"].default_value)[:3]
     return all(abs(x - 0.8) < 0.02 for x in c) or all(x > 0.95 for x in c)
 

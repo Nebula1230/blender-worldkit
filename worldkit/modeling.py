@@ -741,15 +741,32 @@ def _volume_only(mat):
 def review_void(col, rows=9, cols=16, far=200.0):
     """{camera: {"void": share of its view that looks into nothing, "stand_in": share that sees only a stand-in
     (wk_stand_in, e.g. interiors.vista)}} for a set's review cameras (wk_review_cam): rays through a grid of the
-    frame against everything in the scene but volumes (haze is no surface). A view into the void renders the world
-    colour (the loop-room library's exit view: a flat grey frame through a doorway whose next room was not built,
-    2026-12-06); a view of mostly stand-in reviews nothing of the set (the same camera, 1 m from the doorway)."""
+    frame against the set alone (`col`; the other top-level collections are disabled meanwhile, as the sheet renders
+    it: another asset built into the same file, the previous zone's stand-in for its next room, stands exactly where
+    this set is and failed the escher room's review cameras at 83% stand-in, 2026-12-07; skipping its hits let the
+    rays slip past the set's own walls, coplanar with it, into the void) and through volumes (haze is no surface).
+    A view into the void renders the world colour (the loop-room library's exit view: a flat grey frame through a
+    doorway whose next room was not built, 2026-12-06); a view of mostly stand-in reviews nothing of the set (the
+    same camera, 1 m from the doorway)."""
     import bpy
-    from mathutils import Vector
     sc = bpy.context.scene
     cams = [o for o in col.all_objects if o.type == "CAMERA" and o.get("wk_review_cam")]
     if not cams:
         return {}
+    others = [c for c in sc.collection.children if c is not col and not c.hide_viewport]
+    for c in others:
+        c.hide_viewport = True
+    try:
+        return _review_void(sc, cams, rows, cols, far)
+    finally:
+        for c in others:
+            c.hide_viewport = False
+        bpy.context.view_layer.update()
+
+
+def _review_void(sc, cams, rows, cols, far):
+    import bpy
+    from mathutils import Vector
     bpy.context.view_layer.update()
     dg = bpy.context.evaluated_depsgraph_get()
     out = {}

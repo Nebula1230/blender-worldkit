@@ -244,6 +244,12 @@ def main(argv=None):
         return rest[rest.index(name) + 1] if name in rest and rest.index(name) + 1 < len(rest) else None
     only = opt("--only")
     extra = ["--only", only] if only else []
+    if "--only" in rest:                                        # names after --only are one comma-separated word
+        after = rest[rest.index("--only") + 2:]
+        stray = [x for x in after if not x.startswith("--") and x not in (opt("--jobs"), opt("--job"), opt("--note"))]
+        if stray:
+            sys.exit(f"{cmd}: {' '.join(stray)} after --only {only}: give the names comma-separated "
+                     f"(--only {','.join([only] + stray)})")
     if cmd == "check":
         return cmd_check(rest[0])
     if cmd == "build":

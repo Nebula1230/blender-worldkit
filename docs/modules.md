@@ -285,11 +285,16 @@ prims.lathe(name, [(r, z), ...], mat=wood)                       # turned: balus
 prims.arch_portal(name, opening_w, opening_h, wall_w, wall_h, depth, mat=stone, trim=marble)
 prims.pedestal(name, 0.5, 0.5, 1.1, mat=dark, trim=marble, plaque=brass)   # a gallery pedestal (ob["wk_top"])
 prims.fill_holes(bm, edges=None)                                 # (bmesh.ops.holes_fill fills nothing in 4.5)
+prims.column(name, 3.0, 0.22, mat=stone, flutes=20, base=True, capital=True)   # Attic base, fluted, Doric cap
+prims.prism_bm(bm, [(x, z), ...], y0, y1)                        # a concave outline extruded (a flight's side)
 ```
 `sweep` mitres corners (the section stretched across the turn), keeps arrises sharp and curves smooth, and unwraps
 UVs in metres; `up=None` carries the frame along the path (vault ribs that turn vertical). Sections: `PROFILES`
 (cornice, architrave, rail, rib, plinth, beam). `arch_portal`: a wall pierced by a round arch, its archivolt moulded
 on both faces, keystone, imposts and plinths; local x across, y through the wall, origin at the opening's foot.
+`column`: a shaft with entasis (`entasis`, 0.1 narrower at the top) and concave flutes that die out at both ends
+(`flute_depth` 0: smooth), an Attic base (square plinth, torus, scotia, torus) and a Doric capital (astragal,
+echinus, square abacus 2.75 top radii wide); `base=False` for a shaft rising out of a slot; ob["wk_column"].
 
 ## interiors: rooms dressed like real places
 
@@ -389,6 +394,40 @@ with `spill`. sceneqa `moving_at_lens` flags a small moving mesh (debris, a lift
 0.3 m of the lens on a sampled frame; its ground set (`ground_objects`) leaves out render-hidden helpers.
 `polyhaven.maps` reads a map under any of `MAP_KEYS` (church_bricks_02 has its colour only as `diff_png`) and raises
 when a set has no colour map.
+
+### Rooms with many gravities, rooms that breathe (interiors)
+
+```python
+room.shell((floor, wall, ceiling), omit=("floor",))                     # a slotted deck stands in for the floor
+m = room.surface_matrix("-y", s, u=2.5, h=0.0)                          # a wall as a floor: local Z its up
+room.place_on(ob, "ceiling", s, u=-0.9, yaw=math.pi)
+tt = I.on_surface(room, objs, "+y", s, 3.0, yaw=math.pi / 2, turn=0.8, gate=loops.window(c, w), N=N)   # locks in
+st = I.stair("flight", steps=7, rise=0.17, going=0.28, width=0.9, landing=0.9, rails="both", mat=stone,
+             trim=marble, rail_mat=oak)                                 # st["wk_stair"] = {top, length, width}
+frame, leaf = I.doorway("door", width=0.8, height=2.0, mat=stone, leaf_mat=paint, metal=brass)   # open 65 deg
+I.clock_hands(clock, N, turns={"hour": -1, "minute": -12, "second": -36})   # a scan's hands, run backwards
+deck = I.slotted_deck(room, [(s, y, 0.5, 0.5), ...], pit=0.5, mat=concrete, kerb_mat=steel, pit_mat=iron,
+                      glow_mat=furnace, light={"energy": 22, "temperature": 1800, "gate": g, "N": N})
+I.piston_field(room, [(s, y, "floor" | "ceiling", phase), ...], unit, N, 3.0, travel=(0.3, 2.35), laps=-8,
+               wavelength=6.0, gate=g, rest=0.35)                       # columns sliding out of the slots
+```
+`surface_matrix` gives a point on the floor, the ceiling or a wall taken as a floor: local Z along its normal into
+the room, local X along +s (u is y on the floor and ceiling, z on a wall). `on_surface` parents a set piece built at
+the origin (local Z up) to a turntable on that frame; with `turn` and a `gate` it stands turned by turn * (1 - gate)
+and locks as the gate opens (periodic). On a ring's outer wall (concave) it stands off the wall by the sag under
+the pieces' farthest corner from the pivot (`wk_lift`): a flat 1.8 m flight sank 3 cm into it. `stair`: a closed
+mass (steps, landing, sloped soffit `waist` under the pitch), proud treads with a nosing, a closed string each
+side, balusters (`per_tread`), newels at the foot, the landing and its end, a moulded handrail `rail_height` over the
+nosings. `doorway`: a free-standing frame with a casing on both faces and a panelled leaf (four raised panels a
+face, knobs) whose origin is its hinge. `clock_hands` turns each hand a whole number of turns per loop about the
+axis across the face (its thinnest axis), clockwise seen from the side the hands are on; negative runs it
+backwards; a hand pivoted off the face's centre raises. `slotted_deck` cuts a floor or ceiling on a grid through
+the slots' edges (cells at most `max_cell` m along a ring), lines each slot `pit` m deep over a glowing bottom and
+rims it with a 6 mm proud kerb; `light` puts a point light in each pit (unseen by the camera), gated, leaking out
+round what fills the slot (a glow surface held under its washing-out strength lights little). `piston_field`
+instances a unit (its foot at its origin, `length` up its Z) on each slot, sliding out of its surface by
+travel[0] + (travel[1] - travel[0]) * a * (0.5 + 0.5 sin(2 pi (s / wavelength - laps t) + phase)), `laps` whole
+waves a loop (negative: toward -s, against the camera), a = rest..1 with `gate`; ceiling units hang flipped.
 
 ## neon: glowing tubes, halo rings, chasing pulses
 

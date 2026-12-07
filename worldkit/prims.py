@@ -14,6 +14,8 @@ included) in microseconds and link the object to `collection` (default: the acti
     prims.arch_portal("door", 2.4, 3.6, 4.4, 5.5, 0.5, mat=stone, trim=marble)   # moulded arch, keystone
     prims.lathe("baluster", [(0.04, 0), (0.04, 0.06), (0.02, 0.2), (0.045, 0.45), (0.02, 0.8), (0.04, 0.85)])
     prims.pedestal("plinth", 0.5, 0.5, 1.1, mat=marble, trim=dark_marble, plaque=brass)   # a gallery pedestal
+    prims.column("col", 3.0, 0.22, mat=stone, flutes=20, base=True, capital=True)   # Attic base, Doric capital
+    prims.prism_bm(bm, [(x, z), ...], y0, y1)                 # a concave outline extruded (a flight's side)
 
 tests/test_prims.py forbids bpy.ops.mesh.primitive_* in the engine (worldkit/, examples excepted).
 """
@@ -433,4 +435,114 @@ def _block(bm, quad_xz, half_depth, mat_index):
     for f in fs:
         f.material_index = mat_index
     box_uv(bm, fs)
+    return fs
+
+
+# ------------------------------------------------------------------ a classical column
+def column_bm(bm, height, radius, flutes=20, flute_depth=None, base=True, capital=True, entasis=0.1, rings=14,
+              per_flute=6, mat_index=0):
+    """Add to `bm` a column on Z from 0 to `height`: an Attic base (square plinth, torus, scotia, torus; base=False:
+    none, a shaft rising out of a slot), a shaft tapering to (1 - entasis) of `radius` at its top with `flutes`
+    concave flutes (flute_depth, default radius/12; 0: smooth) that die out at both ends, and a Doric capital
+    (astragal, echinus, square abacus; capital=False: none). The base and capital take 0.11 and 0.13 of the
+    height at most (2.2 and 1.7 radii). Returns the new faces."""
+    import math
+    r0 = radius
+    d = r0 / 12.0 if flute_depth is None else flute_depth
+    hb = min(0.11 * height, 2.2 * r0 * 0.5) if base else 0.0
+    hc = min(0.13 * height, 1.7 * r0 * 0.6) if capital else 0.0
+    z0, z1 = hb, height - hc
+    if z1 - z0 <= 0.05:
+        raise ValueError(f"column: {height} m leaves no shaft under a {hc:.2f} m capital and a {hb:.2f} m base")
+    before = set(bm.faces)
+    uv = bm.loops.layers.uv.active or bm.loops.layers.uv.new("UVMap")
+    nseg = max(12, flutes * per_flute) if d > 0 else 32
+    fade = min(0.08, (z1 - z0) / 6)
+
+    def rad(z):
+        t = (z - z0) / (z1 - z0)
+        return r0 * (1.0 - entasis * t ** 1.5)
+
+    grid = []
+    zs = [z0 + (z1 - z0) * j / rings for j in range(rings + 1)]
+    zs = sorted(set(zs + [z0 + fade, z1 - fade]))
+    for z in zs:
+        f_end = min(1.0, (z - z0) / fade, (z1 - z) / fade) if fade > 0 else 1.0
+        row = []
+        for i in range(nseg):
+            a = 2 * math.pi * i / nseg
+            r = rad(z)
+            if d > 0:
+                c = (a * flutes / (2 * math.pi)) % 1.0
+                if c < 0.82:
+                    r -= d * f_end * math.sin(math.pi * c / 0.82)
+            row.append(bm.verts.new((r * math.cos(a), r * math.sin(a), z)))
+        grid.append(row)
+    circ = 2 * math.pi * r0
+    for j in range(len(zs) - 1):
+        for i in range(nseg):
+            i2 = (i + 1) % nseg
+            f = bm.faces.new((grid[j][i], grid[j][i2], grid[j + 1][i2], grid[j + 1][i]))
+            f.smooth = True
+            for lp, (uu, vv) in zip(f.loops, ((i / nseg, zs[j]), ((i + 1) / nseg, zs[j]), ((i + 1) / nseg, zs[j + 1]),
+                                             (i / nseg, zs[j + 1]))):
+                lp[uv].uv = (uu * circ, vv)
+    for row in (grid[0], grid[-1]):                         # caps (hidden under the base and capital)
+        f = bm.faces.new(row if row is grid[-1] else list(reversed(row)))
+        box_uv(bm, [f])
+    rb = rad(z0) + 0.0
+    if base:
+        _slab(bm, 2.3 * rb, 2.3 * rb, 0.0, 0.3 * hb, 0.006, mat_index)
+        prof = [(1.08 * rb, 0.3 * hb), (1.12 * rb, 0.42 * hb), (1.08 * rb, 0.55 * hb), (0.98 * rb, 0.62 * hb),
+                (0.96 * rb, 0.72 * hb), (1.02 * rb, 0.8 * hb), (1.03 * rb, 0.88 * hb), (0.99 * rb, 0.96 * hb),
+                (0.97 * rb, hb + 0.002)]
+        _append_lathe(bm, prof, nseg // 2 if nseg > 24 else 24)
+    if capital:
+        rt = rad(z1)
+        prof = [(0.97 * rt, z1 - 0.002), (1.04 * rt, z1 + 0.08 * hc), (0.98 * rt, z1 + 0.16 * hc),
+                (1.0 * rt, z1 + 0.2 * hc), (1.12 * rt, z1 + 0.32 * hc), (1.3 * rt, z1 + 0.48 * hc),
+                (1.36 * rt, z1 + 0.6 * hc), (1.36 * rt, z1 + 0.66 * hc)]
+        _append_lathe(bm, prof, nseg // 2 if nseg > 24 else 24)
+        _slab(bm, 2.75 * rt, 2.75 * rt, z1 + 0.66 * hc, height, 0.006, mat_index)
+    faces = [f for f in bm.faces if f not in before]
+    for f in faces:
+        f.material_index = mat_index
+    bmesh.ops.recalc_face_normals(bm, faces=faces)
+    return faces
+
+
+def _append_lathe(bm, profile, segments):
+    """A lathed piece appended to bm through its own bmesh (lathe_bm welds axis points, which renumbers verts)."""
+    tmp = bmesh.new()
+    lathe_bm(tmp, profile, segments)
+    me = bpy.data.meshes.new("_lathe_tmp")
+    tmp.to_mesh(me)
+    tmp.free()
+    bm.from_mesh(me)
+    bpy.data.meshes.remove(me)
+
+
+def column(name, height, radius, mat=None, collection=None, location=None, **kw):
+    """A classical column (column_bm: Attic base, fluted shaft with entasis, Doric capital) as a new object, its
+    origin at the foot on the axis. ob["wk_column"] = (height, radius)."""
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    column_bm(bm, height, radius, **kw)
+    ob = _finish(name, bm, mat, collection, location)
+    ob["wk_column"] = [float(height), float(radius)]
+    return ob
+
+
+def prism_bm(bm, outline_xz, y0, y1, mat_index=0):
+    """A solid from a closed outline [(x, z)] in the xz plane (any simple polygon, concave allowed: a flight's
+    side, a string), extruded through y0..y1. Returns the new faces."""
+    h = (y1 - y0) / 2
+    pts = list(outline_xz)
+    area = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:] + pts[:1]))
+    if area < 0:
+        pts.reverse()
+    fs = _block(bm, pts, h, mat_index)
+    shift = (y0 + y1) / 2
+    if shift:
+        bmesh.ops.translate(bm, vec=(0.0, shift, 0.0), verts=list({v for f in fs for v in f.verts}))
     return fs

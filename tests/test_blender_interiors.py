@@ -275,11 +275,21 @@ def test_review_void_and_vista(tmp_path):
         p, _ = room.frame(0.0, 0.0, 1.6); q, _ = room.frame(3.0, 0.0, 1.6)   # from the middle: the set, a doorway
         cam.location = p; cam.rotation_euler = (q - p).to_track_quat("-Z", "Y").to_euler()
         mid = modeling.review_void(col)["cam"]
-        RESULT = {"before": before, "after": after, "mid": mid, "tags": [bool(o.get("wk_stand_in")) for o in objs]}
+        other = bpy.data.collections.new("other_asset"); bpy.context.scene.collection.children.link(other)
+        stray = I.vista(room, "-s", collection=other)            # another set's stand-in built into the same file
+        wall = prims.cube("other_wall", 3.0, collection=other)
+        wall.location = room.frame(2.0, 0.0, 1.6)[0]            # in front of the camera, but not this set's
+        twin = room.shell([None, None, None], collection=other)  # another asset's walls exactly on this set's
+        shared = modeling.review_void(col)["cam"]
+        hidden_after = [other.hide_viewport, col.hide_viewport]
+        RESULT = {"before": before, "after": after, "mid": mid, "shared": shared, "hidden_after": hidden_after,
+                  "tags": [bool(o.get("wk_stand_in")) for o in objs]}
     """)
     assert res["before"]["void"] > 0.3, res
     assert res["after"]["void"] < 0.02 and res["after"]["stand_in"] > 0.6, res      # 1 m from the end: all stand-in
     assert res["mid"]["void"] < 0.02 and res["mid"]["stand_in"] < 0.6, res
+    assert res["shared"] == res["mid"], res                  # other assets in the file are not this set's view
+    assert res["hidden_after"] == [False, False], res         # and are shown again after the check
     assert all(res["tags"])
 
 

@@ -253,3 +253,17 @@ def test_eroded_core_stays_out_of_thin_parts(tmp_path):
     assert res["max_x"] < 0.45 and res["max_r"] < 0.43, res   # opened: none along the rod, the ball whole
     assert res["ball"] > 0.85 * 4 / 3 * 3.14159265 * 0.4 ** 3, res
     assert 0.97 < res["skin"] < 1.03 and res["rod_skin"] > 0.03 and res["n"] >= 10, res   # the rod: skin only
+
+
+def test_plain_material_spares_clear_glass(tmp_path):
+    """sceneqa._is_default_grey: a Principled left at the default grey is plain; the same with transmission is a
+    scan's clear glass (the pillar tide's lamp, the escher clock: flagged in the ring check, 2026-12-07)."""
+    res = run_blender(tmp_path, """
+        from worldkit import sceneqa as Q
+        def mat(n, tw):
+            m = bpy.data.materials.new(n); m.use_nodes = True
+            m.node_tree.nodes["Principled BSDF"].inputs["Transmission Weight"].default_value = tw
+            return m
+        RESULT = [Q._is_default_grey(mat("grey", 0.0)), Q._is_default_grey(mat("glass", 1.0))]
+    """)
+    assert res == [True, False]
