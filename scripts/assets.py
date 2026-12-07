@@ -51,16 +51,27 @@ SHEET_POLL = 2.0        # seconds between two looks at the workers
 PREBUILT_FILES = ("assets.blend", "assets.json", "ASSETS.md", "BUILD.json")   # what a review run takes from a laptop build
 
 
-def prebuilt_problems(stamp, engine, project, only=None):
+def commit_tree(d, commit):
+    """The git tree (content) of `commit` in the repo at `d`; "" when git can't tell."""
+    r = subprocess.run(["git", "-C", d, "rev-parse", f"{commit}^{{tree}}"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def prebuilt_problems(stamp, engine, project, only=None, trees=None):
     """Why a laptop build (its OUT/BUILD.json `stamp`, modeling.build_stamp) cannot stand in for the GPU machine's
     own build in a review run at commits `engine` / `project`; [] when it can. The run must stay what the commits
-    make: the same commits, no uncommitted change, every file packed inside the .blend, every asset asked for built
-    (and built without error)."""
+    make: the same files (the stamp's tree equals the launch commit's tree in `trees` {"engine", "project"}: a build
+    made on uncommitted files that were then committed as they were is that commit's build), or else the same
+    commits with no uncommitted change; every file packed inside the .blend, every asset asked for built (and built
+    without error)."""
     out = []
     if not stamp:
         return ["no BUILD.json: rebuild it with scripts/assets.py build (the engine writes it)"]
     for side, want in (("engine", engine), ("project", project)):
         got = stamp.get(side) or {}
+        tree = (trees or {}).get(side)
+        if tree and got.get("tree") == tree:
+            continue                                     # the very files the launch commit holds
         if got.get("commit") != want:
             out.append(f"{side} built at {str(got.get('commit'))[:12]}, the launch is at {str(want)[:12]}: rebuild")
         if got.get("dirty"):

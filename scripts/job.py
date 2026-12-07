@@ -568,7 +568,7 @@ def _util_text(u):
 
 
 def prebuilt_check(path, aout, only):
-    """0 when OUT/assets holds a laptop build (cloud.py launch --prebuilt) made at this checkout's commits, clean,
+    """0 when OUT/assets holds a laptop build (cloud.py launch --prebuilt) made from this checkout's files (same tree, or same commits and clean),
     self-contained and covering `only`; else print why and return 2 (the run stops: nothing unreproducible is
     rendered)."""
     import assets as _assets
@@ -578,8 +578,9 @@ def prebuilt_check(path, aout, only):
     def head(d):
         r = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True)
         return r.stdout.strip()
-    probs = _assets.prebuilt_problems(stamp, head(REPO), head(os.path.dirname(os.path.abspath(path))),
-                                      sorted(only) if only else None)
+    proj = os.path.dirname(os.path.abspath(path))
+    probs = _assets.prebuilt_problems(stamp, head(REPO), head(proj), sorted(only) if only else None,
+                                      {"engine": _assets.commit_tree(REPO, "HEAD"), "project": _assets.commit_tree(proj, "HEAD")})
     missing = [f for f in _assets.PREBUILT_FILES if not os.path.exists(os.path.join(aout, f))]
     if missing:
         probs.append(f"missing from the run: {', '.join(missing)}")

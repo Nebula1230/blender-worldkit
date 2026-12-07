@@ -271,6 +271,43 @@ def test_prebuilt_problems_keep_the_run_reproducible():
         assert any(frag in p for p in probs), (frag, probs)
 
 
+def test_prebuilt_build_made_before_its_commit_matches_it():
+    """2026-12-07: a build made on uncommitted files, committed as they were, was refused (commit label + dirty) and
+    cost a 47 min laptop rebuild that changed nothing. Same tree = same build; a different tree still falls back to
+    the commit rule."""
+    import assets as A
+    dirty = _stamp(project={"commit": "p0", "dirty": True, "tree": "T1"})
+    assert A.prebuilt_problems(dirty, "e1", "p1", trees={"project": "T1"}) == []
+    probs = A.prebuilt_problems(dirty, "e1", "p1", trees={"project": "T2"})
+    assert any("project built at" in p for p in probs) and any("uncommitted" in p for p in probs)
+    assert A.prebuilt_problems(dirty, "e1", "p1") != []                 # no launch tree: the commit rule
+
+
+def test_repo_state_tree_equals_the_commit_that_records_the_files(tmp_path):
+    """The stamp's tree for uncommitted changes is the tree of the commit made from them next, and asking for it
+    changes nothing in the repo (no stash entry, the files and the index as they were)."""
+    import subprocess
+    from worldkit import modeling as M
+    import assets as A
+
+    def g(*a):
+        return subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    g("init", "-q")
+    (tmp_path / "rooms.py").write_text("BROOM = 1\n")
+    g("add", "-A")
+    g("commit", "-qm", "a")
+    clean = M.repo_state(str(tmp_path / "rooms.py"))
+    assert clean["dirty"] is False and clean["tree"] == A.commit_tree(str(tmp_path), "HEAD")
+    (tmp_path / "rooms.py").write_text("BROOM = 2\n")
+    st = M.repo_state(str(tmp_path))
+    assert st["dirty"] and st["commit"] == clean["commit"] and st["tree"] != clean["tree"]
+    assert g("stash", "list") == "" and (tmp_path / "rooms.py").read_text() == "BROOM = 2\n"
+    assert g("status", "--porcelain") == "M rooms.py"
+    g("commit", "-qam", "b")
+    assert A.commit_tree(str(tmp_path), "HEAD") == st["tree"]
+
+
 def test_prebuilt_plan_lands_where_the_job_reads(tmp_path, monkeypatch):
     """cloud.py puts the build at runs/<run>/out/<manifest out>/assets: the machine pulls runs/<run>/out to its
     output root and job.py --assets reads <out root>/<out>/assets."""

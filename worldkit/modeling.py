@@ -1477,25 +1477,37 @@ def stage_build(src, out, only=None):
     return report
 
 
+def repo_state(path):
+    """{"commit", "dirty", "tree"} of the git repo holding `path` (a project module, a file or a directory); {} when
+    none. "tree" is the content of the tracked files as they are now, committed or not (git stash create: writes a
+    loose object, touches neither the index nor the files), so it equals the tree of the commit that later records
+    exactly these files."""
+    import subprocess
+    path = getattr(path, "__file__", path)                      # a project module, a path; a dict has no repo
+    if not isinstance(path, (str, os.PathLike)):
+        return {}
+    d = path if os.path.isdir(path) else os.path.dirname(os.path.abspath(path))
+
+    def g(*a):
+        r = subprocess.run(["git", "-C", d, *a], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    commit = g("rev-parse", "HEAD")
+    if not commit:
+        return {}
+    dirty = bool(g("status", "--porcelain", "--untracked-files=no"))
+    snap = g("stash", "create") if dirty else ""
+    tree = g("rev-parse", f"{snap or commit}^{{tree}}")
+    return {"commit": commit, "dirty": dirty, **({"tree": tree} if tree else {})}
+
+
 def build_stamp(src, only, report):
-    """OUT/BUILD.json: what made this build (engine and project commits, uncommitted tracked changes or not, the
+    """OUT/BUILD.json: what made this build (engine and project commits, uncommitted tracked changes or not, the git
+    tree of the tracked files as they were, committed or not: a build made before its commit still matches it; the
     Blender version), the assets asked for and those built without error, and every file the saved .blend still
     reads from disk (unpacked images, libraries, volumes, fonts). A review run can then take a laptop build instead
     of rebuilding on the GPU machine (cloud.py launch --assets --prebuilt; scripts/assets.py prebuilt_problems)."""
-    import subprocess
     import bpy
-
-    def repo(path):
-        path = getattr(path, "__file__", path)                  # a project module, a path; a dict has no repo
-        if not isinstance(path, (str, os.PathLike)):
-            return {}
-        d = path if os.path.isdir(path) else os.path.dirname(os.path.abspath(path))
-
-        def g(*a):
-            r = subprocess.run(["git", "-C", d, *a], capture_output=True, text=True)
-            return r.stdout.strip() if r.returncode == 0 else ""
-        commit = g("rev-parse", "HEAD")
-        return {"commit": commit, "dirty": bool(g("status", "--porcelain", "--untracked-files=no"))} if commit else {}
+    repo = repo_state
     external = set()
     for im in bpy.data.images:
         if im.source in {"FILE", "SEQUENCE", "MOVIE", "TILED"} and im.filepath and not im.packed_file:

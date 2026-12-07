@@ -243,11 +243,12 @@ prototypes included: reads as snow or stars), `glass_lead` (a stained glass over
   (720 px, 64). `JOB_REPORT.md` records the build and sheet seconds and the GPU's utilisation over the sheet
   (`gpu.Utilization`: mean, share of time busy, peak, memory; nvidia-smi sampled every 0.5 s).
 - **Prebuilt reviews:** every build writes `BUILD.json` (`modeling.build_stamp`: engine and project commits, clean
-  or not, Blender version, assets asked / built, files the .blend still reads from disk).
+  or not, the git tree of the tracked files as they were (`modeling.repo_state`), Blender version, assets asked / built, files the .blend still reads from disk).
   `cloud.py launch job.json --assets --prebuilt OUT -- --only a,b` uploads the laptop build (the one QA'd) into the
   run before renting, and the machine only renders it. It is refused (`assets.prebuilt_problems`, checked by
-  `cloud.py` and again by `job.py`) unless the build is at the launch commits, clean, packed and covers `--only`:
-  commit, build, then launch.
+  `cloud.py` and again by `job.py`) unless it is made of the launch commits' files (same tree: a build made on
+  uncommitted files that were then committed unchanged qualifies; else the same commits, clean), packed, and covers
+  `--only`. Any later edit of a file the build read means a rebuild.
 - **Approval:** `<project>/assets.lock.json` pins `model/<name>@v`; `place()` uses the pinned unit, or builds the
   asset live (logged) when it is not approved yet.
 - **Live deepening** (shots that build kit objects with their own parameters: boats of every length, the hero block

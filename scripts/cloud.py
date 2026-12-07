@@ -561,7 +561,13 @@ def env_arg(env):
     return " ".join(parts)
 
 
-def prebuilt_plan(m, out_dir, engine, project, job_args):
+def _commit_tree(state):
+    """The content tree of a repo_state's commit (a prebuilt build made on the same files matches it)."""
+    import assets as _assets
+    return _assets.commit_tree(state["top"], state["commit"]) if state.get("top") and state.get("commit") else ""
+
+
+def prebuilt_plan(m, out_dir, engine, project, job_args, trees=None):
     """(storage path parts under runs/<run>/out, [files]) for a laptop build reviewed by a run (--prebuilt), or die
     with every reason it cannot stand in for the machine's own build (scripts/assets.py prebuilt_problems)."""
     import assets as _assets
@@ -570,7 +576,7 @@ def prebuilt_plan(m, out_dir, engine, project, job_args):
     only = None
     if "--only" in job_args and job_args.index("--only") + 1 < len(job_args):
         only = sorted(job_args[job_args.index("--only") + 1].split(","))
-    probs = _assets.prebuilt_problems(stamp, engine, project, only)
+    probs = _assets.prebuilt_problems(stamp, engine, project, only, trees)
     files = [os.path.join(out_dir, f) for f in _assets.PREBUILT_FILES]
     probs += [f"missing: {f}" for f in files if not os.path.exists(f)]
     rel = m.get("out", os.path.join("out", m.get("name", "job")))
@@ -1030,7 +1036,8 @@ def cmd_launch(a):
             "assets" if a.assets else "preview"
         if a.prebuilt and mode != "assets":
             die("--prebuilt reviews a laptop build: only with --assets")
-        pre = prebuilt_plan(m, os.path.abspath(a.prebuilt), eng["commit"], proj["commit"], a.job_args) \
+        pre = prebuilt_plan(m, os.path.abspath(a.prebuilt), eng["commit"], proj["commit"], a.job_args,
+                            {s: _commit_tree(r) for s, r in (("engine", eng), ("project", proj))}) \
             if a.prebuilt else None                         # refused before anything is uploaded or rented
         run = run_id(m["name"], mode)
         job_args = MODES[mode] + ["--pack"] + a.job_args + skip_tasks(m, job_path, a.job_args)
