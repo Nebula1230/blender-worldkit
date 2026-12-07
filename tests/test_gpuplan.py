@@ -1109,7 +1109,12 @@ def test_fake_crash_requeues_its_frame(fake):
     n = rendered(calls, "S1")
     assert sorted(n) == list(range(1, 13)) and all(v == 1 for v in n.values())
     assert frames_of(fake, "S1")["f_0005.png"] == "png S1 5"        # the half-written frame was replaced
-    assert "Worker crashes 1" in (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
+    rep = (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
+    assert "Worker crashes 1" in rep
+    rows = [ln for ln in rep.splitlines() if re.match(r"\| [\d.]+ \| (start worker|worker \d+ failed)", ln)]
+    fail = next(i for i, ln in enumerate(rows) if "failed" in ln)
+    assert any(ln.rstrip(" |").endswith("| 2") for ln in rows[fail + 1:] if "start worker" in ln), rows
+    # one crash, then a frame finished: the shot is trusted again, back to 2 workers
 
 
 def test_fake_hang_watchdog_kills_and_requeues(fake):
@@ -1189,13 +1194,26 @@ def test_fake_gpu_gone_shot_ends_job_goes_on(fake):
     r, calls = fake([{"id": "S1"}, {"id": "S2"}], "--parallel-shots", "1", est={"S1": 3000, "S2": 3000}, frames=4,
                     env_extra={"FAKE_GPU_GONE": "S1", "WORLDKIT_WORKER_RETRIES": "2"})
     assert r.returncode == 1
-    assert sum(1 for c in calls if c.startswith("START S1")) == 3          # first + 2 retries, then no more
     jr = report(fake)
     assert "| S1 | gpu_final | FAILED (1) |" in jr and "| S2 | gpu_final | ok |" in jr
     assert "## Failed frames" in jr and "--frame-list 1,2,3,4" in jr
     assert len(frames_of(fake, "S2")) == 4 and not frames_of(fake, "S1")
     rep = (fake.tmp / "out" / "final" / "S1" / "REPORT.md").read_text()
-    assert "Missing frames** (4)" in rep and "Worker crashes 3" in rep
+    # A loaded machine may start a 2nd worker before the 1st dies (not a retry): judge the events, not the count.
+    ev = [("start" if "| start worker" in ln else "fail") for ln in rep.splitlines()
+          if re.match(r"\| [\d.]+ \| (start worker|worker \d+ failed)", ln)]
+    starts = sum(1 for c in calls if c.startswith("START S1"))
+    first_fail = ev.index("fail")
+    assert ev.count("start") == starts and ev.count("fail") == starts           # every worker of S1 died
+    after = ev[first_fail:]
+    assert 1 <= after.count("start") <= 2                                       # at most 2 retries after a crash
+    third = [i for i, e in enumerate(ev) if e == "fail"][2]
+    assert "start" not in ev[third:]                                            # crashes > retries: no more
+    running = 0                                                                 # suspect (no frame since a crash):
+    for i, e in enumerate(ev):                                                  # each retry starts alone
+        running += 1 if e == "start" else -1
+        assert not (e == "start" and i > first_fail and running > 1), ev
+    assert "Missing frames** (4)" in rep and f"Worker crashes {starts}" in rep
 
 
 def test_fake_gpu_task_placeholders(fake):

@@ -1456,7 +1456,9 @@ class ShotRunner:
         frame is retried by a fresh worker with a lighter fallback (DEGRADE levels 1..3: Simplify texture limit
         2048, 1024, then 1/4 samples), recorded as degraded; two frames failing at a level move the rest of the
         shot to the next level. Still out of memory at the last level: the frame is marked failed, the shot goes on.
-      crash: its claim is re-queued, a new worker starts (WORLDKIT_WORKER_RETRIES=3 crashes per shot).
+      crash: its claim is re-queued, a new worker starts (WORLDKIT_WORKER_RETRIES=3 crashes per shot). Until a worker
+        finishes a frame again, the shot is suspect: one replacement at a time, no growth (a scene that keeps
+        crashing never spends its retries on parallel starts).
       hang: no log output and no frame for WORLDKIT_HANG_S (900) s -> killed, its frame re-queued (counts as a crash).
     Exit 0 (every frame done), 75 (frames failed out of GPU memory), 1 (frames missing after crashes)."""
 
@@ -1484,6 +1486,7 @@ class ShotRunner:
         self.t0 = time.time()
         self.events, self.oom_lines = [], []
         self.crashes = self.hangs = 0
+        self.suspect = False                            # a crash/hang since the last frame finished
         self.retries = int(_env_f("WORLDKIT_WORKER_RETRIES", 3))
         self.hang_s = _env_f("WORLDKIT_HANG_S", 900)
         self.stagger = _env_f("WORLDKIT_STAGGER_S", 10)
@@ -1596,6 +1599,7 @@ class ShotRunner:
                     self.hangs += 1
                 else:
                     self.crashes += 1
+                self.suspect = True
                 self.event(f"worker {w['k']} {'killed (no progress)' if w['killed'] else f'failed (exit {rc})'}; "
                            f"frame(s) {held or open_frames or '-'} re-queued (see {os.path.relpath(w['log'], self.out)})")
             else:
@@ -1711,6 +1715,8 @@ class ShotRunner:
             st = self.q.read_state(w["k"])
             n = st.get("frames_done", 0)
             if n != w["frames_done"]:
+                if n > w["frames_done"]:
+                    self.suspect = False                    # a frame finished: the scene renders after all
                 w["frames_done"], w["progress"] = n, now
             if n and not w["first_done"]:
                 w["first_done"] = now
@@ -1817,6 +1823,8 @@ class ShotRunner:
             return                                          # stagger: scene loads (and their VRAM peaks) one by one
         if self.crashes + self.hangs > self.retries or self.shared_oom:
             return                                          # a scene that keeps crashing: no new workers
+        if self.suspect and self.active():
+            return                                          # crashed since the last frame: one replacement at a time
         # base-level frames first, then the frames that fell back to a lighter level (one fresh worker, alone)
         waiting = [w for w in self.active() if not w["frames_done"] and self.q.read_state(w["k"]).get("frame") is None]
         if base_left > len(waiting) and len(self.active()) < self.target:
