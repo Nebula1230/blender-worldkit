@@ -29,13 +29,17 @@ def closed(me):
     return ok
 
 
-def solid(obj, voxel=0.025, max_polys=30000, miss=1, smooth=4, collection=None, name=None, inset=0.0):
+def solid(obj, voxel=0.025, max_polys=30000, miss=1, smooth=4, collection=None, name=None, inset=0.0, erode=0.0):
     """A watertight solid copy of `obj` (a scan: open, folded, overlapping shells), in world space: the voxels (`voxel`
     m) it encloses (at most `miss` of 10 rays from a voxel escape: a crease or a hole does not empty it), meshed
     (Geometry Nodes points -> volume -> mesh, smoothed `smooth` times, decimated to about `max_polys` faces), with the
     scan's UVs (each face mapped through the scan triangle nearest its centre: no texture smeared across a
-    UV seam) and each face's material taken from the nearest scan face; `inset` m pulled in along its normals (a
-    core under the scan's own skin: voronoi skin=). Returns the new object (the source is left as it was)."""
+    UV seam) and each face's material taken from the nearest scan face; `inset` m pulled in along its normals.
+    erode: a morphological opening of the voxels (keep those at least `erode` m from the scan's surface, then grow
+    them back by `erode`): the core keeps out of what is thinner than about 2 x erode (a chain, a crown's points, a
+    finger) and is whole elsewhere, so under the scan's own skin (voronoi skin=) no voxel lump shows through a thin
+    part (the hall statue's chains and crown, 2026-12-07); those parts are skin only.
+    Returns the new object (the source is left as it was)."""
     import bmesh
     import bpy
     from mathutils import Vector
@@ -75,8 +79,17 @@ def solid(obj, voxel=0.025, max_polys=30000, miss=1, smooth=4, collection=None, 
                             break
                 if out <= miss:
                     pts.append(p)
+    if erode and pts:                                       # opening: erode, then grow back around what is left
+        from mathutils.kdtree import KDTree
+        deep = [p for p in pts if tree.find_nearest(p)[3] >= erode]
+        kd = KDTree(len(deep))
+        for i, p in enumerate(deep):
+            kd.insert(p, i)
+        kd.balance()
+        pts = [p for p in pts if deep and kd.find(p)[2] <= erode + 1e-6]
     if not pts:
-        raise ValueError(f"fracture.solid {obj.name}: it encloses no voxel of {voxel} m (too thin: a smaller voxel)")
+        raise ValueError(f"fracture.solid {obj.name}: it encloses no voxel of {voxel} m (erode {erode} m): too thin, "
+                         f"a smaller voxel or erode")
     name = name or f"{obj.name}_solid"
     me = bpy.data.meshes.new(name)
     me.vertices.add(len(pts))
@@ -173,10 +186,11 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
     """Voronoi pieces of `obj` (a mesh), as new objects at the original's transform. Seeds are random points inside
     the mesh (rejection by ray parity). solidify: "auto" cuts a solid copy (`solid`, `voxel`, `max_polys`) when
     `obj` is not watertight (closed), True always, False never. skin (with a solid copy): each piece also takes the
-    scan's own surface cut by the same cell, over a core pulled 0.6 voxel inside it, so a piece shows the scan's
-    detail and texture, not the voxel copy's softened one (the hall's first statue read melted, 2026-12-07); its
-    cut faces are the core's. Each piece: wk_volume (its core's), wk_skin_area. Returns the pieces (empty cells
-    dropped)."""
+    scan's own surface cut by the same cell, over a core 0.6 voxel inside it and opened by 1.5 voxel (`solid`
+    erode: parts thinner than 3 voxels are skin only, no lump through a chain), so a piece shows the scan's detail and texture, not the
+    voxel copy's softened one (the hall's first statue read melted, 2026-12-07); its cut faces are the core's. A
+    cell with skin but no core is a skin-only piece. Each piece: wk_volume (its core's), wk_skin_area. Returns the
+    pieces (empty cells dropped)."""
     import bmesh
     import bpy
     from mathutils import Vector
@@ -185,7 +199,7 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
     bm_skin = None
     if solidify is True or (solidify == "auto" and not closed(obj.data)):
         obj = solid(obj, voxel=voxel, max_polys=max_polys, collection=collection,
-                    inset=0.6 * voxel if skin else 0.0)
+                    inset=0.6 * voxel if skin else 0.0, erode=1.5 * voxel if skin else 0.0)
         obj.hide_render = obj.hide_viewport = True
         if not keep_original:
             source.hide_render = source.hide_viewport = True
@@ -246,8 +260,10 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
                 for f in fill_holes(bm, cut):
                     f.material_index = inside_idx
         if len(bm.faces) < 4:
-            bm.free()
-            continue
+            if bm_skin is None:
+                bm.free()
+                continue
+            bm.clear()                                          # no core here: the skin alone (a thin part's)
         for f in fill_holes(bm):                                # a cut whose fill failed: close what is left
             f.material_index = inside_idx
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
@@ -262,10 +278,9 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
                 bmesh.ops.reverse_faces(bm, faces=isl)
             vol += abs(v_i)
         bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
-        if len(bm.faces) < 4:
+        if len(bm.faces) < 4 and bm_skin is None:
             bm.free()
             continue
-        c = sum((v.co for v in bm.verts), Vector()) / len(bm.verts)
         skin_area = 0.0
         if bm_skin is not None:                          # the scan's own surface in this cell, over the core
             sk = bm_skin.copy()
@@ -283,6 +298,10 @@ def voronoi(obj, n=40, seed=0, inside=None, neighbours=16, collection=None, keep
                 bm.from_mesh(tmp)
                 bpy.data.meshes.remove(tmp)
             sk.free()
+        if len(bm.faces) < 4:                                    # neither core nor skin in this cell
+            bm.free()
+            continue
+        c = sum((v.co for v in bm.verts), Vector()) / len(bm.verts)
         for v in bm.verts:
             v.co -= c                                    # origin at the piece's centre (it turns about itself)
         pm = bpy.data.meshes.new(f"{obj.name}_piece{i:03d}")

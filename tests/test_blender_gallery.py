@@ -214,3 +214,42 @@ def test_inverted_qa_judges_closed_parts_only(tmp_path):
     whole, (vg, ng), (vb, nb) = res
     assert whole < 0                                   # the whole mesh's sum is fooled by the open skin
     assert abs(vg - 0.008) < 1e-6 and ng == 6 and abs(vb + 0.008) < 1e-6 and nb == 6
+
+
+def test_eroded_core_stays_out_of_thin_parts(tmp_path):
+    """fracture.solid erode: the core keeps out of a part thinner than 2 x erode (a 4 cm rod on a ball: the hall
+    statue's chains and crown showed voxel lumps through the skin, 2026-12-07) and stays under the surface; voronoi
+    with skin still wears the whole scan, the rod's as skin-only or skin-over-core pieces."""
+    res = run_blender(tmp_path, """
+        import bmesh
+        from mathutils import Vector, Matrix
+        from worldkit import fracture
+        bm = bmesh.new(); bm.loops.layers.uv.new("UVMap")
+        bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=0.4, calc_uvs=True)
+        bmesh.ops.create_cone(bm, cap_ends=True, segments=12, radius1=0.02, radius2=0.02, depth=0.6,
+                              matrix=Matrix.Translation((0.6, 0.0, 0.0)) @ Matrix.Rotation(1.5708, 4, "Y"))
+        me = bpy.data.meshes.new("scan"); bm.to_mesh(me); bm.free()
+        me.materials.append(bpy.data.materials.new("stone"))
+        scan = bpy.data.objects.new("scan", me); bpy.context.scene.collection.objects.link(scan)
+        bpy.context.view_layer.update()
+        core = fracture.solid(scan, voxel=0.02, erode=0.03)
+        xs = [v.co.x for v in core.data.vertices]
+        rs = [v.co.length for v in core.data.vertices]
+        plain = fracture.solid(scan, voxel=0.02, name="plain")
+        in_rod_plain = sum(1 for v in plain.data.vertices if v.co.x > 0.45)
+        pieces = fracture.voronoi(scan, n=16, seed=1, inside=bpy.data.materials.new("cut"), voxel=0.02, solidify=True,
+                                  keep_original=True)
+        skin_ref = sum(f.area for f in me.polygons)
+        bpy.context.view_layer.update()
+        rod_skin = sum(f.area for p in pieces for f in p.data.polygons if f.material_index == 0
+                       and (p.matrix_world @ f.center).x > 0.5)
+        from worldkit import modeling
+        ball = modeling.closed_volume(core.data)[0]
+        RESULT = {"max_x": max(xs), "max_r": max(rs), "plain_rod": in_rod_plain, "ball": ball,
+                  "skin": sum(p["wk_skin_area"] for p in pieces) / skin_ref, "rod_skin": rod_skin,
+                  "n": len(pieces)}
+    """)
+    assert res["plain_rod"] > 0                       # without erosion the voxel core fills the rod
+    assert res["max_x"] < 0.45 and res["max_r"] < 0.43, res   # opened: none along the rod, the ball whole
+    assert res["ball"] > 0.85 * 4 / 3 * 3.14159265 * 0.4 ** 3, res
+    assert 0.97 < res["skin"] < 1.03 and res["rod_skin"] > 0.03 and res["n"] >= 10, res   # the rod: skin only
