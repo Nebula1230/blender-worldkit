@@ -1871,7 +1871,8 @@ def slotted_deck(room, holes, surface="floor", pit=0.45, kerb=0.035, max_cell=0.
     lined `pit` m deep behind the surface (pit_mat) over a bottom (glow_mat: e.g. a warm emission, a furnace
     under the slots), with a metal kerb `kerb` m wide round its rim, 6 mm proud (kerb_mat). The deck is cut on
     a grid through every slot's edges, its cells at most `max_cell` m along a ring so it follows the curve. Use
-    it with room.shell(omit=(surface,)). light: {"energy", "temperature", "depth", "gate", "rest", "N", "start"}: a
+    it with room.shell(omit=(surface,)). Keep the kerb matte (roughness ~0.7): a polished metal kerb mirrors the
+    lit room and reads as a white ring round whatever fills the slot. light: {"energy", "temperature", "depth", "gate", "rest", "N", "start"}: a
     point light in each pit, `depth` m behind the surface (unseen by the camera), leaking out round what fills the
     slot (a glow surface alone, held under its washing-out strength, lights little), its power rest..1 with the
     driver expression `gate`; "at": "centre" (an empty slot) or "corners" (a slot something round fills, a
