@@ -224,3 +224,55 @@ def test_clock_hands_run_backwards(tmp_path):
     assert math.dist(h0, hN) < 1e-4 and math.dist(res["m"][0], res["m"][2]) < 1e-4
     assert res["m"][1][0] < -0.05                          # the minute hand moves 12x faster, the same way
     assert res["bad"] and "off the face" in res["bad"]
+
+
+def test_slot_lights_round_a_column(tmp_path):
+    """A slot a column fills: a centre slot light sits inside the column (sceneqa light_buried names it), the
+    corner lights (light at='corners') sit in the open, four a slot, each a quarter of the energy; a light inside
+    its own lamp's glass, a candle's flame or a room is not buried; a bad `at` or an inset past the slot's half raises."""
+    res = run_blender(tmp_path, """
+        from worldkit import interiors, prims, sceneqa
+        sc = bpy.context.scene
+        room = interiors.Segment(12.0, 4.4, 5.5, radius=15.3, centre=0.0, name="r")
+        sh = room.shell([None, None, None], omit=("floor",))
+        sh["wk_enclosure"] = True
+        holes = [(0.0, 0.0, 0.5, 0.5)]
+        mid = interiors.slotted_deck(room, holes, pit=0.5, name="mid", light={"energy": 20.0, "depth": 0.18})
+        cor = interiors.slotted_deck(room, [(3.0, 0.0, 0.5, 0.5)], pit=0.5, name="cor",
+                                     light={"energy": 20.0, "depth": 0.18, "at": "corners"})
+        for s_ in (0.0, 3.0):
+            p, yaw = room.frame(s_, 0.0, -1.5)
+            c = prims.column(f"col{s_}", 3.0, 0.2)
+            c.location = p
+        bulb = None
+        glass = bpy.data.materials.new("glass"); glass.use_nodes = True
+        glass.node_tree.nodes["Principled BSDF"].inputs["Transmission Weight"].default_value = 1.0
+        if bulb is None:
+            bpy.ops.mesh.primitive_uv_sphere_add(radius=0.05, location=room.frame(-3.0, 0.0, 2.0)[0])
+            bulb = bpy.context.active_object
+        bulb.data.materials.append(glass)
+        ld = bpy.data.lights.new("bulb_light", "POINT"); ld.energy = 10
+        bl = bpy.data.objects.new("bulb_light", ld); sc.collection.objects.link(bl)
+        bl.location = bulb.location
+        stick = prims.column("stick", 0.3, 0.02, base=False, capital=False)
+        stick.location = room.frame(-4.0, 0.0, 1.0)[0]
+        interiors.candle(stick, energy=5.0, name="cand")
+        bpy.context.view_layer.update()
+        buried = {L.name: (name, sh_) for L, name, sh_ in sceneqa.buried_lights(sc)}
+        cl = [o for o in cor.children if o.type == "LIGHT"]
+        errs = []
+        for kw in ({"at": "ring"}, {"at": "corners", "inset": 0.3}):
+            try:
+                interiors.slotted_deck(room, holes, pit=0.5, name="bad", light=dict(kw, energy=1.0))
+            except ValueError as e:
+                errs.append(str(e))
+        RESULT = {"buried": buried, "corners": [len(cl), [o.data.energy for o in cl]],
+                  "mid": [o.name for o in mid.children if o.type == "LIGHT"], "errs": errs}
+    """)
+    buried, (n, es) = res["buried"], res["corners"]
+    assert res["mid"][0] in buried and buried[res["mid"][0]][0] == "col0.0", buried
+    assert not any(k.startswith("cor_slot") for k in buried), buried            # the corners are in the open
+    assert "bulb_light" not in buried, buried                                  # glass is looked through
+    assert "cand_light" not in buried, buried                                  # so is a flame (no shadow)
+    assert n == 4 and all(abs(e - 5.0) < 1e-6 for e in es)
+    assert len(res["errs"]) == 2 and "'ring'" in res["errs"][0] and "inset" in res["errs"][1]

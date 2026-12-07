@@ -31,6 +31,10 @@ Checks (each issue: kind, object, frame, value, hint):
   subject_cut       a subject listed in the shot (scene["worldkit_subjects"]) not whole in frame
   light_card_off    a light card no longer at its placed distance from its subject (it jumped when parented)
   light_spill       a light card (area, spot, point) lights another surface in frame > 2x more than its subject
+  light_buried      a light (point, spot, area) inside a solid: most of the rays it sends leave through faces seen
+                    from behind, all of one object (a slot light inside the column that fills the slot: the pillar
+                    tide review, 2026-12-07). Volumes, wk_enclosure rooms, clear glass and the light's own fitting
+                    (its parents) and shadowless meshes (a flame) are looked through
   mirrored_light    a bare area light (glossy-visible, not tagged wk_fixture) straight above a wk_glossy mirror
                     (still water, a polished floor): its reflection reads as a floating white card
   hero_framing      the hero's screen track leaves the safe frame (camera.finalize numbers)
@@ -374,6 +378,80 @@ def mirrored_lights(sc, dg=None):
             if hit:
                 out.append((L, o))
                 break
+    return out
+
+
+def _clear_material(m):
+    """Glass or a volume: light passes through it (a lamp's bulb, a lantern's panes, a haze box)."""
+    if m is None or not m.use_nodes or not m.node_tree:
+        return False
+    for n in m.node_tree.nodes:
+        if n.bl_idname.startswith("ShaderNodeVolume") or n.bl_idname == "ShaderNodeBsdfGlass":
+            return True
+        if n.bl_idname == "ShaderNodeBsdfPrincipled":
+            t = n.inputs.get("Transmission Weight")
+            if t is not None and (t.is_linked or t.default_value > 0.5):
+                return True
+    return False
+
+
+def buried_lights(sc, dg=None, share=0.75, steps=8):
+    """Lights inside a solid: (light, object, share) when at least `share` of 26 rays from the light leave through
+    faces seen from behind, all of that one object (instances included: scene ray casts). A light buried in a
+    column, a wall or a closed prop lights only the inside of it. Rays look through volumes, wk_enclosure objects
+    (the room it lights), clear glass, what casts no shadow (a candle's flame) and the light's own parents (the
+    lamp it sits in)."""
+    dg = dg or bpy.context.evaluated_depsgraph_get()
+    dirs = [Vector((x, y, z)).normalized() for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)
+            if (x, y, z) != (0, 0, 0)]
+    see = {}
+
+    def through(ob, idx):
+        key = (ob.name, idx)
+        if key not in see:
+            m = None
+            if ob.get("wk_enclosure") or not getattr(ob, "visible_shadow", True):   # casts no shadow: a flame
+                see[key] = True
+                return True
+            if ob.type == "MESH" and ob.material_slots:
+                try:
+                    m = ob.material_slots[ob.data.polygons[idx].material_index].material
+                except (IndexError, AttributeError):
+                    m = ob.material_slots[0].material
+            see[key] = _clear_material(m)
+        return see[key]
+    out = []
+    for L in sc.objects:
+        if L.type != "LIGHT" or L.data.type not in ("POINT", "SPOT", "AREA") or L.hide_render:
+            continue
+        if L.data.energy <= 0 and not (L.data.animation_data and L.data.animation_data.drivers):
+            continue
+        own, a = set(), L.parent
+        while a is not None:
+            own.add(a.name)
+            a = a.parent
+        p = L.matrix_world.translation.copy()
+        behind, free, spare = {}, 0, len(dirs) * (1.0 - share)
+        for d in dirs:
+            if free > spare:                             # enough rays got out: not buried (most lights, early)
+                break
+            o, back = p, False
+            for _ in range(steps):
+                ok, loc, nrm, idx, ob, _m = sc.ray_cast(dg, o, d, distance=1000.0)
+                if not ok:
+                    break
+                if ob.name in own or through(ob, idx):
+                    o = loc + d * 1e-4
+                    continue
+                if nrm.dot(d) > 0:
+                    behind[ob.name] = behind.get(ob.name, 0) + 1
+                    back = True
+                break
+            free += 0 if back else 1
+        if behind and free <= spare:
+            name, k = max(behind.items(), key=lambda kv: kv[1])
+            if k >= share * len(dirs):
+                out.append((L, name, round(k / len(dirs), 2)))
     return out
 
 
@@ -772,6 +850,15 @@ def run(scene=None, frames=None, tol_m=0.3, max_rows=60, log=print, bury_m=2.0, 
     except Exception as e:                               # noqa: BLE001
         log(f"sceneqa: light spill check skipped ({type(e).__name__}: {e})")
     lap("light_spill")
+    try:                                                  # a light shut inside a solid lights nothing
+        sc.frame_set((f0 + f1) // 2)
+        for L, name, sh in buried_lights(sc):
+            add("light_buried", L.name, (f0 + f1) // 2, sh,
+                f"inside {name} ({100 * sh:.0f} % of its rays leave through its back faces): it lights only the inside;"
+                " move it into the open (a slot's corners: slotted_deck light at='corners')")
+    except Exception as e:                               # noqa: BLE001
+        log(f"sceneqa: buried light check skipped ({type(e).__name__}: {e})")
+    lap("light_buried")
     try:                                                  # a bare emitter mirrored by still water as a white card
         for L, o in mirrored_lights(sc):
             add("mirrored_light", L.name, f0, o.name,

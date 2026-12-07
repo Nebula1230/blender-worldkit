@@ -1821,7 +1821,10 @@ def slotted_deck(room, holes, surface="floor", pit=0.45, kerb=0.035, max_cell=0.
     it with room.shell(omit=(surface,)). light: {"energy", "temperature", "depth", "gate", "rest", "N", "start"}: a
     point light in each pit, `depth` m behind the surface (unseen by the camera), leaking out round what fills the
     slot (a glow surface alone, held under its washing-out strength, lights little), its power rest..1 with the
-    driver expression `gate`. Returns the object (slots: mat, kerb, pit, glow; ob["wk_slot_lights"])."""
+    driver expression `gate`; "at": "centre" (an empty slot) or "corners" (a slot something round fills, a
+    column or a piston: a light at each corner, `inset` m from the liner (default 0.04), each a quarter of
+    `energy`; a centre light inside the column lights nothing, sceneqa light_buried). Returns the object
+    (slots: mat, kerb, pit, glow; ob["wk_slot_lights"])."""
     if surface not in ("floor", "ceiling"):
         raise ValueError(f"slotted_deck: surface is 'floor' or 'ceiling', not {surface!r}")
     H, L, Wh = room.height, room.length, room.width / 2
@@ -1885,7 +1888,8 @@ def slotted_deck(room, holes, surface="floor", pit=0.45, kerb=0.035, max_cell=0.
     ob["wk_slots"] = [list(map(float, h)) for h in holes]
     if light:
         from . import loops
-        unknown = set(light) - {"energy", "temperature", "depth", "gate", "rest", "N", "start", "radius"}
+        unknown = set(light) - {"energy", "temperature", "depth", "gate", "rest", "N", "start", "radius", "at",
+                                "inset"}
         if unknown:
             raise ValueError(f"slotted_deck {ob.name}: unknown light keys {sorted(unknown)}")
         e, depth = float(light.get("energy", 20.0)), float(light.get("depth", min(0.15, pit / 2)))
@@ -1894,20 +1898,32 @@ def slotted_deck(room, holes, surface="floor", pit=0.45, kerb=0.035, max_cell=0.
         gate, rest = light.get("gate"), float(light.get("rest", 0.3))
         if gate and light.get("N") is None:
             raise ValueError(f"slotted_deck {ob.name}: a gated slot light needs the loop length N")
+        at, inset = light.get("at", "centre"), float(light.get("inset", 0.04))
+        if at not in ("centre", "corners"):
+            raise ValueError(f"slotted_deck {ob.name}: a slot light is 'centre' or 'corners', not {at!r}")
         n = 0
         for s, y, ls, ly in holes:
-            ld = bpy.data.lights.new(f"{ob.name}_slot{n}", "POINT")
-            ld.energy, ld.color = e, kelvin(light.get("temperature", 1900.0))
-            ld.shadow_soft_size = float(light.get("radius", min(ls, ly) / 4))
-            lo = bpy.data.objects.new(ld.name, ld)
-            (collection or bpy.context.collection).objects.link(lo)
-            lo.location = P(s, y, depth)
-            lo.visible_camera = False
-            lo.parent = ob
-            if gate:
-                loops.driver(ld, "energy", None, light["N"], f"{e:.3f}*({rest:.4f} + {1 - rest:.4f}*{gate})",
-                             start=light.get("start", 1))
-            n += 1
+            if at == "corners":
+                if not 0 < inset < min(ls, ly) / 2:
+                    raise ValueError(f"slotted_deck {ob.name}: inset {inset} m does not fit a {ls} x {ly} m slot")
+                du, dv = ls / 2 - inset, ly / 2 - inset
+                spots, e1 = [(s + a * du, y + b * dv) for a in (-1, 1) for b in (-1, 1)], e / 4
+                r1 = float(light.get("radius", inset / 2))
+            else:
+                spots, e1, r1 = [(s, y)], e, float(light.get("radius", min(ls, ly) / 4))
+            for u, v in spots:
+                ld = bpy.data.lights.new(f"{ob.name}_slot{n}", "POINT")
+                ld.energy, ld.color = e1, kelvin(light.get("temperature", 1900.0))
+                ld.shadow_soft_size = r1
+                lo = bpy.data.objects.new(ld.name, ld)
+                (collection or bpy.context.collection).objects.link(lo)
+                lo.location = P(u, v, depth)
+                lo.visible_camera = False
+                lo.parent = ob
+                if gate:
+                    loops.driver(ld, "energy", None, light["N"], f"{e1:.3f}*({rest:.4f} + {1 - rest:.4f}*{gate})",
+                                 start=light.get("start", 1))
+                n += 1
         ob["wk_slot_lights"] = n
     return ob
 

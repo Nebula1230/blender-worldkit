@@ -407,7 +407,7 @@ st = I.stair("flight", steps=7, rise=0.17, going=0.28, width=0.9, landing=0.9, r
 frame, leaf = I.doorway("door", width=0.8, height=2.0, mat=stone, leaf_mat=paint, metal=brass)   # open 65 deg
 I.clock_hands(clock, N, turns={"hour": -1, "minute": -12, "second": -36})   # a scan's hands, run backwards
 deck = I.slotted_deck(room, [(s, y, 0.5, 0.5), ...], pit=0.5, mat=concrete, kerb_mat=steel, pit_mat=iron,
-                      glow_mat=furnace, light={"energy": 22, "temperature": 1800, "gate": g, "N": N})
+                      glow_mat=furnace, light={"energy": 22, "temperature": 1800, "gate": g, "N": N, "at": "corners"})
 I.piston_field(room, [(s, y, "floor" | "ceiling", phase), ...], unit, N, 3.0, travel=(0.3, 2.35), laps=-8,
                wavelength=6.0, gate=g, rest=0.35)                       # columns sliding out of the slots
 ```
@@ -424,7 +424,11 @@ axis across the face (its thinnest axis), clockwise seen from the side the hands
 backwards; a hand pivoted off the face's centre raises. `slotted_deck` cuts a floor or ceiling on a grid through
 the slots' edges (cells at most `max_cell` m along a ring), lines each slot `pit` m deep over a glowing bottom and
 rims it with a 6 mm proud kerb; `light` puts a point light in each pit (unseen by the camera), gated, leaking out
-round what fills the slot (a glow surface held under its washing-out strength lights little). `piston_field`
+round what fills the slot (a glow surface held under its washing-out strength lights little); `"at": "corners"`
+puts four at the slot's corners (`inset` from the liner, a quarter of the energy each) for a slot a column fills:
+a centre light sits inside the column and lights nothing (sceneqa `light_buried`: a light whose rays mostly leave
+through one object's back faces; volumes, rooms, glass, shadowless flames and its own lamp are looked through).
+Give the floor liner the glow material too when a column fills the slot: the bottom alone hides under it. `piston_field`
 instances a unit (its foot at its origin, `length` up its Z) on each slot, sliding out of its surface by
 travel[0] + (travel[1] - travel[0]) * a * (0.5 + 0.5 sin(2 pi (s / wavelength - laps t) + phase)), `laps` whole
 waves a loop (negative: toward -s, against the camera), a = rest..1 with `gate`; ceiling units hang flipped.
