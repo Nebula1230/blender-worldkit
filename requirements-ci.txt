@@ -1,0 +1,5 @@
+# What the CI tests job installs (and scripts/ci_local.sh): the pure-Python suite, no Blender.
+# numpy: post/ (reelcut, sfx), worldkit.vessels' paint.
+pyyaml
+pytest
+numpy

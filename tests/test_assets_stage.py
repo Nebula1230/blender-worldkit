@@ -137,6 +137,7 @@ def _fake_sheet(tmp_path, monkeypatch, names, **kw):
     for k, v in kw.items():
         setattr(FakeWorker, k, v)
     monkeypatch.setattr(A.subprocess, "Popen", FakeWorker)
+    monkeypatch.setattr(A, "blender", lambda: "blender")          # the command is only built, never run: no Blender
     monkeypatch.setenv("WORLDKIT_GPU_MACHINE", "1")
     return A
 

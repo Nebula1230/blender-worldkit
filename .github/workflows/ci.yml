@@ -1,21 +1,29 @@
 # CI: pure-Python tests on every push; then headless CPU scene builds (no render) with Blender 4.5 LTS.
 # The Blender job is optional: if the download fails it is skipped, never red.
+# One run per commit: pushes to main only (gpu-engine is fast-forwarded into main, the same commit would run twice);
+# other branches: open a pull request or start it by hand (Actions > ci > Run workflow).
+# Run the same tests job locally before pushing: scripts/ci_local.sh
 name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+concurrency:                       # a newer push supersedes a running check of the same branch
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: pip install pyyaml pytest
+      - run: pip install -r requirements-ci.txt
       - name: pytest (registry, spec, compile, bundle, fingerprint)
         # failures are also written as annotations: readable without signing in (the API's check-run annotations)
         run: |
@@ -50,8 +58,8 @@ jobs:
       WORLDKIT_ALLOW_CPU: "1"
       WORLDKIT_FINGERPRINT: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
       - run: pip install pyyaml
