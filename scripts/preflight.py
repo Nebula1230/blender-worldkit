@@ -1229,7 +1229,7 @@ def _time_ok(x, starts, durs, total, says=None):
 def _sound_source_ok(ctx, name, sources):
     """Can post/sfx.py Library get(name)? Library files, else the procedural generator named by the source."""
     lib = os.environ.get("WORLDKIT_SFX") or ctx.spec_rel((ctx.spec.get("sound") or {}).get("library")) or \
-        os.path.join(REPO, "data", "sfx")
+        os.path.join(os.environ.get("WORLDKIT_DATA") or os.path.join(REPO, "data"), "sfx")
     if os.path.isdir(os.path.join(lib, name)) and os.listdir(os.path.join(lib, name)):
         return True
     src = sources.get(name) or {}

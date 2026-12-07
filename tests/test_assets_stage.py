@@ -546,3 +546,44 @@ def test_final_refuses_latest_asset_versions(tmp_path):
                        capture_output=True, text=True, cwd=tmp_path,
                        env=dict(os.environ, WORLDKIT_ASSET_VERSIONS="latest", WORLDKIT_OUT_ROOT=str(tmp_path)))
     assert r.returncode != 0 and "never a final" in r.stderr
+
+
+def test_library_follows_the_data_root(tmp_path):
+    """2026-12-07: a GPU machine pulls the engine data to $WORLDKIT_DATA (/opt/worldkit/data) but the library looked
+    in <engine>/data/library: every unit was "not found" and the preview failed. The library (and every data path)
+    follows WORLDKIT_DATA; WORLDKIT_LIBRARY still wins."""
+    code = "import sys; sys.path.insert(0, %r); from worldkit import library; print(library.ROOT)" % REPO
+    env = {k: v for k, v in os.environ.items() if k not in ("WORLDKIT_LIBRARY", "WORLDKIT_DATA")}
+    run = lambda **e: subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                     env=dict(env, **e)).stdout.strip()
+    assert run(WORLDKIT_DATA=str(tmp_path)) == str(tmp_path / "library")
+    assert run(WORLDKIT_DATA=str(tmp_path), WORLDKIT_LIBRARY="/x/lib") == "/x/lib"
+    assert run() == os.path.join(REPO, "data", "library")
+
+
+def test_no_data_path_skips_the_data_root():
+    """Guard for the class: engine code never joins <engine>/data/... without $WORLDKIT_DATA on the same line."""
+    import re
+    bad = []
+    for d in ("worldkit", "scripts", "post"):
+        for root, _dirs, files in os.walk(os.path.join(REPO, d)):
+            for f in files:
+                if not f.endswith(".py") or f == "config.py":
+                    continue
+                p = os.path.join(root, f)
+                for i, line in enumerate(open(p, errors="replace"), 1):
+                    if re.search(r'join\((REPO|ENGINE|engine|HERE|ROOT_DIR)\s*,\s*"data"', line) \
+                            and "WORLDKIT_DATA" not in line:
+                        bad.append(f"{os.path.relpath(p, REPO)}:{i}: {line.strip()}")
+    assert not bad, "\n".join(bad)
+
+
+def test_unit_ref_missing_pin_is_named(tmp_path, monkeypatch):
+    """An approved unit missing from the library fails with where it looked; "latest" with no unit at all builds
+    live (None) instead of falling back to a pin that is not there."""
+    from worldkit import library as lib
+    from worldkit import modeling as M
+    monkeypatch.setattr(lib, "ROOT", str(tmp_path))
+    with pytest.raises(KeyError, match="not in the library"):
+        M.unit_ref("room", {"room": {"ref": "model/room@8"}}, "approved")
+    assert M.unit_ref("room", {"room": {"ref": "model/room@8"}}, "latest") is None

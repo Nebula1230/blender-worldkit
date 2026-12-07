@@ -13,7 +13,7 @@ single unit, or swap one (another motion, another headcloth) without regeneratin
     # inside Blender: lib.save_blend(...) / lib.load_blend(...) write/append the units' datablocks
 
 Layout: <root>/<kind>/<name>/item.json (+ the unit's files: .blend, .glb, .json, .npz, .wav, thumb.png).
-root = $WORLDKIT_LIBRARY, else <engine>/data/library. index.json is rebuilt from the item files (never edited).
+root = $WORLDKIT_LIBRARY, else <data root>/library ($WORLDKIT_DATA, else <engine>/data). index.json is rebuilt from the item files (never edited).
 Versions: "kind/name" is the latest; "kind/name@3" a fixed version (each add keeps older versions).
 Every unit records its licence and class (commercial / noncommercial / unknown, see worldkit.registry), its
 source (procedural code + params, prompt, image, capture video, download URL) and its dependencies, so the
@@ -26,7 +26,10 @@ import shutil
 import time
 
 ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ROOT = os.environ.get("WORLDKIT_LIBRARY", os.path.join(ENGINE, "data", "library"))
+# $WORLDKIT_LIBRARY, else <data root>/library with the data root of worldkit.config ($WORLDKIT_DATA: a GPU machine
+# pulls the engine data to /opt/worldkit/data, not into the engine checkout; 2026-12-07 a preview found no unit)
+ROOT = os.environ.get("WORLDKIT_LIBRARY") or os.path.join(os.environ.get("WORLDKIT_DATA") or os.path.join(ENGINE, "data"),
+                                                          "library")
 
 # unit kinds (the smallest reusable pieces) and recipe kinds (compositions of units)
 UNITS = ("body", "head", "hair", "garment", "prop", "material", "texture", "motion", "face", "rig", "model",

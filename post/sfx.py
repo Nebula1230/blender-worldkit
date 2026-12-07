@@ -59,7 +59,7 @@ TOKEN = os.path.expanduser("~/.config/worldkit/freesound_token")
 
 
 def library_dir(S):
-    return os.environ.get("WORLDKIT_SFX") or S.rel(S.d.get("sound", {}).get("library")) or os.path.join(REPO, "data", "sfx")
+    return os.environ.get("WORLDKIT_SFX") or S.rel(S.d.get("sound", {}).get("library")) or os.path.join(os.environ.get("WORLDKIT_DATA") or os.path.join(REPO, "data"), "sfx")
 
 
 _LAST = {}

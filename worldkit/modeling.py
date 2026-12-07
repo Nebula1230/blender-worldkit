@@ -1222,7 +1222,11 @@ def unit_ref(name, lock, mode=None):
         for v in reversed(lib._versions("model", name)):
             if ((lib.get(f"model/{name}@{v}").get("params") or {}).get("qa_verdict")) != "error":
                 return f"model/{name}@{v}"
+        return None                                      # no unit here at all: built live, never a missing pin
     ent = lock.get(name)
+    if ent and not lib.exists(ent["ref"]):
+        raise KeyError(f"asset {name}: approved {ent['ref']} is not in the library at {lib.ROOT} (WORLDKIT_LIBRARY / "
+                       f"WORLDKIT_DATA: is the engine data there?)")
     return ent["ref"] if ent else None
 
 

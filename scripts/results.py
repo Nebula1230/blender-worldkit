@@ -63,7 +63,8 @@ def _out_dir(base, out, out_root=None):
 
 def library_root():
     engine = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.environ.get("WORLDKIT_LIBRARY", os.path.join(engine, "data", "library"))
+    return os.environ.get("WORLDKIT_LIBRARY") or os.path.join(os.environ.get("WORLDKIT_DATA") or os.path.join(engine, "data"),
+                                                              "library")
 
 
 def new_library_units(since, root=None):
