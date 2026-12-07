@@ -103,6 +103,9 @@ medians; `CPU_CORE`, by CPU model, since Vast's cpu_ghz is unreliable), the run'
 and offers are ranked by $ for the whole run; one too slow (under the profile's `min_speed`, or past 80 % of
 `--max-hours`) is dropped. A 4090 on a 2016 Xeon wins a render and loses a review to a slower card on a current CPU.
 `--gpu`, `--min-vram`, `--min-ram`, `--min-cpus` still override. The offers table shows each one's speed and CPU.
+On the machine, the review sheet then fills the card on its own: `assets.py sheet --jobs auto` adds Blender
+workers on one shared queue while the measured VRAM and RAM hold one more (docs/modules.md, the asset stage),
+so one worker's loading and syncing overlaps another's rendering.
 
 **On the machine** (`scripts/cloud_boot.sh`): clones the bundles, pulls data and inputs, pulls `runs/<run>/out` (resume), runs `job.py <job> --<mode> --pack`, pushes `out/` every 2 min and at the end, writes `PUSHED` (the outputs are final), uploads new model files to the model cache (15 min cap, `WK_MODEL_UPLOAD_S`), writes `DONE`/`FAILED`, destroys itself (`--keep` keeps it for debugging). A machine that dies after `PUSHED` (killed during the model-cache upload) loses nothing: `fetch` imports a run with `PUSHED` once its machine is gone. Every way out of the script destroys it: the job's end, a failure, the time cap, and a crash of the script itself (exit trap). SIGTERM is the exception: the host stopping the container (an outbid interruptible), which restarts and resumes, so it only pushes the outputs. A machine whose boot never starts (image pull stuck, broken host) cannot destroy itself: the guard below covers that case, so it needs this computer on.
 

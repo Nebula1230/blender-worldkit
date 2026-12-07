@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -44,7 +45,9 @@ def run_blender(args, slot=True):
     return subprocess.call(cmd)
 
 
-SHEET_JOBS = 3          # Blender processes sharing one GPU for the review views (--jobs auto on a GPU machine)
+SHEET_MAX = 6           # most Blender processes on one machine for the review views (--jobs auto)
+SHEET_HEADROOM = 1.15   # a worker is added only if the card and the RAM hold one more with this margin
+SHEET_POLL = 2.0        # seconds between two looks at the workers
 PREBUILT_FILES = ("assets.blend", "assets.json", "ASSETS.md", "BUILD.json")   # what a review run takes from a laptop build
 
 
@@ -95,43 +98,166 @@ def sheet_parts(out, only=None, jobs=1):
     return [p for p in parts if p]
 
 
-def run_sheet(out, only=None, jobs=1, dry=False):
-    """Render the review views with `jobs` Blender processes at once (sheet_parts), then merge their views.json /
-    views_flat.json. Returns the worst exit code."""
-    parts = sheet_parts(out, only, jobs)
-    if len(parts) <= 1:
-        names = parts[0] if parts else []
-        return run_blender(["sheet", out] + (["--only", ",".join(names)] if only else []) + (["--dry"] if dry else []))
-    procs = []
-    for i, names in enumerate(parts):
-        cmd = [blender(), "-b", "--python-exit-code", "1", "--python", os.path.join(REPO, "worldkit", "modeling.py"),
-               "--", "sheet", out, "--only", ",".join(names), "--part", str(i)] + (["--dry"] if dry else [])
-        if os.environ.get("WORLDKIT_GPU_MACHINE") != "1" and os.path.exists(os.path.join(HERE, "blender_slot.sh")):
-            cmd = [os.path.join(HERE, "blender_slot.sh")] + cmd
-        log = open(os.path.join(out, f"sheet_{i}.log"), "w")
-        print(f"+ sheet part {i}: {', '.join(names)} (log {log.name})", flush=True)
-        procs.append((i, names, subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT), log))
+def sheet_queue(out, only=None):
+    """The shared review queue (worldkit/modeling.py claim): one empty file per asset in OUT/sheet_queue, named
+    "<rank>_<name>", heaviest first (sheet_parts' cost), so the first worker takes a set seen from inside and the
+    memory measured on it is the most any asset will need. Returns (queue dir, names)."""
+    names = [n for part in sheet_parts(out, only, 1) for n in part]
+    q = os.path.join(out, "sheet_queue")
+    import shutil
+    shutil.rmtree(q, ignore_errors=True)
+    os.makedirs(q)
+    for k, n in enumerate(names):
+        open(os.path.join(q, f"{k:04d}_{n}"), "w").close()
+    return q, names
+
+
+def queue_left(q):
+    return len([f for f in os.listdir(q) if f != "taken" and not f.startswith(".")]) if os.path.isdir(q) else 0
+
+
+def may_add(running, warm, left, cap, free_vram_mb, free_ram_mb, per_vram_mb, per_ram_mb, cores_left=None):
+    """Whether the review sheet starts one more Blender worker now (the --jobs auto scheduler, run_sheet): every
+    running worker has rendered (its memory is measured, no load still to come), assets are still waiting, the
+    count is under the cap, and the card and the RAM hold one more worker as big as the biggest so far
+    (SHEET_HEADROOM). A worker that loads, syncs or writes images keeps the CPU busy while another renders: more
+    workers, a busier GPU, until memory says stop."""
+    if running >= cap or left <= 0 or warm < running:
+        return False
+    if running == 0:
+        return True
+    if cores_left is not None and cores_left < 1:
+        return False
+    if per_vram_mb is None or per_ram_mb is None:
+        return False
+    return free_vram_mb >= SHEET_HEADROOM * per_vram_mb and free_ram_mb >= SHEET_HEADROOM * per_ram_mb
+
+
+def _rendered(log_path):
+    """Images a worker has written so far (Blender prints "Saved: '<path>'" after each)."""
+    try:
+        return open(log_path, errors="replace").read().count("Saved:")
+    except OSError:
+        return 0
+
+
+def _vm_hwm_mb(pid):
+    """Peak resident memory of a process and its children (MB), from /proc; 0 if unreadable."""
+    tot = 0
+    pids = [pid]
+    while pids:
+        p = pids.pop()
+        try:
+            for line in open(f"/proc/{p}/status"):
+                if line.startswith("VmHWM:"):
+                    tot += int(line.split()[1]) // 1024
+            for t in os.listdir(f"/proc/{p}/task"):
+                pids += [int(c) for c in open(f"/proc/{p}/task/{t}/children").read().split()]
+        except (OSError, ValueError):
+            pass
+    return tot
+
+
+def _sheet_cmd(out, i, q, only, dry):
+    cmd = [blender(), "-b", "--python-exit-code", "1", "--python", os.path.join(REPO, "worldkit", "modeling.py"),
+           "--", "sheet", out, "--queue", q, "--part", str(i)] + \
+          (["--only", ",".join(sorted(only))] if only else []) + (["--dry"] if dry else [])
+    if os.environ.get("WORLDKIT_GPU_MACHINE") != "1" and os.path.exists(os.path.join(HERE, "blender_slot.sh")):
+        cmd = [os.path.join(HERE, "blender_slot.sh")] + cmd
+    return cmd
+
+
+def run_sheet(out, only=None, jobs=1, dry=False, poll=SHEET_POLL):
+    """Render the review views with Blender workers sharing one queue (sheet_queue; each takes the next asset
+    when it is free, so none waits on a slow part while the others idle), then merge their views_<i>.json /
+    views_flat_<i>.json. jobs: an int starts that many workers at once; "auto" starts one, measures its VRAM
+    and RAM once it has rendered, and adds workers while may_add says the machine holds one more. A worker that
+    dies is replaced while assets wait and it had taken one (a crash at start-up is not retried). Returns the
+    worst exit code."""
+    q, names = sheet_queue(out, only)
+    auto = jobs == "auto"
+    cap = min(len(names), SHEET_MAX) if auto else max(1, min(int(jobs), len(names) or 1))
+    hw = None
+    if auto:
+        import gpuplan
+        hw = gpuplan.detect(out)
+        cap = max(1, min(cap, (hw.get("cpu_cores") or 4) // 4 or 1))
+        base_used = sum(gpuplan.live_used(hw).values())
+        total = sum(g["vram_mb"] for g in hw["gpus"])
+        margin = sum(gpuplan.margin_mb(g["vram_mb"]) for g in hw["gpus"])
+        if not hw["gpus"]:
+            cap = 1
+    workers, done = [], []
+    per_vram = per_ram = None
     rc = 0
+
+    def start():
+        i = len(workers) + len(done)
+        log = open(os.path.join(out, f"sheet_{i}.log"), "w")
+        pr = subprocess.Popen(_sheet_cmd(out, i, q, only, dry), stdout=log, stderr=subprocess.STDOUT)
+        print(f"+ sheet worker {i} ({queue_left(q)} asset(s) waiting, log {log.name})", flush=True)
+        workers.append((i, pr, log))
+
+    def taken_by(i):
+        t = os.path.join(q, "taken")
+        return [f.split("_", 1)[1].rsplit(".", 1)[0] for f in sorted(os.listdir(t) if os.path.isdir(t) else [])
+                if f.rsplit(".", 1)[-1] == str(i)]                 # in the order taken (rank)
+    start()
+    if not auto:
+        while len(workers) < cap:
+            start()
+    while workers:
+        for w in list(workers):
+            i, pr, log = w
+            code = pr.poll()
+            if code is None:
+                continue
+            workers.remove(w)
+            log.close()
+            done.append((i, code))
+            rc = max(rc, code)
+            if code and queue_left(q) and taken_by(i) and not workers:
+                print(f"   worker {i} died (exit {code}) on {taken_by(i)[-1]}: a new one takes the rest", flush=True)
+                start()
+        if auto and workers:
+            warm = sum(1 for i, _, _ in workers if _rendered(os.path.join(out, f"sheet_{i}.log")) > 0)
+            free_vram = 0
+            if warm == len(workers):                    # all rendered: each holds its scene on the card
+                used = sum(gpuplan.live_used(hw).values())
+                per_vram = max(per_vram or 0, (used - base_used) / len(workers))
+                per_ram = max([per_ram or 0] + [_vm_hwm_mb(pr.pid) for _, pr, _ in workers])
+                free_vram = total - margin - used
+            if may_add(len(workers), warm, queue_left(q), cap, free_vram, gpuplan.ram_free_now(hw), per_vram,
+                       per_ram):
+                print(f"   adding a worker: {per_vram:.0f} MB VRAM / {per_ram:.0f} MB RAM each so far, "
+                      f"{free_vram:.0f} MB VRAM free", flush=True)
+                start()
+        if workers:
+            time.sleep(poll)
     views, flat = {}, {}
-    for i, names, pr, log in procs:
-        code = pr.wait()
-        log.close()
-        rc = max(rc, code)
+    for i, code in sorted(done):
         for name, into in ((f"views_{i}.json", views), (f"views_flat_{i}.json", flat)):
             p = os.path.join(out, name)
             if os.path.exists(p):
                 into.update(json.load(open(p)))
                 os.remove(p)
         tail = open(os.path.join(out, f"sheet_{i}.log"), errors="replace").read().splitlines()
-        print(f"== sheet part {i} ({', '.join(names)}): exit {code}", flush=True)
+        print(f"== sheet worker {i} ({', '.join(taken_by(i)) or 'nothing'}): exit {code}", flush=True)
         for line in tail:
             if line.startswith(("[modeling]", "Traceback", "RuntimeError", "Error")) or "FLAT VIEW" in line:
                 print("   " + line, flush=True)
         if code:
             print("\n".join("   " + x for x in tail[-30:]), flush=True)
+    missing = sorted(set(names) - set(views))
+    if missing and not rc:
+        print(f"   not rendered: {', '.join(missing)}", flush=True)
+        rc = 1
+    print(f"== review sheet: {len(views)}/{len(names)} asset(s), {len(done)} worker(s)", flush=True)
     json.dump(views, open(os.path.join(out, "views.json"), "w"), indent=1)
     if not dry:
         json.dump(flat, open(os.path.join(out, "views_flat.json"), "w"), indent=1)
+    import shutil
+    shutil.rmtree(q, ignore_errors=True)
     return rc
 
 
@@ -257,7 +383,7 @@ def main(argv=None):
     if cmd == "sheet":
         out = os.path.abspath(rest[0])
         jobs = opt("--jobs") or ("auto" if os.environ.get("WORLDKIT_GPU_MACHINE") == "1" else "1")
-        jobs = SHEET_JOBS if jobs == "auto" else int(jobs)
+        jobs = jobs if jobs == "auto" else int(jobs)
         rc = run_sheet(out, set(only.split(",")) if only else None, jobs, dry="--dry" in rest)
         if rc == 0 and "--dry" not in rest:
             print("SHEET", contact(out), flush=True)

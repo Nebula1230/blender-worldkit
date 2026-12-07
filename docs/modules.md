@@ -228,9 +228,17 @@ prototypes included: reads as snow or stars), `glass_lead` (a stained glass over
   the GPU and lays out `ASSET_SHEET.png`; the run's library units come back with the results. A rendered view with a
   luminance spread under `FLAT_STD` (one colour edge to edge) is logged `FLAT VIEW` and listed in
   `views_flat.json`. The sheet runs on the GPU for real (`gpu.use_gpu(scene)` sets `scene.cycles.device`, every
-  render loop calls `gpu.assert_on_gpu`) and in parallel: `assets.py sheet --jobs N|auto` (auto = 3 on a GPU
-  machine) splits the assets into balanced groups (sets weigh most), one Blender process each on the same GPU, and
-  merges their `views.json`.
+  render loop calls `gpu.assert_on_gpu`) and in parallel: `assets.py sheet --jobs N|auto` writes one queue file per
+  asset (`OUT/sheet_queue`, heaviest first: sets seen from inside weigh most) and Blender workers on the same GPU
+  each take the next asset when free (`modeling.claim`, an atomic rename), so none idles while another finishes a
+  long part; the parent merges their `views.json`. `--jobs N` starts N at once; `auto` (default on a GPU machine)
+  starts one, and once every running worker has rendered it measures their VRAM (nvidia-smi over the start) and RAM
+  (peak RSS) and adds one more while the card and the RAM hold one as big as the biggest with 15 % to spare
+  (`assets.may_add`; at most 6, and one per 4 CPU cores): a worker loading the file, syncing a scene or writing
+  images keeps the CPU busy while another renders. A set's cameras and frames render in one worker with Cycles'
+  persistent data on (its BVH and textures stay synced between views). A worker killed on an asset is replaced
+  while assets wait (that asset is reported not rendered, the exit code fails); one that dies before taking
+  anything is not restarted.
   Set views render at `modeling.SET_REVIEW` (1080 px wide, 256 samples: the delivery frame), others at `REVIEW`
   (720 px, 64). `JOB_REPORT.md` records the build and sheet seconds and the GPU's utilisation over the sheet
   (`gpu.Utilization`: mean, share of time busy, peak, memory; nvidia-smi sampled every 0.5 s).

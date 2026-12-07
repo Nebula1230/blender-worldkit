@@ -1527,14 +1527,39 @@ def markdown(report):
     return "\n".join(L) + "\n"
 
 
-def stage_sheet(out, only=None, dry=False, part=""):
+def claim(queue_dir, worker):
+    """The next asset of a shared review queue (scripts/assets.py sheet: one file per asset, named "<rank>_<name>",
+    heaviest first), taken by moving its file into queue_dir/taken (atomic: two workers never get the same one).
+    None when the queue is empty."""
+    taken = os.path.join(queue_dir, "taken")
+    os.makedirs(taken, exist_ok=True)
+    for f in sorted(x for x in os.listdir(queue_dir) if not x.startswith(".") and x != "taken"):
+        try:
+            os.rename(os.path.join(queue_dir, f), os.path.join(taken, f"{f}.{worker}"))
+        except FileNotFoundError:                                  # another worker took it first
+            continue
+        return f.split("_", 1)[1]
+    return None
+
+
+def stage_sheet(out, only=None, dry=False, part="", queue=None):
     """Review views of every built asset (OUT/assets.blend from stage_build). part: a parallel worker's suffix
     (scripts/assets.py sheet --jobs): it writes views_<part>.json / views_flat_<part>.json for the parent to
-    merge."""
+    merge. queue: a shared queue directory (claim): the worker renders the assets it takes, one at a time, until
+    the queue is empty, so workers started later share what is left. Renders keep Cycles' persistent data: the
+    next camera or frame of the same set reuses its synced scene (BVH, textures) instead of rebuilding it."""
     rep = json.load(open(os.path.join(out, "assets.json")))
     views = {}
     import bpy
-    for name, r in rep.items():
+    bpy.context.scene.render.use_persistent_data = True
+
+    def todo():
+        if queue:
+            while (n := claim(queue, part or "0")) is not None:
+                yield n, rep[n]
+            return
+        yield from rep.items()
+    for name, r in todo():
         if (only and name not in only) or "error" in r:
             continue
         rf = (r.get("entry") or {}).get("review_frame")
@@ -1592,7 +1617,8 @@ def main(argv):
         if not dry:
             gpu.use_gpu(bpy.context.scene)
         part = argv[argv.index("--part") + 1] if "--part" in argv else ""
-        stage_sheet(out, only, dry=dry, part=part)
+        queue = argv[argv.index("--queue") + 1] if "--queue" in argv else None
+        stage_sheet(out, only, dry=dry, part=part, queue=queue)
     else:
         raise SystemExit(f"modeling: unknown command {cmd} (build | sheet)")
 
