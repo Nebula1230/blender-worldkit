@@ -232,13 +232,20 @@ prototypes included: reads as snow or stars), `glass_lead` (a stained glass over
   asset (`OUT/sheet_queue`, heaviest first: sets seen from inside weigh most) and Blender workers on the same GPU
   each take the next asset when free (`modeling.claim`, an atomic rename), so none idles while another finishes a
   long part; the parent merges their `views.json`. `--jobs N` starts N at once; `auto` (default on a GPU machine)
-  starts one, and once every running worker has rendered it measures their VRAM (nvidia-smi over the start) and RAM
-  (peak RSS) and adds one more while the card and the RAM hold one as big as the biggest with 15 % to spare
-  (`assets.may_add`; at most 6, and one per 4 CPU cores): a worker loading the file, syncing a scene or writing
-  images keeps the CPU busy while another renders. A set's cameras and frames render in one worker with Cycles'
-  persistent data on (its BVH and textures stay synced between views). A worker killed on an asset is replaced
-  while assets wait (that asset is reported not rendered, the exit code fails); one that dies before taking
-  anything is not restarted.
+  starts one, and once every running worker has rendered it measures each worker's own VRAM peak (nvidia-smi per
+  process; the card total over the workers when the container hides PIDs) and RAM (peak RSS) and adds one more
+  while the card and the RAM hold one 40 % bigger than the biggest so far (`assets.may_add`, `SHEET_HEADROOM`; at
+  most 6, and one per 4 CPU cores): a worker loading the file, syncing a scene or writing images keeps the CPU busy
+  while another renders. A set's cameras and frames render in one worker with Cycles' persistent data on (its BVH
+  and textures stay synced between views).
+  **Crashes:** a worker records each finished asset at once (`views_<i>.json`); if it dies (2026-12-07: six
+  workers on a 16 GB card, the Escher room hit CUDA "illegal memory access"), what it finished is kept, the asset it
+  was on is retried once, **alone** on the card, after the queue is done and every other worker has exited, and no
+  worker is added after a crash. A second crash of that asset: reported not rendered, the exit code fails. A worker
+  that dies before taking anything is not restarted. The contact sheet is laid out from what rendered either way.
+  **Resume:** the machine pushes its outputs every 2 min; `cloud.py launch --resume RUN` (same commits) or a new
+  run `--seed RUN` brings them back, and the sheet keeps every asset whose images are all newer than
+  `assets.blend` (rendered from this build: `assets.sheet_done`), rendering only the rest; `--fresh` renders all.
   Set views render at `modeling.SET_REVIEW` (1080 px wide, 256 samples: the delivery frame), others at `REVIEW`
   (720 px, 64). `JOB_REPORT.md` records the build and sheet seconds and the GPU's utilisation over the sheet
   (`gpu.Utilization`: mean, share of time busy, peak, memory; nvidia-smi sampled every 0.5 s).

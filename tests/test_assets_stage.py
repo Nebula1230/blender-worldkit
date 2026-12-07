@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "scripts"))
@@ -80,28 +81,55 @@ def test_sheet_parts_balance_the_heavy_sets(tmp_path):
 
 class FakeWorker:
     """A review-sheet worker (modeling.py sheet --queue) without Blender: one poll loads, then each poll claims and
-    "renders" one asset from the shared queue (a Saved: line in its log, its scene on the fake card), and when the
-    queue is empty it writes views_<i>.json / views_flat_<i>.json and exits. die_after: exit 137 after that many
-    assets, without writing its views (a crash)."""
+    "renders" one asset from the shared queue (a Saved: line in its log, its scene on the fake card, views_<i>.json
+    rewritten after every asset like the real one), and exits when the queue is empty.
+    die_after: {worker: n} exit 137 after n assets, before taking another (n = 0: a crash at start-up).
+    die_on: {asset: k} the next k workers that take this asset crash while rendering it (CUDA "illegal memory
+    access"). heavy: {asset: MiB} that asset's VRAM (else per_mb), reported per process like nvidia-smi."""
     smi = None
     per_mb = 0
     die_after = {}
+    die_on = {}
+    heavy = {}
     started = []
+    live = 0
+    live_at_start = []
 
     def __init__(self, cmd, stdout=None, stderr=None):
         from worldkit import modeling as M
         self.M, self.cmd, self.log = M, cmd, stdout
         self.out, self.i = cmd[cmd.index("sheet") + 1], cmd[cmd.index("--part") + 1]
         self.q = cmd[cmd.index("--queue") + 1]
-        self.t, self.views, self.code, self.pid = 0, {}, None, os.getpid()
+        self.t, self.views, self.code = 0, {}, None
+        self.pid, self.mb = 4_000_000 + len(FakeWorker.started), 0
         assert "--dry" not in cmd and "--only" not in cmd
         FakeWorker.started.append(self.i)
+        FakeWorker.live += 1
+        FakeWorker.live_at_start.append(FakeWorker.live)
 
-    def _used(self, d):
+    def _card(self, mb):
+        """This process now holds `mb` MiB on the fake card (0: it exited)."""
         if self.smi:
             s = json.load(open(self.smi))
-            s["used"]["0"] += d
+            s["used"]["0"] += mb - self.mb
+            apps = s.setdefault("apps", {})
+            if mb:
+                apps[str(self.pid)] = mb
+            else:
+                apps.pop(str(self.pid), None)
             json.dump(s, open(self.smi, "w"))
+        self.mb = mb
+
+    def _exit(self, code):
+        self.code = code
+        self._card(0)
+        FakeWorker.live -= 1
+        return code
+
+    def _save(self):
+        json.dump(self.views, open(os.path.join(self.out, f"views_{self.i}.json"), "w"))
+        flat = {p: 0.001 for p in self.views.get("crane", [])}
+        json.dump(flat, open(os.path.join(self.out, f"views_flat_{self.i}.json"), "w"))
 
     def poll(self):
         if self.code is not None:
@@ -110,22 +138,22 @@ class FakeWorker:
         if self.t == 1:
             return None                                     # loading the file
         if len(self.views) == self.die_after.get(self.i, -1):
-            self.code = 137
-            self._used(-self.per_mb if self.views else 0)
-            return self.code
+            return self._exit(137)
         n = self.M.claim(self.q, self.i)
         if n is None:
-            json.dump(self.views, open(os.path.join(self.out, f"views_{self.i}.json"), "w"))
-            flat = {"crane.png": 0.001} if "crane" in self.views else {}
-            json.dump(flat, open(os.path.join(self.out, f"views_flat_{self.i}.json"), "w"))
-            self._used(-self.per_mb if self.views else 0)
-            self.code = 0
-            return 0
-        if not self.views:
-            self._used(self.per_mb)                         # its scene now held on the card
-        self.views[n] = [f"{n}.png"]
-        self.log.write(f"Saved: '{n}.png'\n")
+            self._save()
+            return self._exit(0)
+        self._card(max(self.mb, self.heavy.get(n, self.per_mb)))   # its scene now held on the card
+        if self.die_on.get(n, 0) > 0:
+            self.die_on[n] -= 1
+            return self._exit(137)                          # died rendering n: n never saved
+        img = os.path.join(self.out, "views", n, f"{n}.png")
+        os.makedirs(os.path.dirname(img), exist_ok=True)
+        open(img, "w").close()
+        self.views[n] = [img]
+        self.log.write(f"Saved: '{img}'\n")
         self.log.flush()
+        self._save()
         return None
 
 
@@ -133,7 +161,10 @@ def _fake_sheet(tmp_path, monkeypatch, names, **kw):
     import assets as A
     rep = {n: {"entry": {"role": "set" if n.startswith("room") else "prop"}} for n in names}
     (tmp_path / "assets.json").write_text(json.dumps(rep))
+    (tmp_path / "assets.blend").write_text("build")                  # the build: older than any view
+    os.utime(tmp_path / "assets.blend", (time.time() - 3600, time.time() - 3600))
     FakeWorker.started, FakeWorker.die_after, FakeWorker.smi, FakeWorker.per_mb = [], {}, None, 0
+    FakeWorker.die_on, FakeWorker.heavy, FakeWorker.live, FakeWorker.live_at_start = {}, {}, 0, []
     for k, v in kw.items():
         setattr(FakeWorker, k, v)
     monkeypatch.setattr(A.subprocess, "Popen", FakeWorker)
@@ -150,7 +181,7 @@ def test_run_sheet_merges_the_workers(tmp_path, monkeypatch):
     assert FakeWorker.started == ["0", "1", "2"]
     views = json.loads((tmp_path / "views.json").read_text())
     assert sorted(views) == ["books", "crane", "room"]
-    assert json.loads((tmp_path / "views_flat.json").read_text()) == {"crane.png": 0.001}
+    assert json.loads((tmp_path / "views_flat.json").read_text()) == {str(tmp_path / "views/crane/crane.png"): 0.001}
     assert not list(tmp_path.glob("views_[0-9]*.json")) and not (tmp_path / "sheet_queue").exists()
 
 
@@ -203,16 +234,108 @@ def test_run_sheet_auto_fills_the_card(tmp_path, monkeypatch):
     assert sorted(json.loads((tmp_path / "views.json").read_text())) == sorted(names)
 
 
-def test_run_sheet_replaces_a_dead_worker(tmp_path, monkeypatch):
-    """A worker killed on an asset (exit 137): that asset is reported missing, a new worker takes the rest, the
-    exit code says it failed. A worker that dies before taking anything is not restarted (no endless loop)."""
-    A = _fake_sheet(tmp_path, monkeypatch, ("room", "books", "crane"), die_after={"0": 1})
+def test_run_sheet_retries_a_crashed_asset_alone(tmp_path, monkeypatch):
+    """2026-12-07: a worker crashed on the Escher room (CUDA illegal memory access, six workers on a 16 GB card) and
+    the room was simply missing. Now what the worker finished is kept, the asset it was on is retried once, alone,
+    after the queue is done; the run succeeds if the retry does."""
+    A = _fake_sheet(tmp_path, monkeypatch, ("room", "books", "crane"), die_on={"books": 1})
+    assert A.run_sheet(str(tmp_path), None, 1, poll=0) == 0
+    assert FakeWorker.started == ["0", "1", "2"]                   # 0 dies on books, 1 takes crane, 2 retries books
+    assert sorted(json.loads((tmp_path / "views.json").read_text())) == ["books", "crane", "room"]
+
+
+def test_run_sheet_reports_an_asset_that_crashes_twice(tmp_path, monkeypatch):
+    A = _fake_sheet(tmp_path, monkeypatch, ("room", "books", "crane"), die_on={"books": 2})
     assert A.run_sheet(str(tmp_path), None, 1, poll=0) == 137
-    assert FakeWorker.started == ["0", "1"]
-    assert sorted(json.loads((tmp_path / "views.json").read_text())) == ["books", "crane"]
+    assert FakeWorker.started == ["0", "1", "2"]                   # one retry, not more
+    assert sorted(json.loads((tmp_path / "views.json").read_text())) == ["crane", "room"]
+
+
+def test_run_sheet_does_not_restart_a_start_up_crash(tmp_path, monkeypatch):
+    """A worker that dies before taking anything is not restarted (no endless loop)."""
     A = _fake_sheet(tmp_path, monkeypatch, ("room", "books"), die_after={"0": 0})
     assert A.run_sheet(str(tmp_path), None, 1, poll=0) == 137
     assert FakeWorker.started == ["0"]
+
+
+def test_run_sheet_retry_waits_for_the_others(tmp_path, monkeypatch):
+    """Several workers: the crashed asset is retried by a worker running alone on the card (the others have
+    exited), and nothing the other workers rendered is lost."""
+    names = ["room_a", "room_b"] + [f"prop{k}" for k in range(6)]
+    A = _fake_sheet(tmp_path, monkeypatch, names, die_on={"room_b": 1})
+    assert A.run_sheet(str(tmp_path), None, 3, poll=0) == 0
+    assert FakeWorker.live_at_start[-1] == 1                       # the retry started alone
+    assert sorted(json.loads((tmp_path / "views.json").read_text())) == sorted(names)
+
+
+def test_run_sheet_resumes_what_this_build_rendered(tmp_path, monkeypatch):
+    """A run that stopped part-way (a crash twice, a machine gone; its outputs were pushed as it went and come back
+    with launch --resume): the next sheet renders only what is missing, keeps the rest, and a rebuild
+    (assets.blend newer than the views) or --fresh renders everything again."""
+    A = _fake_sheet(tmp_path, monkeypatch, ("room", "books", "crane"), die_on={"books": 2})
+    assert A.run_sheet(str(tmp_path), None, 1, poll=0) == 137
+    FakeWorker.started = []
+    assert A.run_sheet(str(tmp_path), None, 1, poll=0) == 0
+    assert FakeWorker.started == ["0"]                               # one worker, for books only
+    assert sorted(json.loads((tmp_path / "views.json").read_text())) == ["books", "crane", "room"]
+    assert not (tmp_path / "sheet_queue").exists()
+    FakeWorker.started = []
+    assert A.run_sheet(str(tmp_path), None, 1, poll=0) == 0 and FakeWorker.started == []   # all there: no worker
+    assert sorted(json.loads((tmp_path / "views.json").read_text())) == ["books", "crane", "room"]
+    FakeWorker.started = []
+    assert A.run_sheet(str(tmp_path), None, 1, poll=0, fresh=True) == 0 and FakeWorker.started == ["0"]
+    os.utime(tmp_path / "assets.blend", (time.time() + 60, time.time() + 60))   # rebuilt: every view is stale
+    FakeWorker.started = []
+    assert A.run_sheet(str(tmp_path), None, 1, poll=0) == 0 and FakeWorker.started == ["0"]
+
+
+def test_run_sheet_resumes_an_interrupted_worker(tmp_path, monkeypatch):
+    """The machine went away mid-sheet: views_<i>.json (written after every asset, pushed to storage) still list
+    what that worker finished; they are kept, with their images found under OUT/views/<name>/ even when the
+    recorded path was another machine's."""
+    A = _fake_sheet(tmp_path, monkeypatch, ("room", "books", "crane"))
+    img = tmp_path / "views" / "room" / "room.png"
+    img.parent.mkdir(parents=True)
+    img.write_text("")
+    (tmp_path / "views_3.json").write_text(json.dumps({"room": ["/workspace/out/assets/views/room/room.png"]}))
+    assert A.run_sheet(str(tmp_path), None, 1, poll=0) == 0
+    assert FakeWorker.started == ["0"]
+    v = json.loads((tmp_path / "views.json").read_text())
+    assert sorted(v) == ["books", "crane", "room"] and v["room"] == [str(img)]
+    assert not (tmp_path / "views_3.json").exists()
+
+
+def test_run_sheet_auto_sizes_by_the_biggest_worker(tmp_path, monkeypatch):
+    """--jobs auto sizes the next worker by the biggest worker's own VRAM (nvidia-smi per process), not the
+    average: a 8 GB room next to a 3 GB one leaves room for 2 workers on 24 GB, not 3."""
+    smi = tmp_path / "smi.json"
+    smi.write_text(json.dumps({"used": {"0": 0}, "apps": {}}))
+    hwp = tmp_path / "hw.json"
+    hwp.write_text(json.dumps({"gpus": [{"index": 0, "name": "RTX 4090", "vram_mb": 24576, "used_mb": 0}],
+                               "cpu_cores": 32, "ram_mb": 65536, "ram_free_mb": 50000, "disk_free_gb": 100}))
+    monkeypatch.setenv("WORLDKIT_HW_PROFILE", str(hwp))
+    monkeypatch.setenv("WORLDKIT_FAKE_SMI", str(smi))
+    names = ["room_a", "room_b"] + [f"prop{k:02d}" for k in range(8)]
+    A = _fake_sheet(tmp_path, monkeypatch, names, smi=str(smi), per_mb=3000, heavy={"room_a": 8000})
+    assert A.run_sheet(str(tmp_path), None, "auto", poll=0) == 0
+    assert FakeWorker.started == ["0", "1"]
+    assert sorted(json.loads((tmp_path / "views.json").read_text())) == sorted(names)
+
+
+def test_run_sheet_adds_no_worker_after_a_crash(tmp_path, monkeypatch):
+    """A crash means memory was short: --jobs auto stops growing (the retry still runs, alone)."""
+    smi = tmp_path / "smi.json"
+    smi.write_text(json.dumps({"used": {"0": 0}, "apps": {}}))
+    hwp = tmp_path / "hw.json"
+    hwp.write_text(json.dumps({"gpus": [{"index": 0, "name": "RTX 4090", "vram_mb": 24576, "used_mb": 0}],
+                               "cpu_cores": 32, "ram_mb": 65536, "ram_free_mb": 50000, "disk_free_gb": 100}))
+    monkeypatch.setenv("WORLDKIT_HW_PROFILE", str(hwp))
+    monkeypatch.setenv("WORLDKIT_FAKE_SMI", str(smi))
+    names = ["room_a"] + [f"prop{k:02d}" for k in range(12)]
+    A = _fake_sheet(tmp_path, monkeypatch, names, smi=str(smi), per_mb=2000, die_on={"prop00": 1})
+    assert A.run_sheet(str(tmp_path), None, "auto", poll=0) == 0
+    assert FakeWorker.live_at_start[-1] == 1 and max(FakeWorker.live_at_start) <= 2
+    assert sorted(json.loads((tmp_path / "views.json").read_text())) == sorted(names)
 
 
 def test_sheet_workers_reuse_the_synced_scene():

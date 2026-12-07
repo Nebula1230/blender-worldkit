@@ -3,7 +3,8 @@
 
     python3 scripts/assets.py check  ASSETS_SRC                       # the list: plug-ins, params, roles, sizes
     python3 scripts/assets.py build  ASSETS_SRC OUT [--only a,b]      # model, deepen, QA, store (Blender, CPU)
-    python3 scripts/assets.py sheet  OUT [--only a,b] [--jobs N|auto] [--dry]   # review views (GPU) + ASSET_SHEET.png
+    python3 scripts/assets.py sheet  OUT [--only a,b] [--jobs N|auto] [--dry] [--fresh]   # review views (GPU) +
+                                      # ASSET_SHEET.png; resumes: views this build already rendered are kept
     python3 scripts/assets.py contact OUT                             # redo ASSET_SHEET.png from the rendered views
     python3 scripts/assets.py status --job job.json                   # approved / latest / verdict per asset
     python3 scripts/assets.py approve --job job.json a,b | --all-ok    # pin them in <project>/assets.lock.json
@@ -15,6 +16,7 @@ The laptop builds through scripts/blender_slot.sh (memory cap) and never renders
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -46,7 +48,8 @@ def run_blender(args, slot=True):
 
 
 SHEET_MAX = 6           # most Blender processes on one machine for the review views (--jobs auto)
-SHEET_HEADROOM = 1.15   # a worker is added only if the card and the RAM hold one more with this margin
+SHEET_HEADROOM = 1.4    # a worker is added only if the card and the RAM hold one more this much bigger than
+                        # the biggest so far (the next asset it takes may be heavier; 1.15 crashed a 16 GB card)
 SHEET_POLL = 2.0        # seconds between two looks at the workers
 PREBUILT_FILES = ("assets.blend", "assets.json", "ASSETS.md", "BUILD.json")   # what a review run takes from a laptop build
 
@@ -124,17 +127,60 @@ def sheet_parts(out, only=None, jobs=1):
     return [p for p in parts if p]
 
 
-def sheet_queue(out, only=None):
+def sheet_done(out, names):
+    """The review views already rendered from THIS build, kept across machines (a run's outputs are pushed to
+    storage every WK_SYNC_EVERY s and pulled back by `cloud.py launch --resume`): the merged views.json and the
+    per-worker views_<i>.json an interrupted worker left (written after every asset). An asset counts when every
+    one of its images exists and is newer than OUT/assets.blend (a rebuild rewrites it: older views are stale).
+    Returns (views {name: [paths]}, flat {path: spread}); the per-worker files read are removed (merged here)."""
+    blend = os.path.join(out, "assets.blend")
+    if not os.path.exists(blend):
+        return {}, {}
+    t_build = os.path.getmtime(blend)
+    seen, flat = {}, {}
+    files = [f for f in sorted(os.listdir(out)) if re.fullmatch(r"views(_\d+)?\.json", f)]
+    for f in files:
+        try:
+            seen.update(json.load(open(os.path.join(out, f))))
+        except (OSError, ValueError):
+            pass
+        fp = os.path.join(out, f.replace("views", "views_flat", 1))
+        try:
+            flat.update(json.load(open(fp)))
+        except (OSError, ValueError):
+            pass
+    for f in files:
+        if f != "views.json":
+            os.remove(os.path.join(out, f))
+            fp = os.path.join(out, f.replace("views", "views_flat", 1))
+            if os.path.exists(fp):
+                os.remove(fp)
+
+    def at(n, p):                                   # as recorded, else under OUT/views/<name>/ (another machine's
+        q = p if os.path.isabs(p) else os.path.join(out, p)            # absolute path: fetched or pulled here)
+        return q if os.path.exists(q) else os.path.join(out, "views", n, os.path.basename(p))
+    views = {}
+    for n, ps in seen.items():
+        here = [at(n, p) for p in ps]
+        if n in names and here and all(os.path.exists(p) and os.path.getmtime(p) >= t_build for p in here):
+            views[n] = here
+    moved = {p: at(n, p) for n, ps in seen.items() if n in views for p in ps}
+    return views, {moved[p]: v for p, v in flat.items() if p in moved}
+
+
+def sheet_queue(out, only=None, skip=()):
     """The shared review queue (worldkit/modeling.py claim): one empty file per asset in OUT/sheet_queue, named
     "<rank>_<name>", heaviest first (sheet_parts' cost), so the first worker takes a set seen from inside and the
-    memory measured on it is the most any asset will need. Returns (queue dir, names)."""
+    memory measured on it is the most any asset will need; `skip`: assets already rendered (sheet_done). Returns
+    (queue dir, names: every asset of the sheet, skipped ones included)."""
     names = [n for part in sheet_parts(out, only, 1) for n in part]
     q = os.path.join(out, "sheet_queue")
     import shutil
     shutil.rmtree(q, ignore_errors=True)
     os.makedirs(q)
     for k, n in enumerate(names):
-        open(os.path.join(q, f"{k:04d}_{n}"), "w").close()
+        if n not in skip:
+            open(os.path.join(q, f"{k:04d}_{n}"), "w").close()
     return q, names
 
 
@@ -193,14 +239,29 @@ def _sheet_cmd(out, i, q, only, dry):
     return cmd
 
 
-def run_sheet(out, only=None, jobs=1, dry=False, poll=SHEET_POLL):
+def run_sheet(out, only=None, jobs=1, dry=False, poll=SHEET_POLL, fresh=False):
     """Render the review views with Blender workers sharing one queue (sheet_queue; each takes the next asset
     when it is free, so none waits on a slow part while the others idle), then merge their views_<i>.json /
-    views_flat_<i>.json. jobs: an int starts that many workers at once; "auto" starts one, measures its VRAM
-    and RAM once it has rendered, and adds workers while may_add says the machine holds one more. A worker that
-    dies is replaced while assets wait and it had taken one (a crash at start-up is not retried). Returns the
-    worst exit code."""
-    q, names = sheet_queue(out, only)
+    views_flat_<i>.json (written after every asset). jobs: an int starts that many workers at once; "auto" starts
+    one, measures it once it has rendered, and adds workers while may_add says the machine holds one more as big as
+    the biggest worker so far (its own VRAM peak, nvidia-smi per process; the card total over the workers when the
+    container hides PIDs).
+    A worker that dies: what it finished is kept; the asset it was on is retried once, ALONE, after the queue is
+    done and every other worker has exited (2026-12-07: six workers on a 16 GB card, the Escher room hit "illegal
+    memory access" and was simply missing); no worker is added after a crash. Resumes: assets whose views this
+    build already rendered (sheet_done: an earlier machine of the run, pushed to storage as it went) are kept, not
+    rendered again, unless `fresh`. Returns 0 when every asset has its views, else the crash's exit code (1 if
+    none)."""
+    all_names = [n for part in sheet_parts(out, only, 1) for n in part]
+    kept, kept_flat = ({}, {}) if fresh or dry else sheet_done(out, set(all_names))
+    if kept:
+        print(f"== resume: {len(kept)} asset(s) already rendered from this build: {', '.join(sorted(kept))}",
+              flush=True)
+    q, names = sheet_queue(out, only, set(kept))
+    if not queue_left(q):
+        workers_needed = False
+    else:
+        workers_needed = True
     auto = jobs == "auto"
     cap = min(len(names), SHEET_MAX) if auto else max(1, min(int(jobs), len(names) or 1))
     hw = None
@@ -215,24 +276,35 @@ def run_sheet(out, only=None, jobs=1, dry=False, poll=SHEET_POLL):
             cap = 1
     workers, done = [], []
     per_vram = per_ram = None
-    rc = 0
+    peak_pid = {}                                       # worker pid -> its VRAM peak (MiB) seen so far
+    retried, pending, failed = set(), [], {}            # crashed assets: to retry alone / failed twice (-> exit)
+    alone = False
 
     def start():
         i = len(workers) + len(done)
         log = open(os.path.join(out, f"sheet_{i}.log"), "w")
         pr = subprocess.Popen(_sheet_cmd(out, i, q, only, dry), stdout=log, stderr=subprocess.STDOUT)
-        print(f"+ sheet worker {i} ({queue_left(q)} asset(s) waiting, log {log.name})", flush=True)
+        print(f"+ sheet worker {i} ({queue_left(q)} asset(s) waiting{', alone: a retry' if alone else ''}, "
+              f"log {log.name})", flush=True)
         workers.append((i, pr, log))
 
     def taken_by(i):
         t = os.path.join(q, "taken")
         return [f.split("_", 1)[1].rsplit(".", 1)[0] for f in sorted(os.listdir(t) if os.path.isdir(t) else [])
                 if f.rsplit(".", 1)[-1] == str(i)]                 # in the order taken (rank)
-    start()
-    if not auto:
-        while len(workers) < cap:
-            start()
-    while workers:
+
+    def finished_by(i):
+        p = os.path.join(out, f"views_{i}.json")
+        try:
+            return set(json.load(open(p)))
+        except (OSError, ValueError):
+            return set()
+    if workers_needed:
+        start()
+        if not auto:
+            while len(workers) < cap and queue_left(q):
+                start()
+    while workers or pending:
         for w in list(workers):
             i, pr, log = w
             code = pr.poll()
@@ -241,26 +313,51 @@ def run_sheet(out, only=None, jobs=1, dry=False, poll=SHEET_POLL):
             workers.remove(w)
             log.close()
             done.append((i, code))
-            rc = max(rc, code)
-            if code and queue_left(q) and taken_by(i) and not workers:
-                print(f"   worker {i} died (exit {code}) on {taken_by(i)[-1]}: a new one takes the rest", flush=True)
-                start()
-        if auto and workers:
+            if code:
+                lost = [n for n in taken_by(i) if n not in finished_by(i)]
+                for n in lost:
+                    if n in retried:
+                        failed[n] = code
+                        print(f"   worker {i} died (exit {code}) on {n} again, alone: not rendered", flush=True)
+                    else:
+                        retried.add(n)
+                        pending.append(n)
+                        print(f"   worker {i} died (exit {code}) on {n}: retried alone once the others are done",
+                              flush=True)
+                cap = max(1, len(workers))              # memory proved short: no more workers than now
+        if not workers and (queue_left(q) or pending) and (done[-1][1] == 0 or taken_by(done[-1][0])):
+            if not queue_left(q):                       # the queue is done: the crashed ones, one worker alone
+                for k, n in enumerate(pending):
+                    open(os.path.join(q, f"{k:04d}_{n}"), "w").close()
+                pending.clear()
+                alone = True
+            start()
+        elif not workers and pending:                   # a crash at start-up with nothing taken: give up on them
+            for n in pending:
+                failed[n] = done[-1][1] or 1
+            pending.clear()
+        if auto and workers and not alone and not failed and not retried:
             warm = sum(1 for i, _, _ in workers if _rendered(os.path.join(out, f"sheet_{i}.log")) > 0)
             free_vram = 0
             if warm == len(workers):                    # all rendered: each holds its scene on the card
                 used = sum(gpuplan.live_used(hw).values())
-                per_vram = max(per_vram or 0, (used - base_used) / len(workers))
+                apps = gpuplan.live_apps()
+                for _, pr, _ in workers:
+                    if pr.pid in apps:
+                        peak_pid[pr.pid] = max(peak_pid.get(pr.pid, 0), apps[pr.pid])
+                mine = [peak_pid[pr.pid] for _, pr, _ in workers if pr.pid in peak_pid]
+                per_vram = max([per_vram or 0] + (mine if len(mine) == len(workers)
+                                                  else [(used - base_used) / len(workers)]))
                 per_ram = max([per_ram or 0] + [_vm_hwm_mb(pr.pid) for _, pr, _ in workers])
                 free_vram = total - margin - used
             if may_add(len(workers), warm, queue_left(q), cap, free_vram, gpuplan.ram_free_now(hw), per_vram,
                        per_ram):
-                print(f"   adding a worker: {per_vram:.0f} MB VRAM / {per_ram:.0f} MB RAM each so far, "
+                print(f"   adding a worker: {per_vram:.0f} MB VRAM / {per_ram:.0f} MB RAM for the biggest so far, "
                       f"{free_vram:.0f} MB VRAM free", flush=True)
                 start()
         if workers:
             time.sleep(poll)
-    views, flat = {}, {}
+    views, flat = dict(kept), dict(kept_flat)
     for i, code in sorted(done):
         for name, into in ((f"views_{i}.json", views), (f"views_flat_{i}.json", flat)):
             p = os.path.join(out, name)
@@ -275,10 +372,12 @@ def run_sheet(out, only=None, jobs=1, dry=False, poll=SHEET_POLL):
         if code:
             print("\n".join("   " + x for x in tail[-30:]), flush=True)
     missing = sorted(set(names) - set(views))
-    if missing and not rc:
+    rc = 0
+    if missing:
+        rc = max([c for _, c in done if c] + list(failed.values()) + [1])
         print(f"   not rendered: {', '.join(missing)}", flush=True)
-        rc = 1
-    print(f"== review sheet: {len(views)}/{len(names)} asset(s), {len(done)} worker(s)", flush=True)
+    print(f"== review sheet: {len(views)}/{len(names)} asset(s), {len(done)} worker(s)"
+          + (f", {len(retried)} retried alone" if retried else ""), flush=True)
     json.dump(views, open(os.path.join(out, "views.json"), "w"), indent=1)
     if not dry:
         json.dump(flat, open(os.path.join(out, "views_flat.json"), "w"), indent=1)
@@ -410,9 +509,11 @@ def main(argv=None):
         out = os.path.abspath(rest[0])
         jobs = opt("--jobs") or ("auto" if os.environ.get("WORLDKIT_GPU_MACHINE") == "1" else "1")
         jobs = jobs if jobs == "auto" else int(jobs)
-        rc = run_sheet(out, set(only.split(",")) if only else None, jobs, dry="--dry" in rest)
-        if rc == 0 and "--dry" not in rest:
-            print("SHEET", contact(out), flush=True)
+        rc = run_sheet(out, set(only.split(",")) if only else None, jobs, dry="--dry" in rest,
+                       fresh="--fresh" in rest)
+        vp = os.path.join(out, "views.json")
+        if "--dry" not in rest and os.path.exists(vp) and json.load(open(vp)):
+            print("SHEET", contact(out), flush=True)            # what rendered, even if an asset is missing
         return rc
     if cmd == "contact":                                    # redo OUT/ASSET_SHEET.png from rendered views
         print("SHEET", contact(os.path.abspath(rest[0])))

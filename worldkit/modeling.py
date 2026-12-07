@@ -1571,25 +1571,41 @@ def stage_sheet(out, only=None, dry=False, part="", queue=None):
                 yield n, rep[n]
             return
         yield from rep.items()
+    sfx = f"_{part}" if part else ""
+    flat = {}
+
+    def save():                                     # after every asset: a crash later loses only the asset it was on
+        _dump_atomic(views, os.path.join(out, f"views{sfx}.json"))
+        if not dry:
+            _dump_atomic(flat, os.path.join(out, f"views_flat{sfx}.json"))
     for name, r in todo():
         if (only and name not in only) or "error" in r:
             continue
         rf = (r.get("entry") or {}).get("review_frame")
         frames = rf if isinstance(rf, (list, tuple)) else [rf]      # a set that transforms: its moments
-        views[name] = []
+        paths = []
         for f in frames:
             if f is not None:
                 bpy.context.scene.frame_set(int(f))
-            views[name] += render_views(name, os.path.join(out, "views"), dry=dry,
-                                        prefix=f"f{int(f)}_" if len(frames) > 1 else "")
-    sfx = f"_{part}" if part else ""
-    json.dump(views, open(os.path.join(out, f"views{sfx}.json"), "w"), indent=1)
-    if not dry:
-        flat = {p: s for ps in views.values() for p in ps if (s := flat_image(p)) is not None and s < FLAT_STD}
-        for p, s_ in flat.items():
-            log(f"FLAT VIEW {p}: luminance spread {s_:.4f} (a camera inside a solid, or looking into nothing)")
-        json.dump(flat, open(os.path.join(out, f"views_flat{sfx}.json"), "w"), indent=1)
+            paths += render_views(name, os.path.join(out, "views"), dry=dry,
+                                  prefix=f"f{int(f)}_" if len(frames) > 1 else "")
+        views[name] = paths
+        if not dry:
+            for p in paths:
+                s_ = flat_image(p)
+                if s_ is not None and s_ < FLAT_STD:
+                    flat[p] = s_
+                    log(f"FLAT VIEW {p}: luminance spread {s_:.4f} (a camera inside a solid, or looking into nothing)")
+        save()
+    save()
     return views
+
+
+def _dump_atomic(obj, path):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh, indent=1)
+    os.replace(tmp, path)
 
 
 FLAT_STD = 0.02
