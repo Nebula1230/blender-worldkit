@@ -611,6 +611,9 @@ def device(scale=None):
         render_quality(sc, rq)
     if os.environ.get("WORLDKIT_RENDER_VARIANT"):           # scripts/variants.py: one cost-breakdown variant
         variant(sc, os.environ["WORLDKIT_RENDER_VARIANT"])
+        # every timed frame is rendered (the .blend's no-overwrite + placeholders skipped the base frame the
+        # warm-up had written: a 2.3 s "render", 2026-12-07)
+        sc.render.use_overwrite, sc.render.use_placeholder = True, False
     if scale:
         sc.render.resolution_percentage = int(scale)
 
@@ -626,15 +629,28 @@ def variant(sc, spec):
       no_denoise   the denoiser off (its share of the frame)"""
     for v in [x for x in (spec or "").split("+") if x and x != "base"]:
         if v == "no_volumes":
-            n = 0
+            # a volume-only material (haze, mist: a box filling a room) left with no shader renders as an opaque
+            # black box (2026-12-07: the first breakdown timed black rooms), so its objects are hidden; a material
+            # that also has a surface (absorbing glass, water) keeps the surface
+            only, n = set(), 0
             for idb in list(bpy.data.materials) + list(bpy.data.worlds):
                 nt = getattr(idb, "node_tree", None) if getattr(idb, "use_nodes", False) else None
                 for node in (nt.nodes if nt else ()):
                     if node.type in ("OUTPUT_MATERIAL", "OUTPUT_WORLD") and "Volume" in node.inputs:
+                        if node.inputs["Volume"].links and isinstance(idb, bpy.types.Material) and \
+                                not node.inputs["Surface"].links:
+                            only.add(idb.name)
+                            continue
                         for link in list(node.inputs["Volume"].links):
                             nt.links.remove(link)
                             n += 1
-            print(f"VARIANT no_volumes: {n} volume output(s) unplugged", flush=True)
+            hid = 0
+            for ob in sc.objects:
+                mats = [s.material for s in getattr(ob, "material_slots", ()) if s.material]
+                if mats and all(m.name in only for m in mats) and not ob.hide_render:
+                    ob.hide_render = True
+                    hid += 1
+            print(f"VARIANT no_volumes: {hid} volume-only object(s) hidden, {n} volume output(s) unplugged", flush=True)
         elif v == "fast":
             render_quality(sc, "gpu_fast")
         elif v == "few_bounces":

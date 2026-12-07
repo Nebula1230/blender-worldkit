@@ -78,24 +78,48 @@ def measure(blender, out, variants, frames, run=run_one):
     return res
 
 
-def summary(res, frames):
+LOOK_TOLERANCE = 0.15     # a variant whose mean brightness moves more than this from the base changed the picture
+
+
+def brightness(out, var, frames):
+    """Mean luma (0-255) of a variant's frames, or None (no numpy here, or no image): a cheap check that a variant
+    measured the same picture (2026-12-07: a broken no_volumes timed black rooms and looked 72 % faster)."""
+    try:
+        sys.path.insert(0, os.path.join(REPO, "post"))
+        import stillcheck
+        vals = []
+        for f in frames:
+            p = os.path.join(out, "variants", var, f"f_{f:04d}.png")
+            if os.path.isfile(p):
+                vals.append(float(stillcheck.luma(stillcheck.load(p).astype("float32")).mean()))
+        return statistics.mean(vals) if vals else None
+    except Exception:                                      # noqa: BLE001 (numpy missing, unreadable image)
+        return None
+
+
+def summary(res, frames, looks=None):
     base = [s for s in res.get("base", {}).values() if s is not None]
     b = statistics.mean(base) if base else None
     lines = ["# Where a frame's GPU time goes", "",
              f"Frames {', '.join(map(str, frames))}, one render at a time on the card; seconds are Blender's own "
              "render time (scene sync, BVH, path tracing, denoise). Images: variants/<variant>/.", "",
-             "| Variant | s / frame | vs base | saves |", "|---|---|---|---|"]
+             "| Variant | s / frame | vs base | saves | brightness vs base |", "|---|---|---|---|---|"]
+    looks = looks or {}
+    lb = looks.get("base")
     rows = {}
     for v, per in res.items():
         got = [s for s in per.values() if s is not None]
         m = statistics.mean(got) if got else None
         rows[v] = m
+        lv = looks.get(v)
+        look = "-" if lv is None or not lb else f"{(lv / lb - 1) * 100:+.0f} %" + (
+            " **changed the picture: compare variants/" + v + "/**" if abs(lv / lb - 1) > LOOK_TOLERANCE else "")
         if m is None:
-            lines.append(f"| {v} | failed | - | - |")
+            lines.append(f"| {v} | failed | - | - | {look} |")
         else:
             ratio = f"{m / b:.2f}x" if b else "-"
             saves = f"{(1 - m / b) * 100:.0f} %" if b else "-"
-            lines.append(f"| {v} | {m:.1f} | {ratio} | {saves} |")
+            lines.append(f"| {v} | {m:.1f} | {ratio} | {saves} | {look} |")
     return "\n".join(lines) + "\n", rows
 
 
@@ -111,7 +135,7 @@ def main(argv=None):
     if not os.path.isfile(os.path.join(a.out, "scene.blend")):
         sys.exit(f"no {a.out}/scene.blend: build the shot first (render_scene.sh --build-only)")
     res = measure(a.blender, a.out, variants, frames)
-    text, rows = summary(res, frames)
+    text, rows = summary(res, frames, {v: brightness(a.out, v, frames) for v in variants})
     with open(os.path.join(a.out, "VARIANTS.md"), "w") as fh:
         fh.write(text)
     with open(os.path.join(a.out, "variants.json"), "w") as fh:

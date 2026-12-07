@@ -46,9 +46,12 @@ def test_measure_drops_the_warm_up_and_summary_gives_the_savings():
     assert calls[0] == ("base", 839) and calls[1] == ("base", 839)                 # warm-up, then measured
     assert res["base"] == {839: 30.0, 840: 30.0}                                    # the 45 s warm-up dropped
     text, rows = V.summary(res, [839, 840])
-    assert "| no_volumes | 12.0 | 0.40x | 60 % |" in text
-    assert "| fast | 18.0 | 0.60x | 40 % |" in text
+    assert "| no_volumes | 12.0 | 0.40x | 60 % | - |" in text
+    assert "| fast | 18.0 | 0.60x | 40 % | - |" in text
     assert "| no_volumes+fast | failed |" in text and rows["no_volumes+fast"] is None
+    text, _ = V.summary(res, [839, 840], {"base": 80.0, "no_volumes": 20.0, "fast": 82.0})
+    assert "| no_volumes | 12.0 | 0.40x | 60 % | -75 % **changed the picture" in text        # black rooms
+    assert "| fast | 18.0 | 0.60x | 40 % | +2 % |" in text
 
 
 def test_main_refuses_an_unbuilt_shot(tmp_path):
@@ -64,3 +67,17 @@ def test_render_py_knows_every_variant_and_the_probe_runs_them():
     assert 'variant(sc, os.environ["WORLDKIT_RENDER_VARIANT"])' in src
     sh = open(os.path.join(REPO, "scripts", "render_scene.sh")).read()
     assert "WORLDKIT_PROBE_VARIANTS" in sh and "scripts/variants.py" in sh
+
+
+def test_brightness_reads_the_variant_frames(tmp_path):
+    np = pytest.importorskip("numpy")
+    d = tmp_path / "variants" / "base"
+    d.mkdir(parents=True)
+    img = np.full((8, 8, 3), 100, np.uint8)
+    try:
+        from PIL import Image
+    except ImportError:
+        pytest.skip("no PIL to write the test image")
+    Image.fromarray(img).save(d / "f_0001.png")
+    assert V.brightness(str(tmp_path), "base", [1]) == pytest.approx(100, abs=1)
+    assert V.brightness(str(tmp_path), "fast", [1]) is None
