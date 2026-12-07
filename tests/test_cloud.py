@@ -937,3 +937,17 @@ def test_status_line_says_what_is_known():
     running = C.status_line("r", {"fetched": "x"}, dict(beat, phase="render"), None)       # a --partial fetch
     assert running.startswith("run r: render at") and "fetched" not in running
     assert C.status_line("r", {}, beat, "FAILED").endswith("[FAILED]")
+
+
+def test_an_outbid_machine_reads_paused_and_is_waited_for():
+    # 2026-12-07: the loop_room final's bid machine, outbid 2 min after renting, read "exited" and was destroyed
+    outbid = {"id": 1, "actual_status": "exited", "cur_state": "stopped", "intended_status": "stopped", "is_bid": True}
+    crashed = {"id": 1, "actual_status": "exited", "cur_state": "running", "intended_status": "running"}
+    assert C.vast_machine_state(outbid) == "paused"
+    assert C.vast_machine_state(crashed) == "exited"
+    assert C.vast_machine_state(dict(outbid, actual_status="running")) == "running"      # resumed
+    assert C.vast_state_in([outbid], 1) == "paused"
+    st = {"time": _iso(T0 + 49 * 60), "phase": "data"}
+    a, why, _ = C.watch_decision(_rec(bid=0.22), st, None, "paused", T0 + 50 * 60, grace_min=0)
+    assert a == "wait" and "paused by the host" in why
+    assert C.watch_decision(_rec(), st, None, "exited", T0 + 50 * 60, grace_min=0)[0] == "destroy"

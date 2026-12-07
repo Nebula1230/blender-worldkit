@@ -1250,6 +1250,17 @@ def _destroy(rec):
         Vast(vast_key()).destroy(rec["instance"])
 
 
+def vast_machine_state(inst):
+    """The state the guard reads from a Vast instance record. A bid machine the host takes back (outbid) reads
+    actual_status "exited" with intended_status "stopped" (2026-12-07: the loop_room final, outbid 2 min after
+    renting, was taken for a crashed run and destroyed): that is "paused", it resumes when the bid wins again. A
+    container that ends by itself keeps intended_status "running"; we never stop our machines (we destroy them)."""
+    st = inst.get("actual_status") or inst.get("cur_state") or "unknown"
+    if st != "running" and "stopped" in (inst.get("intended_status"), inst.get("cur_state")):
+        return "paused"
+    return st
+
+
 def machine_state(rec):
     """(state, status message) of the machine; state None when it no longer exists."""
     if rec.get("provider") == "docker":
@@ -1258,7 +1269,7 @@ def machine_state(rec):
     inst = _vast_state(Vast(vast_key()), rec["instance"])                  # CloudError when Vast is unreachable
     if inst is None:
         return None, ""
-    return inst.get("actual_status") or inst.get("cur_state") or "unknown", inst.get("status_msg") or ""
+    return vast_machine_state(inst), inst.get("status_msg") or ""
 
 
 def machine_gone(rec):
@@ -1275,7 +1286,7 @@ def vast_state_in(instances, iid):
     """State of instance `iid` in a successful `show instances` answer; None = not on the account any more."""
     for i in instances or []:
         if str(i.get("id")) == str(iid):
-            return i.get("actual_status") or i.get("cur_state") or "unknown"
+            return vast_machine_state(i)
     return None
 
 
