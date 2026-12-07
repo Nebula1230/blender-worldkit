@@ -532,6 +532,27 @@ def _box(bm, sx, sy, sz, at, bevel=0.0, mi=0, segments=1):
             f.material_index = mi
 
 
+def book_pile(name, variants, n, rnd, collection=None):
+    """n books (book_variants meshes, shared) lying flat in a pile, the biggest at the bottom, each turned a little
+    on the one under it: a stack left on a floor, a table, a pew. Returns its root empty (origin at the pile's
+    bottom centre, the books its children)."""
+    col = collection or bpy.context.collection
+    root = bpy.data.objects.new(name, None)
+    col.objects.link(root)
+    picks = sorted((rnd.choice(variants) for _ in range(n)), key=lambda m: -m["wk_book"][1] * m["wk_book"][2])
+    z = 0.0
+    for i, me in enumerate(picks):
+        t, d, h = me["wk_book"]
+        ob = bpy.data.objects.new(f"{name}_book{i}", me)
+        col.objects.link(ob)
+        ob.parent = root
+        lie = Matrix.Translation((0.0, 0.0, z + t / 2)) @ Matrix.Rotation(rnd.uniform(-0.35, 0.35), 4, "Z")
+        ob.matrix_basis = lie @ Matrix.Translation((-h / 2, 0.0, 0.0)) @ Matrix.Rotation(math.pi / 2, 4, "Y")
+        z += t
+    root["wk_book_pile"] = n
+    return root
+
+
 def fill_shelf(shelf, variants, rnd, boards=None, front="-y", inset=0.07, fill=0.88, lean=0.08, stacks=0.07,
                collection=None, name=None, reserve=()):
     """Fill a shelf object's boards with book objects (shared variant meshes), parented to it: runs of upright
@@ -1420,6 +1441,7 @@ def dust_motes(room, N, count=2500, s0=None, s1=None, z0=0.3, z1=None, margin=0.
     speck = _obj(f"{name}_speck", bm, [mote_material(colour=colour)], collection)
     speck.location = room.frame(0.0, 0.0, (z0 + z1) / 2)[0]      # (hidden, inside the room: the bounds stay true)
     speck.hide_render = speck.hide_viewport = True
+    speck["wk_fx"] = True
     ng = bpy.data.node_groups.new(f"{name}_drift", "GeometryNodeTree")
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
     ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
@@ -1459,6 +1481,7 @@ def dust_motes(room, N, count=2500, s0=None, s1=None, z0=0.3, z1=None, margin=0.
     l_.new(oi.outputs["Geometry"], iop.inputs["Instance"])
     l_.new(iop.outputs[0], go.inputs[0])
     holder.modifiers.new("drift", "NODES").node_group = ng
+    holder["wk_fx"] = True                                     # an effect, not a thing (clutter)
     return holder
 
 

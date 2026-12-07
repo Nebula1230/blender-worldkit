@@ -442,6 +442,35 @@ instances a unit (its foot at its origin, `length` up its Z) on each slot, slidi
 travel[0] + (travel[1] - travel[0]) * a * (0.5 + 0.5 sin(2 pi (s / wavelength - laps t) + phase)), `laps` whole
 waves a loop (negative: toward -s, against the camera), a = rest..1 with `gate`; ceiling units hang flipped.
 
+## clutter: themed props set down at random where they fit
+
+```python
+from worldkit import clutter
+kit = [{"asset": "wooden_crate_01", "where": "wall", "weight": 2, "scale": (0.9, 1.1)},   # back to a wall
+       {"asset": "WetFloorSign_01", "max": 1},                                          # anywhere, any yaw
+       {"asset": "wooden_bowl_01", "rise": 1.2},                                        # on a crate, a table, a step
+       {"asset": "power_box_01", "where": "hang", "at": (0.9, 1.4)},                    # on a wall, at a height
+       {"make": lambda name: my_prop(name)}]                                            # any object
+clutter.scatter(room, kit, 12, seed=k, frames=(f0, f1, f2), s_range=(-5.4, 5.4), lane=(0.8, 0.5, 2.8),
+                keep_out=[((s0, s1), (y0, y1), (z0, z1))], support=lambda ob: "quay" in ob.name,
+                surface="floor" | "ceiling" | "-y" | "+y", collection=col, prefix=f"zone{k}")
+```
+Props are drawn from the kit by `weight` (at most `max` each, seeded) and set down biggest first, then hung ones,
+then those that may stand on something (`rise` > 0.1: on what went down before). A spot is kept when the prop's
+box clears every solid thing in and around the room by `gap` (points sampled over their triangles, instanced
+units included, at each of `frames`: sliding columns, swinging doors, flying fragments), every light (its centre
+and radius), the lens lane (y = 0, corridor coordinates), `keep_out`, the room's walls and the props already down;
+a "free" or "wall" prop must also stand on something: a 3 x 3 grid of rays down the surface's up lands everywhere,
+level within `flat`, on faces turned up, no higher than `rise` (default 0.05: the bare floor; a slot's pit is a
+hole), on what `support` accepts. A wall prop slides off its wall over a skirting, a dado or a pipe (12 cm at most
+when hung, 35 cm standing). On an Escher room's ceiling or walls a prop stands in that surface's gravity.
+Not solid: volumes, objects tagged `wk_fx` (weather.rain, interiors.dust_motes) and their instances, render-hidden
+or camera-unseen objects; the enclosure (wk_enclosure: a shell, a slotted deck) is no obstacle but a support.
+Unplaced props are removed and logged (`clutter <prefix>: 11/12 set down; no room for ...`).
+`interiors.book_pile(name, book_variants(...), n, rnd)`: books lying flat in a pile, biggest at the bottom, each
+turned a little (an empty with the books as children): a "make" for a library's or a church's clutter. Obstacles are
+sampled once for static things and at every frame for moving ones, one point per 4 cm cell (`vox`).
+
 ## neon: glowing tubes, halo rings, chasing pulses
 
 ```python

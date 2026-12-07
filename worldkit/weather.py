@@ -208,4 +208,6 @@ def rain(room, N, count=3000, sources=None, s0=None, s1=None, margin=0.3, z0=0.0
     l_.new(iop.outputs[0], go.inputs[0])
     holder.modifiers.new("fall", "NODES").node_group = ng
     holder["wk_rain"] = {"z0": z0, "z1": z1, "up": bool(up), "lane": list(lane) if lane else None}
+    holder["wk_fx"] = True                                     # an effect, not a thing (clutter, any solid test)
+    streak["wk_fx"] = True
     return holder
