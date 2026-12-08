@@ -3,6 +3,10 @@
     from worldkit import loops
     N = 1680                                                   # frames in the loop (70 s at 24 fps)
     rig, cam = loops.ring_camera(scene, radius=15.3, frames=N, height=1.6, lens=24)   # one turn per loop
+    rig, cam = loops.ring_camera(scene, 17.5, N, speed=loops.ring_speed(rooms=11),   # eases into each room, surges
+                                 looks=[{"at": 0.83, "width": 0.05}])                # through its door, looks back once
+    f = loops.ring_frame_at(rig, 3 / 11)                       # the frame the camera reaches room 3's centre
+    loops.keys(boulder, "location", 2, [(1, 0.0), (f, 4.0)], N)  # a set piece keyed on it, repeating every N
     ph = loops.phase_driver(obj, "location", 2, N, "0.4*sin(p)")                      # any value, periodic in N
     g = loops.loop_noise(N)                                    # shader group: noise that repeats every N frames
     w = loops.window(centre=0.0, width=0.5)                   # 0..1 around phase 0 (a room's peak)
@@ -46,12 +50,103 @@ def _linear_cyclic(idb, path, index, keys):
                 m.mode_before = m.mode_after = "REPEAT_OFFSET"
 
 
+def _keys_cyclic(idb, path, index, keys):
+    """Many keys [(frame, value)] on idb.path[index] at once (foreach_set), LINEAR, repeated with offset forever: a
+    sampled curve (a speed profile integrated frame by frame) that loops. The first key goes in through
+    keyframe_insert, so the action and its slot are bound to idb as Blender expects (4.4+ slotted actions)."""
+    f0, v0 = keys[0]
+    getattr(idb, path)[index] = v0
+    idb.keyframe_insert(path, index=index, frame=f0)
+    fc = next(c for c in idb.animation_data.action.fcurves if c.data_path == path and c.array_index == index)
+    fc.keyframe_points.add(len(keys) - 1)
+    fc.keyframe_points.foreach_set("co", [c for k in keys for c in k])
+    for kp in fc.keyframe_points:
+        kp.interpolation = "LINEAR"
+    fc.update()
+    if not any(m.type == "CYCLES" for m in fc.modifiers):
+        m = fc.modifiers.new("CYCLES")
+        m.mode_before = m.mode_after = "REPEAT_OFFSET"
+    return fc
+
+
+def ring_speed(rooms, slow=0.45, fast=1.6, offset=0.0):
+    """A breathing speed for ring_camera(speed=): `rooms` slow-downs per lap, the slowest at ring positions
+    offset + k/rooms (0..1; put each room's set piece there), the fastest half-way between (the doorways). slow / fast
+    are relative (only their ratio matters: ring_camera keeps one lap per loop). Returns v(u), u = loop position."""
+    if not (0 < slow < fast):
+        raise ValueError(f"ring_speed: need 0 < slow ({slow}) < fast ({fast})")
+    c, a = (fast + slow) / 2.0, (fast - slow) / 2.0
+    return lambda u: c - a * math.cos(TAU * rooms * (u - offset))
+
+
+def stop(at, width, depth=0.92):
+    """A speed factor that dips to 1 - depth at ring position `at` over `width` (0..1, cosine-shaped): a pause in a
+    ring_camera (a look back, a held moment). Multiply it into a speed: speed=lambda u: v(u) * stop(...)(u)."""
+    if not (0 < width < 1) or not (0 <= depth < 1):
+        raise ValueError(f"stop: width {width} in (0, 1), depth {depth} in [0, 1)")
+
+    def f(u):
+        d = ((u - at + 0.5) % 1.0) - 0.5
+        return 1.0 if abs(d) >= width / 2 else 1.0 - depth * 0.5 * (1.0 + math.cos(TAU * d / width))
+    return f
+
+
+def ring_angles(frames, speed, samples=16):
+    """The ring angle (0..2pi) at each frame 0..frames of one lap travelled at speed v(u), u = position round the
+    ring (0..1, v > 0, the speed *at that place*: slow in a room, fast in a doorway): time per step 1/v integrated
+    (`samples` steps per frame), scaled so the lap takes exactly `frames` frames, then inverted frame by frame."""
+    n = frames * samples
+    vs = [float(speed(j / n)) for j in range(n + 1)]
+    if min(vs) <= 0:
+        raise ValueError("ring speed must stay > 0 (a camera that stops or reverses never closes its lap)")
+    T = [0.0]
+    for j in range(n):
+        T.append(T[-1] + 0.5 * (1.0 / vs[j] + 1.0 / vs[j + 1]))
+    scale = frames / T[-1]
+    T = [t * scale for t in T]
+    out, j = [], 0
+    for f in range(frames + 1):
+        while j < n and T[j + 1] < f:
+            j += 1
+        t0, t1 = T[j], T[min(j + 1, n)]
+        x = 0.0 if t1 == t0 else min(1.0, max(0.0, (f - t0) / (t1 - t0)))
+        out.append(TAU * (j + x) / n)
+    out[0], out[-1] = 0.0, TAU
+    return out
+
+
+def _smooth01(t):
+    t = min(1.0, max(0.0, t))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def look_yaw(u, looks):
+    """Yaw (radians) added to a ring camera's view at ring position u (0..1) by its `looks` (see ring_camera)."""
+    y = 0.0
+    for lk in looks:
+        w = float(lk["width"])
+        y += TAU * float(lk.get("turns", 1.0)) * _smooth01((u - (float(lk["at"]) - w / 2)) / w)
+    return y
+
+
 def ring_camera(scene, radius, frames, start=1, height=1.6, lens=24.0, look_ahead_deg=12.0, tilt_deg=0.0,
-                clockwise=False, name="loop"):
+                clockwise=False, name="loop", speed=None, looks=()):
     """A camera travelling once round a circle of `radius` (centre at the origin) in `frames` frames, looking along
     the corridor (a target `look_ahead_deg` further on): an empty at the centre turns 360 degrees from `start` to
-    `start + frames` (LINEAR, cyclic), the camera and its target are its children. Returns (rig empty, camera)."""
+    `start + frames` (cyclic), the camera and its target are its children. Returns (rig empty, camera).
+
+    speed: v(u), u = position round the ring 0..1 (e.g. ring_speed(rooms=11)): the lap is keyed frame by frame from
+    it, so the camera eases into each room and surges through its door, and still closes the lap in exactly `frames`.
+    looks: [{"at": u, "width": w, "turns": 1, "hold": 0.92}]: the view turns `turns` full turns (negative = the other
+    way) round the camera's own vertical axis while it crosses ring positions at-w/2 .. at+w/2 (a look back that comes
+    all the way round, so the loop still closes); the travel slows to 1 - hold there (0 = no pause).
+    rig["wk_ring_angles"]: the angle at each frame, for ring_frame_at() (sound marks, set pieces on the camera)."""
     import bpy
+    looks = [dict(lk) for lk in looks]
+    for lk in looks:
+        w = float(lk["width"])
+        if not (0 < lk["at"] - w / 2 and lk["at"] + w / 2 < 1):
+            raise ValueError(f"look {lk}: at +- width/2 must stay inside (0, 1) (no look across the loop's seam)")
     rig = bpy.data.objects.new(f"{name}_rig", None)
     scene.collection.objects.link(rig)
     cam = bpy.data.objects.new(f"{name}_cam", bpy.data.cameras.new(f"{name}_cam"))
@@ -61,9 +156,16 @@ def ring_camera(scene, radius, frames, start=1, height=1.6, lens=24.0, look_ahea
     sgn = -1.0 if clockwise else 1.0
     a = math.radians(look_ahead_deg) * sgn
     cam.location = (radius, 0.0, height)
-    tgt.location = (radius * math.cos(a), radius * math.sin(a), height + math.tan(math.radians(tilt_deg)) * radius * abs(a))
+    tpos = (radius * math.cos(a), radius * math.sin(a), height + math.tan(math.radians(tilt_deg)) * radius * abs(a))
+    tgt.location = tpos
     for o in (cam, tgt):
         o.parent = rig
+    if looks:                                       # the target rides a pivot on the camera: turning it turns the view
+        piv = bpy.data.objects.new(f"{name}_look", None)
+        scene.collection.objects.link(piv)
+        piv.parent, piv.location, piv.rotation_mode = rig, cam.location, "XYZ"
+        tgt.parent = piv
+        tgt.location = (tpos[0] - radius, tpos[1], tpos[2] - height)
     c = cam.constraints.new("TRACK_TO")
     c.target, c.track_axis, c.up_axis = tgt, "TRACK_NEGATIVE_Z", "UP_Y"
     cam.data.lens = lens
@@ -71,10 +173,76 @@ def ring_camera(scene, radius, frames, start=1, height=1.6, lens=24.0, look_ahea
     cam.data.sensor_height = 24.0
     cam.data.clip_start, cam.data.clip_end = 0.05, 500.0
     rig.rotation_mode = "XYZ"
-    _linear_cyclic(rig, "rotation_euler", 2, [(start, 0.0), (start + frames, sgn * TAU)])
+    holds = [stop(lk["at"], min(0.98, 1.3 * float(lk["width"])), float(lk.get("hold", 0.92)))
+             for lk in looks if float(lk.get("hold", 0.92)) > 0]
+    angles = None
+    if speed is None and not looks:                 # constant speed: two keys (unchanged for existing videos)
+        _linear_cyclic(rig, "rotation_euler", 2, [(start, 0.0), (start + frames, sgn * TAU)])
+    else:
+        v = speed or (lambda u: 1.0)
+        vel = (lambda u: v(u) * math.prod(h(u) for h in holds)) if holds else v
+        angles = ring_angles(frames, vel)
+        _keys_cyclic(rig, "rotation_euler", 2, [(start + f, sgn * th) for f, th in enumerate(angles)])
+        rig["wk_ring_angles"] = angles
+    if looks:
+        _keys_cyclic(piv, "rotation_euler", 2,
+                     [(start + f, sgn * look_yaw(th / TAU, looks)) for f, th in enumerate(angles)])
     scene.camera = cam
     rig["wk_loop"] = frames
     return rig, cam
+
+
+def ring_frame_at(rig, u):
+    """The frame (float) at which a ring_camera rig reaches ring angle u * 2pi (u = 0..1 round the ring, e.g. a
+    room's centre k / rooms): sound marks and set pieces timed on the camera when it breathes (speed=)."""
+    N = int(rig["wk_loop"])
+    fc = rig.animation_data.action.fcurves.find("rotation_euler", index=2)
+    start = fc.keyframe_points[0].co[0]
+    ang = [abs(a) for a in (rig.get("wk_ring_angles") or [])]
+    target = TAU * (u % 1.0)
+    if not ang:
+        return start + N * (u % 1.0)
+    for f in range(N):
+        a0, a1 = ang[f], ang[f + 1]
+        if a0 <= target <= a1:
+            return start + f + (0.0 if a1 == a0 else (target - a0) / (a1 - a0))
+    return start + N
+
+
+def keys(idb, path, index, frame_values, N, start=1, ease=True):
+    """A keyed action that repeats every N frames: [(frame, value)] on idb.path[index] (index None for a scalar),
+    plus the value at `start` copied to start + N if missing, Bezier eased (ease=False: LINEAR), Cycles modifier
+    REPEAT (no offset: the value comes back). A set piece timed on the camera (ring_frame_at): a boulder reaching the
+    top as we pass, a branch lifting, a door opening. Refuses keys outside start .. start+N or a value that does not
+    come back at start + N."""
+    kv = sorted((float(f), v) for f, v in frame_values)
+    if kv[0][0] < start or kv[-1][0] > start + N:
+        raise ValueError(f"keys {getattr(idb, 'name', idb)}.{path}: frames must stay in {start}..{start + N}")
+    first = next((v for f, v in kv if f == start), None)
+    if first is None:
+        raise ValueError(f"keys {getattr(idb, 'name', idb)}.{path}: give the value at the loop start ({start})")
+    last = next((v for f, v in kv if f == start + N), None)
+    if last is None:
+        kv.append((float(start + N), first))
+    elif abs(float(last) - float(first)) > TOL:
+        raise ValueError(f"keys {getattr(idb, 'name', idb)}.{path}: value at {start + N} ({last}) != at {start} "
+                         f"({first}): a loop must come back")
+    for f, v in kv:
+        if index is None:
+            setattr(idb, path, v)
+            idb.keyframe_insert(path, frame=f)
+        else:
+            getattr(idb, path)[index] = v
+            idb.keyframe_insert(path, index=index, frame=f)
+    act = idb.animation_data.action
+    for fc in act.fcurves:
+        if fc.data_path == path and (index is None or fc.array_index == index):
+            for kp in fc.keyframe_points:
+                kp.interpolation = "BEZIER" if ease else "LINEAR"
+            if not any(m.type == "CYCLES" for m in fc.modifiers):
+                fc.modifiers.new("CYCLES")
+            return fc
+    return None
 
 
 def window(centre, width, power=2, delay=0.0):

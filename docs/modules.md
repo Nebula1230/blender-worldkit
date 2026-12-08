@@ -583,6 +583,32 @@ loops.window(centre, width, power=2, delay=0.0)                # 0..1 expression
 loops.ring_follower(rig, obj, radius, ahead=1.7, height=1.4, N=N, bob="0.07*sin(p*35)")   # a companion in frame
 ```
 `check` also compares shape-key drivers (a fold, a blink).
+
+**A camera that breathes, and looks back once:**
+```python
+v = loops.ring_speed(rooms=14, slow=0.45, fast=1.6)            # slow at each room's set piece, fast in its doorway
+rig, cam = loops.ring_camera(scene, 22.3, 1584, start=0, speed=v,
+                             looks=[{"at": 0.88, "width": 0.03, "turns": 1, "hold": 0.92}])
+loops.ring_frame_at(rig, 3 / 14)                                # frame the camera reaches room 3 (sound marks)
+loops.stop(at, width, depth) ; loops.ring_angles(N, v) ; loops.look_yaw(u, looks)
+```
+- `speed` is a speed *at a place* round the ring (u = 0..1), not at a time. The lap is keyed frame by frame (LINEAR,
+  cyclic with offset), so it still closes in exactly N frames. A speed that reaches 0 or goes backwards is refused.
+- `looks` turns the view a whole turn around the camera's own axis while it crosses a short stretch of ring, so the
+  loop still closes. The travel slows there (`hold`), and a look across the seam is refused.
+- The default (no `speed`, no `looks`) is the old two-key constant-speed rig, unchanged.
+- `loops.keys(ob, "location", 2, [(start, 0), (f, 4)], N, start)`: a keyed set piece that repeats every N frames
+  (Bezier, Cycles REPEAT). It refuses keys outside the loop, or a value at start + N that doesn't come back.
+
+## previz: the film in clay
+
+```python
+from worldkit import previz
+previz.clay(scene, percent=50)          # Workbench, one clay colour, studio light, cavity, shadows, outlines
+previz.output(scene, "OUT/previz/f_")   # PNG frames
+```
+This judges layout, scale, camera and pacing before any art. It only changes render settings, so the shot's own scene
+renders as clay. Workbench takes seconds per frame on a laptop iGPU.
 - **Rule:** frame start + N equals frame start; render start .. start + N − 1 (a last frame copying the first shows
   that pose twice: a hitch on every replay).
 - Everything that moves is periodic in N: LINEAR keys with a Cycles modifier (`ring_camera`), drivers of `p`
