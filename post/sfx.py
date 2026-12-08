@@ -79,8 +79,11 @@ _LAST = {}
 
 
 def http(url, data=None, tries=5):
-    """GET with pacing per host and backoff on 429/5xx (Wikimedia rate-limits bursts)."""
+    """GET with pacing per host and backoff on 429/5xx (Wikimedia rate-limits bursts) and on a dropped connection
+    (a 91 MB recording broke off at 79 MB: IncompleteRead, reset, timeout)."""
+    import socket
     import time
+    from http.client import IncompleteRead
     host = urllib.parse.urlparse(url).netloc
     wait = _LAST.get(host, 0) + PACE - time.time()
     if wait > 0:
@@ -96,6 +99,12 @@ def http(url, data=None, tries=5):
                 raise
             wait = min(30.0, float(e.headers.get("Retry-After") or 0) or 2.0 * (k + 1) ** 2)
             print(f"  (HTTP {e.code}, retrying in {wait:.0f} s)", flush=True)
+            time.sleep(wait)
+        except (IncompleteRead, ConnectionError, socket.timeout, urllib.error.URLError) as e:
+            if k == tries - 1:
+                raise
+            wait = 2.0 * (k + 1) ** 2
+            print(f"  ({type(e).__name__}, retrying in {wait:.0f} s)", flush=True)
             time.sleep(wait)
 
 

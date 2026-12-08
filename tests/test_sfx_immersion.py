@@ -121,3 +121,24 @@ def test_a_source_can_read_another_sounds_files(tmp_path):
     (tmp_path / "lib" / "rain").mkdir(parents=True)
     (tmp_path / "lib" / "rain" / "take.ogg").write_bytes(b"")
     assert [os.path.basename(f) for f in lib.files("thunder")] == ["take.ogg"]
+
+
+def test_a_dropped_download_is_retried(monkeypatch):
+    from http.client import IncompleteRead
+    calls = []
+
+    class R:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            calls.append(1)
+            if len(calls) == 1:
+                raise IncompleteRead(b"x" * 10, 5)
+            return b"whole file"
+    monkeypatch.setattr(sfx.urllib.request, "urlopen", lambda *a, **k: R())
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    assert sfx.http("https://example.org/a.ogg") == b"whole file" and len(calls) == 2
