@@ -884,6 +884,7 @@ python3 scripts/continuity.py OUT/preview --order A,Q,B,C --sequences "A,Q,B;C" 
 
 - `gpu.require_gpu()` enables the best Cycles backend or raises; `gpu.nvidia_info()` returns card, VRAM and driver.
 - `render.py` is the in-Blender half of `scripts/render_scene.sh`: `build` imports a scene module and saves `scene.blend` (placeholders on, overwrite off) plus `scene.json`; `device` re-enables the GPU in each render job (device choice is a user preference, not saved in the `.blend`). See [gpu.md](gpu.md).
+- `datadeps`: what a build reads from the data folder. `start()` / `stop()` around a build record opened and listed files, existence probes and Blender's file paths under `WORLDKIT_DATA`, widened to units (`unit`, `units`); `render.py build` writes them as scene.json `data_inputs`, which `cloud.py launch` turns into the machine's pull plan. `check_partial` stops a build on a partially pulled machine that touches data outside its plan (`DATA MISSING`, exit 75; the boot then pulls everything). See gpu.md, "What a machine downloads".
 
 ## World quality modules (any scene)
 

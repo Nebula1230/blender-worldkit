@@ -317,6 +317,40 @@ python3 scripts/cloud.py launch JOB.json --final --target ai --seed RUN1 --seed 
 `"after"` step on the frames already in the output (`-- --after "CMD"` replaces it for this run).
 A fetched run's storage is purged: seed its local output folder instead, e.g. `--seed out/<name>/final` (a folder
 inside the job's output tree; uploaded to the same place under the run's outputs, where the job finds it).
+`--seed-frames A-B` uploads only those frame images of a local seed (the rest of the folder is kept): an upscale
+bench needs its first window (`--seed-frames 0-120`), not the film.
+
+### What a machine downloads (only what its run reads)
+
+A paid machine pulls only what its run uses (2026-12-08: every run pulled the whole data folder, 9.3 GB, the
+project inputs and the whole model cache, an upscale bench included). `launch` prints the plan (`pulls ...`,
+`models ...`) and writes it into run.json; `cloud_boot.sh` follows it:
+
+| Run | Engine data | Project inputs | Model cache (ai image) |
+|---|---|---|---|
+| `--after-only` (realism, upscale on seeded frames) | none | none | the after step's weights |
+| `--assets --prebuilt` (the laptop's packed build) | none | none | none |
+| look / preview / final / probe with a fresh local build record per shot | the units those builds read | yes | final: the after step's weights; else none |
+| no record yet, a stale one, asset reviews without `--prebuilt` | everything (the reason is printed) | yes | as above |
+
+- **What a build reads** (`worldkit/datadeps.py`, recorded by `render.py build` into scene.json `data_inputs`):
+  files Python opens or lists under the data root (audit hook), existence probes on data paths
+  (`os.path.exists`/`isdir`/`isfile`/`getsize`, wrapped during the build: a fallback when an asset is absent counts),
+  and the files Blender's data points to (`bpy.data.file_path_map`). Each path widens to its unit
+  (`library/<kind>/<name>`, `polyhaven/<asset>`, `<dir>/<name>`), so another quality's textures come with it; a folder
+  listed above unit level is pulled whole. Builds on the GPU machine record too, so a fetched run makes the next one
+  lean.
+- **Fresh** (`cloud.record_fresh`): every file the build hashed (engine and project code, the scene's data files,
+  the asset lock) hashes the same in the local checkouts (a machine's record maps through its repo tops), and the
+  asset versions (`WORLDKIT_ASSET_VERSIONS`) are chosen the same way. `job.py --preview --build-only` on the laptop
+  makes a record before the first GPU run.
+- **A gap never degrades a render:** on a machine that pulled a plan (`WORLDKIT_DATA_PARTIAL=1`), a build that touches
+  data outside it stops before saving (`DATA MISSING ...`, exit 75); the boot pulls the whole data folder and runs the
+  job again (frames already done are kept).
+- **Model weights** (`cloud.model_plan`): `post/upscale.py needed_files` (the VAE and the chosen model, or every
+  `WORLDKIT_UPSCALE_BENCH` model, none when the spec does not opt in) and `post/realism.py needed_files` (encoder,
+  VAE, the candidate Wan models it picks from per card, the speed-up LoRA); GPU side tasks or an unknown ComfyUI
+  step keep the whole cache.
 
 ## Faster finals
 
