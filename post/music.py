@@ -146,7 +146,7 @@ class Score:
         self.M = musicstyles.expand(music if music is not None else spec.d["music"])
         M = self.M
         self.tl = tl
-        self.at = clock(tl, spec.voice_lines())
+        self.at = clock(tl, spec.voice_lines(), spec.d.get("marks"))
         self.SR = M.get("sr", 48000)
         self.LOOP = spec.loop_tail() if hasattr(spec, "loop_tail") else 0.0
         self.TOTAL = tl["total"] + self.LOOP              # a loop renders past the end: the tail folds onto the start

@@ -12,6 +12,8 @@ Time expressions (anywhere the spec gives a time on the reel's clock):
     "land-0.35"     0.35 s before shot "land"      "end-2.5"    2.5 s before the end of the reel
     "land.say-0.3"  0.3 s before the land line's words actually start (OUT/voice_lines.json: J-cut flow included)
     "land-0.35-0.05" offsets chain left to right
+    "burst+0.1"     0.1 s after the mark "burst": the spec's "marks" name moments in the picture,
+                    {"burst": 23.9, "doors": "rain+5.4"} (a continuous shot's events are not at its cuts)
 """
 import json
 import os
@@ -162,9 +164,12 @@ def when(x, starts, durs=None, total=None, says=None):
     return base
 
 
-def clock(tl, voice_lines=None):
+def clock(tl, voice_lines=None, marks=None):
     """when() bound to a timeline.json (and OUT/voice_lines.json for "shot.say": the lines' real starts; without
-    it, the timeline's planned starts)."""
+    it, the timeline's planned starts). marks: the spec's "marks", {name: time expression}: moments in the picture
+    ("burst": 23.9, "doors": "rain+5.4") that any time expression can name like a shot ("burst+0.1"); each may use
+    the shots and the marks before it. A continuous shot's events are not at its cuts (2026-12-08: the loop room's
+    statue burst 2.4 s before the sound timed from the shot), so sound and music hit the marks."""
     durs = {s["id"]: s["dur"] for s in tl["shots"]}
     says = {}
     planned = [v for v in tl.get("voice", [])]
@@ -174,4 +179,9 @@ def clock(tl, voice_lines=None):
             says.setdefault(shot, float(v[0]))
             if voice_lines and k < len(voice_lines):
                 says[shot] = float(voice_lines[k][0])
-    return lambda x: when(x, tl["starts"], durs, tl["total"], says)
+    starts = dict(tl["starts"])
+    for name, x in (marks or {}).items():
+        if name in starts or name in ("start", "end") or not re.match(r"^[A-Za-z_]\w*$", name):
+            raise ValueError(f"mark {name!r}: a mark needs its own name (not a shot, 'start' or 'end')")
+        starts[name] = when(x, starts, durs, tl["total"], says)
+    return lambda x: when(x, starts, durs, tl["total"], says)

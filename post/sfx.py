@@ -32,8 +32,15 @@ Cue options for detail and immersion (any cue): "lowpass"/"highpass" Hz (distanc
 (a clock running backwards, debris flying back together), "slice": [min_s, max_s] (each event a random window of a
 long recording: one take of assorted creaks gives many), "pan": {"from": 0.2, "to": 0.8} (moves across the event or
 the bed: something passing by); beds "wide": true (left and right from different parts of the recording: around
-the listener, not a point in the middle). A source "use": "<folder>" reads another sound's files (several trims of
-one long recording).
+the listener, not a point in the middle), "gain_end_db" (a bed swells or recedes across its span). A source "use":
+"<folder>" reads another sound's files (several trims of one long recording).
+
+Sound that follows the picture: the spec's top-level "marks" name moments on screen ({"burst": 23.8, "doors":
+"rain+5.2"}) and any cue time can use them ("burst+0.1"): in a continuous shot the events are not at the cuts.
+What no CC0 recording gives (close rain on stone / puddle / metal / wood, something cracking or shattering, things
+flying past, a passing neon hum, an electric flash) comes from sfxgen's physical models (drops, fracture, shatter,
+whoosh, hum_pass, arc), set with "params"; "variant": n gives the same model another object (a second lamp rings
+differently), "variants": 1 renders one take (a long bed). A one-shot over 20 s without "dur" / "slice" is refused.
 
 Freesound needs a free API key in ~/.config/worldkit/freesound_token (chmod 600): https://freesound.org/apiv2/apply
 """
@@ -334,8 +341,9 @@ class Library:
                 self.used[name] = []
                 self.cache[name] = []
                 return []
-            seed = int(self.S.d.get("sound", {}).get("seed", 0))
-            out = [as_stereo(sfxgen.generate(kind, SR, seed=seed * 1000 + k, **src.get("params", {}))) for k in range(n_proc)]
+            seed = int(self.S.d.get("sound", {}).get("seed", 0)) * 1000 + 101 * int(src.get("variant", 0))
+            out = [as_stereo(sfxgen.generate(kind, SR, seed=seed + k, **src.get("params", {})))
+                   for k in range(int(src.get("variants", n_proc)))]   # a long bed needs one take
             self.used[name] = [{"title": f"procedural '{kind}'", "license": "generated (CC0)", "source": "post/sfxgen.py"}]
         self.cache[name] = out
         return out
@@ -468,10 +476,15 @@ def reverberate(x, sp, seed=0):
     return out.astype(np.float32)
 
 
+# 2026-12-08: the loop room's moon splash took a 48 s bathtub recording whole as a one-shot (76 s once pitched
+# down) and played it under every room after it
+LONG_ONE_SHOT = 20.0
+
+
 class Cues:
     def __init__(self, S, tl, lib):
         self.S, self.tl, self.lib = S, tl, lib
-        self.at = clock(tl, S.voice_lines())
+        self.at = clock(tl, S.voice_lines(), S.d.get("marks"))
         self.sec = S.d.get("sound", {})
         self.loop = S.loop_tail() if hasattr(S, "loop_tail") else 0.0
         self.N = int(round((tl["total"] + self.loop) * SR))    # a loop: beds run on past the end (folded at the mix)
@@ -585,6 +598,9 @@ class Cues:
                     other = loop_to(src, n + h, r2, int(0.4 * SR))[h:]
                     x = np.stack([x.mean(1), other.mean(1)], 1).astype(np.float32)
                 x = shape(x, {k: v for k, v in c.items() if k != "reverse"})   # filter the bed, not the whole take
+                if "gain_end_db" in c:                    # a bed can swell or recede: gain_db -> gain_end_db
+                    x = x * (10 ** (np.linspace(0, c["gain_end_db"] - c.get("gain_db", -20), len(x)) / 20)
+                             ).astype(np.float32)[:, None]
                 i = self.place(bus(c, a), x, a, c.get("gain_db", -20), pan_of(c, rng), c.get("fade_in", 0.5),
                                0.0 if to_end else c.get("fade_out", 0.5), c.get("mute", True))
                 log.append({"cue": ci, "sound": c["sound"], "kind": "bed", "t": a, "to": b, "sample": i,
@@ -598,6 +614,9 @@ class Cues:
                 x = level(shape(resample(src, 2 ** (rnd(rng, c.get("pitch")) / 12)), c), c.get("norm", "peak"))
                 if c.get("dur"):
                     x = x[:int(c["dur"] * SR)]
+                elif len(x) > LONG_ONE_SHOT * SR:          # a whole field recording as one hit: never meant
+                    raise ValueError(f"cue {ci} ({c['sound']!r}): one event is {len(x) / SR:.0f} s long (the whole "
+                                     f"recording); give it \"dur\" or \"slice\", or make it a \"bed\"")
                 g0 = c.get("gain_db", -6)                 # repeats can ramp: gain_db -> gain_end_db over the events
                 g0 += (c.get("gain_end_db", g0) - g0) * (k / max(1, len(evs) - 1))
                 g = g0 + rnd(rng, c.get("gain_jitter_db") and [-c["gain_jitter_db"], 0])
@@ -695,7 +714,7 @@ def cmd_foley(S, film, force):
     if not os.path.exists(film):
         print(f"foley: skipped, no film at {film} (run reelcut.py edit first)")
         return 0
-    at = clock(S.timeline(), S.voice_lines())
+    at = clock(S.timeline(), S.voice_lines(), S.d.get("marks"))
     ff = S.ffmpeg()
     os.makedirs(S.o("foley"), exist_ok=True)
     work = tempfile.mkdtemp(prefix="foley_", dir=S.out)
