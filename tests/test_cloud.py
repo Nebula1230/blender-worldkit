@@ -675,6 +675,32 @@ def test_seed_copies_earlier_outputs_in_order(tmp_path, monkeypatch):
         C.seed_outputs(st, "real", ["nope"])
 
 
+def test_seed_uploads_a_local_output_folder_where_the_job_writes(tmp_path, monkeypatch):
+    """2026-12-08: a fetched final's storage is purged; its frames, on the laptop, seed an upscale run. They land
+    under the run's outputs at the same place as in the job's local tree (the machine's WORLDKIT_OUT_ROOT)."""
+    monkeypatch.setenv("WORLDKIT_CLOUD_STORE_DIR", str(tmp_path / "store"))
+    monkeypatch.delenv("WORLDKIT_OUT_ROOT", raising=False)
+    try:
+        st = C.Store(C.store_conf())
+    except SystemExit:
+        pytest.skip("no rclone here")
+    proj = tmp_path / "proj"
+    final = proj / "out" / "loop" / "final"
+    (final / "A" / "frames").mkdir(parents=True)
+    (final / "A" / "frames" / "f_0000.png").write_text("frame")
+    (proj / "job.json").write_text("{}")
+    assert C.local_seed(str(final), str(proj / "job.json")) == "out/loop/final"
+    with pytest.raises(SystemExit):
+        C.local_seed(str(tmp_path), str(proj / "job.json"))                      # outside the job's tree
+    with pytest.raises(SystemExit):
+        C.seed_outputs(st, "up", [str(final)])                                   # no job (a resume)
+    C.seed_outputs(st, "up", [str(final)], dry=True, job_path=str(proj / "job.json"))
+    root = tmp_path / "store" / "worldkit" / "runs"
+    assert not (root / "up").exists()
+    C.seed_outputs(st, "up", [str(final)], job_path=str(proj / "job.json"))
+    assert (root / "up" / "out" / "out" / "loop" / "final" / "A" / "frames" / "f_0000.png").read_text() == "frame"
+
+
 def test_launch_skips_side_tasks_whose_outputs_are_local(tmp_path):
     (tmp_path / "photos").mkdir()
     (tmp_path / "photos" / "jar.jpg").write_bytes(b"jpg")

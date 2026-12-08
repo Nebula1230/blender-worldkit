@@ -680,18 +680,40 @@ def upload_prebuilt(st, run, plan, out_dir, dry=False):
     return json.load(open(os.path.join(out_dir, "BUILD.json")))
 
 
-def seed_outputs(st, run, seeds, dry=False):
-    """Copy earlier runs' outputs into this run's (storage-side, in order: a later seed wins for the same file), so
-    its machine starts with them: job.py skips frames on disk, and --after-only works on them. Returns the seeds."""
+def local_seed(path, job_path):
+    """A local --seed folder -> its place under the machine's output root (runs/<run>/out mirrors the job's local
+    tree: WORLDKIT_OUT_ROOT, else the job.json folder), or die when it is not inside that tree. 2026-12-08: a fetched
+    final's storage is purged, so an upscale of its frames had no run to seed from; the frames were on the laptop."""
+    root = os.path.abspath(os.environ.get("WORLDKIT_OUT_ROOT") or os.path.dirname(os.path.abspath(job_path)))
+    rel = os.path.relpath(os.path.abspath(path), root)
+    if rel == "." or rel.startswith(".."):
+        die(f"--seed {path}: a local seed is a folder inside the job's output tree ({root}/<out>/<mode>...), so the "
+            "machine finds it where the job writes")
+    return rel.replace(os.sep, "/")
+
+
+def seed_outputs(st, run, seeds, dry=False, job_path=None):
+    """Copy earlier outputs into this run's (in order: a later seed wins for the same file), so its machine starts
+    with them: job.py skips frames on disk, and --after-only works on them. A seed is an earlier run (copied
+    storage-side) or a local folder of the job's output tree, e.g. out/<name>/final of a fetched run (uploaded to the
+    same place under the run's outputs). Returns the seeds."""
+    plan = []
     for sd in seeds:
+        if os.path.isdir(sd):
+            job_path or die(f"--seed {sd}: a local seed needs the job (not with --resume)")
+            rel = local_seed(sd, job_path)
+            plan.append((sd, os.path.abspath(sd), st.path("runs", run, "out", rel), f"{sd} -> runs/{run}/out/{rel}"))
+            continue
         if not st.exists("runs", sd, "run.json"):
-            die(f"--seed {sd}: no such run in storage")
+            die(f"--seed {sd}: no such run in storage (nor a local folder; a fetched run's storage is purged: seed "
+                "its local output folder instead)")
         if not st.exists("runs", sd, "out"):
             die(f"--seed {sd}: that run has no outputs")
-    for sd in seeds:
-        print(f"== seed: runs/{sd}/out -> runs/{run}/out" + (" (dry run)" if dry else ""))
+        plan.append((sd, st.path("runs", sd, "out"), st.path("runs", run, "out"), f"runs/{sd}/out -> runs/{run}/out"))
+    for _sd, src, dst, what in plan:
+        print(f"== seed: {what}" + (" (dry run)" if dry else ""))
         if not dry:
-            st.copy(st.path("runs", sd, "out"), st.path("runs", run, "out"))
+            st.copy(src, dst)
     return list(seeds)
 
 
@@ -1173,7 +1195,7 @@ def cmd_launch(a):
             spec["job_args"] = job_args
             spec["prebuilt"] = upload_prebuilt(st, run, pre, a.prebuilt, a.dry_run)
         if a.seed:
-            spec["seeds"] = seed_outputs(st, run, a.seed, a.dry_run)
+            spec["seeds"] = seed_outputs(st, run, a.seed, a.dry_run, job_path)
         if not a.dry_run:
             st.put_text(json.dumps(spec, indent=1), "runs", run, "run.json")
 
@@ -1666,7 +1688,8 @@ def main(argv=None):
                          "the library versions it shows (approve those as name@v); unpacked files, missing assets "
                          "are still refused")
     la.add_argument("--seed", metavar="RUN", action="append",
-                    help="start from this earlier run's outputs (repeatable, later wins): frames on disk are "
+                    help="start from this earlier run's outputs, or a local folder of the job's output tree (e.g. "
+                         "out/<name>/final of a fetched run: uploaded) (repeatable, later wins): frames on disk are "
                          "skipped; with -- --after-only, only the manifest's after step runs on them")
     la.add_argument("--env", metavar="K=V", action="append", default=[],
                     help="an environment variable for the job on the machine (repeatable), e.g. "

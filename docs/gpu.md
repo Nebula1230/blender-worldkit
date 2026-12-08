@@ -314,7 +314,9 @@ python3 scripts/cloud.py launch JOB.json --final --target ai --seed RUN1 --seed 
 ```
 
 `--after-only` builds and renders nothing (a fresh build drops frames older than itself): it runs the manifest's
-`"after"` step on the frames already in the output.
+`"after"` step on the frames already in the output (`-- --after "CMD"` replaces it for this run).
+A fetched run's storage is purged: seed its local output folder instead, e.g. `--seed out/<name>/final` (a folder
+inside the job's output tree; uploaded to the same place under the run's outputs, where the job finds it).
 
 ## Faster finals
 
