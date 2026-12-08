@@ -403,13 +403,14 @@ def shape(x, c):
     lp, hp = c.get("lowpass"), c.get("highpass")
     if not (lp or hp) or len(x) < 2:
         return x
-    f = np.fft.rfftfreq(len(x), 1 / SR)
+    m = 1 << int(np.ceil(np.log2(len(x) + 8192)))       # a power of two (raw lengths FFT ~50x slower) with room
+    f = np.fft.rfftfreq(m, 1 / SR)                      # for the filter's ringing, so nothing wraps round
     h = np.ones_like(f)
     if lp:
         h /= np.sqrt(1 + (f / lp) ** 4)
     if hp:
         h /= np.sqrt(1 + (hp / np.maximum(f, 1e-3)) ** 4)
-    return np.fft.irfft(np.fft.rfft(x, axis=0) * h[:, None], len(x), axis=0).astype(np.float32)
+    return np.fft.irfft(np.fft.rfft(x, m, axis=0) * h[:, None], m, axis=0)[:len(x)].astype(np.float32)
 
 
 def take_slice(x, rng, span):
@@ -432,21 +433,39 @@ def pan_of(c, rng):
     return rnd(rng, p, 0.5)
 
 
+_IR_KEYS = ("rt60", "predelay", "low", "damp", "early", "width")
+_IRS = {}
+
+
 def space_ir(sp, seed=0):
-    """A space's impulse response (stereo, unit energy per channel), from musicinst.hall_ir."""
-    import musicinst as mi
-    keys = ("rt60", "predelay", "low", "damp", "early", "width")
-    ir = mi.hall_ir(SR, seed=seed, **{k: sp[k] for k in keys if k in sp}).astype(np.float64)
-    return ir / (np.sqrt((ir ** 2).sum(0, keepdims=True)) + 1e-12)
+    """A space's impulse response (stereo, unit energy per channel), from musicinst.hall_ir; built once per space
+    (`sfx.py check` renders the stem ~70 times)."""
+    key = (seed,) + tuple(sp.get(k) for k in _IR_KEYS)
+    if key not in _IRS:
+        import musicinst as mi
+        ir = mi.hall_ir(SR, seed=seed, **{k: sp[k] for k in _IR_KEYS if k in sp}).astype(np.float64)
+        _IRS[key] = ir / (np.sqrt((ir ** 2).sum(0, keepdims=True)) + 1e-12)
+    return _IRS[key]
 
 
 def reverberate(x, sp, seed=0):
-    """x (n, 2) through a space: dry * x + wet * (x convolved with the space's IR), cut to n samples."""
+    """x (n, 2) through a space: dry * x + wet * (x convolved with the space's IR), cut to n samples. Only the spans
+    where the bus has sound are convolved, each on its own (a room's cues fill ~9 s of a 70 s reel; a loop's first
+    room plays at both ends): FFTs 8x smaller."""
     ir = space_ir(sp, seed)
     n = len(x)
-    m = 1 << int(np.ceil(np.log2(n + len(ir))))
-    w = np.fft.irfft(np.fft.rfft(x.astype(np.float64), m, axis=0) * np.fft.rfft(ir, m, axis=0), m, axis=0)[:n]
-    return (sp.get("dry", 1.0) * x + sp.get("wet", 0.25) * w).astype(np.float32)
+    on = np.flatnonzero(np.any(x != 0, axis=1))
+    out = sp.get("dry", 1.0) * x
+    if not len(on):
+        return out.astype(np.float32)
+    cut = np.flatnonzero(np.diff(on) > len(ir)) + 1          # silences longer than the IR split the work
+    for run in np.split(on, cut):
+        a, b = int(run[0]), int(run[-1]) + 1
+        m = 1 << int(np.ceil(np.log2(b - a + len(ir))))
+        w = np.fft.irfft(np.fft.rfft(x[a:b].astype(np.float64), m, axis=0) * np.fft.rfft(ir, m, axis=0), m, axis=0)
+        e = min(n, a + m)
+        out[a:e] += sp.get("wet", 0.25) * w[:e - a]
+    return out.astype(np.float32)
 
 
 class Cues:
@@ -554,7 +573,9 @@ class Cues:
                 to_end = self.loop and str(c["to"]).strip() == "end"
                 if to_end:                                # through the seam: on into the tail, no fade-out there
                     b += self.loop
-                src = shape(level(var[int(rng.integers(len(var)))], c.get("norm", "rms")), c)
+                src = level(var[int(rng.integers(len(var)))], c.get("norm", "rms"))
+                if c.get("reverse"):
+                    src = src[::-1].copy()
                 src = resample(src, 2 ** (rnd(rng, c.get("pitch")) / 12))
                 n = int((b - a) * SR)
                 x = loop_to(src, n, rng, int(0.4 * SR))
@@ -563,6 +584,7 @@ class Cues:
                     h = len(src) // 2                     # half a recording away, even when it barely covers the bed
                     other = loop_to(src, n + h, r2, int(0.4 * SR))[h:]
                     x = np.stack([x.mean(1), other.mean(1)], 1).astype(np.float32)
+                x = shape(x, {k: v for k, v in c.items() if k != "reverse"})   # filter the bed, not the whole take
                 i = self.place(bus(c, a), x, a, c.get("gain_db", -20), pan_of(c, rng), c.get("fade_in", 0.5),
                                0.0 if to_end else c.get("fade_out", 0.5), c.get("mute", True))
                 log.append({"cue": ci, "sound": c["sound"], "kind": "bed", "t": a, "to": b, "sample": i,

@@ -142,3 +142,27 @@ def test_a_dropped_download_is_retried(monkeypatch):
     monkeypatch.setattr(sfx.urllib.request, "urlopen", lambda *a, **k: R())
     monkeypatch.setattr("time.sleep", lambda s: None)
     assert sfx.http("https://example.org/a.ogg") == b"whole file" and len(calls) == 2
+
+
+def test_reverb_on_the_active_span_equals_reverb_on_the_whole_bus():
+    rng = np.random.default_rng(2)
+    x = np.zeros((10 * SR, 2), np.float32)
+    x[3 * SR:4 * SR] = rng.standard_normal((SR, 2)) * 0.1
+    sp = {"rt60": 1.5, "wet": 0.4}
+    ir = sfx.space_ir(sp, 0)
+    m = 1 << int(np.ceil(np.log2(len(x) + len(ir))))
+    whole = x + 0.4 * np.fft.irfft(np.fft.rfft(x.astype(np.float64), m, axis=0) * np.fft.rfft(ir, m, axis=0), m, axis=0)[:len(x)]
+    assert np.abs(sfx.reverberate(x, sp, 0) - whole).max() < 1e-5
+    assert not np.any(sfx.reverberate(np.zeros((SR, 2), np.float32), sp, 0))
+
+
+def test_a_space_heard_at_both_ends_of_a_loop_reverbs_each_end():
+    rng = np.random.default_rng(4)
+    x = np.zeros((40 * SR, 2), np.float32)
+    x[1 * SR:2 * SR] = rng.standard_normal((SR, 2)) * 0.1
+    x[35 * SR:36 * SR] = rng.standard_normal((SR, 2)) * 0.1
+    sp = {"rt60": 1.0, "wet": 0.5}
+    ir = sfx.space_ir(sp, 0)
+    m = 1 << int(np.ceil(np.log2(len(x) + len(ir))))
+    whole = x + 0.5 * np.fft.irfft(np.fft.rfft(x.astype(np.float64), m, axis=0) * np.fft.rfft(ir, m, axis=0), m, axis=0)[:len(x)]
+    assert np.abs(sfx.reverberate(x, sp, 0) - whole).max() < 1e-5
