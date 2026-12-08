@@ -148,7 +148,8 @@ class Score:
         self.tl = tl
         self.at = clock(tl, spec.voice_lines())
         self.SR = M.get("sr", 48000)
-        self.TOTAL = tl["total"]
+        self.LOOP = spec.loop_tail() if hasattr(spec, "loop_tail") else 0.0
+        self.TOTAL = tl["total"] + self.LOOP              # a loop renders past the end: the tail folds onto the start
         self.N = int(self.TOTAL * self.SR)
         self.t = np.arange(self.N) / self.SR
         self.L, self.R = np.zeros(self.N), np.zeros(self.N)
@@ -1051,7 +1052,8 @@ class Score:
         if self.SIL:
             expr = "*".join(f"(1-between(t,{a:.5f},{b:.5f}))" for a, b in self.SIL if b > a)
             gate = f",aeval='val(ch)*{expr}':c=same"
-        fade = f"afade=t=out:st={TOTAL - ms['fade_out']}:d={ms['fade_out']}"
+        # a loop's score never ends: no fade-out (its tail is folded onto the start by the final mix)
+        fade = "anull" if self.LOOP else f"afade=t=out:st={TOTAL - ms['fade_out']}:d={ms['fade_out']}"
         inputs = ["-i", raw]
         rv = ms.get("reverb")
         ir = None

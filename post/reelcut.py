@@ -490,9 +490,19 @@ class Cut:
         D, X = M["duck"], M["sfx_duck"]
         sc = lambda d: (f"sidechaincompress=threshold={d['threshold']}:ratio={d['ratio']}:attack={d['attack']}:"
                         f"release={d['release']}:makeup={d['makeup']}")
+        W = self.S.loop_tail() if hasattr(self.S, "loop_tail") else 0.0
+        T = self.S.timeline()["total"] if W else None
+        # a loop: the voice (exactly the film's length) is padded through the tail, or the ducking (which ends with
+        # its shortest input) would cut the music's and the beds' tail before the fold
+        vpad = f",apad=whole_dur={T + W:.6f}" if W else ""
         lim = f"alimiter=limit={M['limit']}" + ("" if M["limit_level"] else ":level=disabled")
+        if W:                                     # a loop: the tail past the end folds onto the start (equal power)
+            lim += (f"[pre];[pre]asplit[lh][lt];[lh]atrim=0:{T:.6f},asetpts=PTS-STARTPTS,"
+                    f"afade=t=in:d={W:.6f}:curve=qsin[lhf];[lt]atrim={T:.6f}:{T + W:.6f},asetpts=PTS-STARTPTS,"
+                    f"afade=t=out:d={W:.6f}:curve=qsin,apad=whole_dur={T:.6f}[ltf];"
+                    f"[lhf][ltf]amix=inputs=2:normalize=0:duration=first")
         g = (f"[{i_music}:a]volume={M['music_gain']},volume={M['music_db']}dB[mu];"
-             f"[{i_voice}:a]volume={M['voice_gain']},volume={M['voice_db']}dB,asplit={3 if i_sfx is not None else 2}"
+             f"[{i_voice}:a]volume={M['voice_gain']},volume={M['voice_db']}dB{vpad},asplit={3 if i_sfx is not None else 2}"
              + ("[v][k1][k2];" if i_sfx is not None else "[v][key];"))
         if i_sfx is None:
             return g + f"[mu][key]{sc(D)}[md];[v][md]amix=inputs=2:normalize=0,{lim}[a]"

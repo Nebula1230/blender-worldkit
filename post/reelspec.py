@@ -84,6 +84,18 @@ class Spec:
         return (os.environ.get("WORLDKIT_FFMPEG") or self.rel(self.tools.get("ffmpeg")) or self.find_tool("ffmpeg", "ffmpeg")
                 or shutil.which("ffmpeg") or sys.exit("ffmpeg not found: set WORLDKIT_FFMPEG / WORLDKIT_TOOLS or tools.dir"))
 
+    def loop_tail(self):
+        """Seconds of audio rendered past the end and folded onto the start, for a reel that loops (spec "loop":
+        true, or {"crossfade": S}); 0 for a reel that ends. Music and sound beds run through the seam instead of
+        fading out and in again at every replay (reelcut mix_graph folds them)."""
+        lp = self.d.get("loop")
+        if not lp:
+            return 0.0
+        w = float(lp.get("crossfade", 2.0)) if isinstance(lp, dict) else 2.0
+        if w <= 0:
+            raise ValueError(f"loop crossfade {w}: seconds > 0")
+        return w
+
     def voice_lines(self):
         """OUT/voice_lines.json ([start, duration, file, ...] per line, real starts after the voice flow) or None."""
         p = self.o("voice_lines.json")

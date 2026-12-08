@@ -536,3 +536,24 @@ def test_cinematic_calm_is_a_slow_score_without_drums():
     assert {"strings", "choir", "ney"} <= types and e["harmony"]["chords"]
     e = MS.expand({"style": "cinematic_calm", "layers": [{"id": "hit", "type": "hit", "at": "capstone"}]})
     assert [x["id"] for x in e["layers"]][-1] == "hit"                  # a video's own events added on top
+
+
+@needs_np
+def test_a_loop_score_renders_past_the_end_without_a_fade(tmp_path):
+    # 2026-12-08: a looping reel's score must not fade out and start again at every replay; it runs through the
+    # tail that the final mix folds onto the start (reelcut mix_graph)
+    import music
+    if not _ffmpeg():
+        pytest.skip("ffmpeg not found")
+    tl = _tl(8.0)
+    S = _spec(tmp_path, tl, {"style": "cinematic_calm", "seed": 3}, loop={"crossfade": 2.0})
+    sc = music.Score(S, tl, voice=False)
+    assert sc.TOTAL == pytest.approx(10.0) and sc.LOOP == 2.0
+    out = S.o("music.wav")
+    sc.render(out, credits=False)
+    with wave.open(out) as w:
+        n, sr = w.getnframes(), w.getframerate()
+        w.setpos(int(9.5 * sr))
+        tail = np.frombuffer(w.readframes(int(0.4 * sr)), dtype="<f4" if w.getsampwidth() == 4 else "<i2")
+    assert n / sr == pytest.approx(10.0, abs=0.05)
+    assert np.abs(tail.astype(float)).mean() > 0                       # still playing at the very end: no fade-out

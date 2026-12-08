@@ -375,7 +375,8 @@ class Cues:
         self.S, self.tl, self.lib = S, tl, lib
         self.at = clock(tl, S.voice_lines())
         self.sec = S.d.get("sound", {})
-        self.N = int(round(tl["total"] * SR))
+        self.loop = S.loop_tail() if hasattr(S, "loop_tail") else 0.0
+        self.N = int(round((tl["total"] + self.loop) * SR))    # a loop: beds run on past the end (folded at the mix)
         self.sil = [(self.at(a), self.at(b)) for a, b in self.sec.get("silences", [])]
 
     def events(self, ci, c):
@@ -444,10 +445,13 @@ class Cues:
             if c.get("bed"):
                 rng = np.random.default_rng([int(self.sec.get("seed", 0)), ci])
                 a, b = self.at(c["from"]), self.at(c["to"])
+                to_end = self.loop and str(c["to"]).strip() == "end"
+                if to_end:                                # through the seam: on into the tail, no fade-out there
+                    b += self.loop
                 src = level(var[int(rng.integers(len(var)))], c.get("norm", "rms"))
                 x = loop_to(resample(src, 2 ** (rnd(rng, c.get("pitch")) / 12)), int((b - a) * SR), rng, int(0.4 * SR))
                 i = self.place(out, x, a, c.get("gain_db", -20), rnd(rng, c.get("pan"), 0.5), c.get("fade_in", 0.5),
-                               c.get("fade_out", 0.5), c.get("mute", True))
+                               0.0 if to_end else c.get("fade_out", 0.5), c.get("mute", True))
                 log.append({"cue": ci, "sound": c["sound"], "kind": "bed", "t": a, "to": b, "sample": i})
                 continue
             evs = self.events(ci, c)
