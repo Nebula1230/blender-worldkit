@@ -726,38 +726,56 @@ def ebur128(ff, path):
     return {"I_LUFS": get("I"), "LRA_LU": get("LRA"), "true_peak_dBTP": get("Peak")}
 
 
+def click_passes(samples, gap):
+    """Events -> passes where events in one pass are more than `gap` samples apart (greedy, by time): a click test
+    with two clicks inside one search window measures the wrong click (2026-12-08: 49 of the loop room's 172 events
+    had a neighbour within 100 ms; 18 were reported up to 99 ms off)."""
+    passes, last = [], []
+    for i in sorted(range(len(samples)), key=lambda i: samples[i]):
+        for k, t in enumerate(last):
+            if samples[i] - t > gap:
+                passes[k].append(i)
+                last[k] = samples[i]
+                break
+        else:
+            passes.append([i])
+            last.append(samples[i])
+    return passes
+
+
 def click_test(S, ff, events, tol):
     import reelcut
     cut = reelcut.Cut(S)
     M = reelcut.merged(reelcut.MIX, S.d.get("mix"))
     n = int(round(S.timeline()["total"] * SR))
-    clicks = np.zeros((n, 2), np.float32)
-    for e in events:
-        if 0 <= e["sample"] < n:
-            clicks[e["sample"]] = 0.95
+    events = [e for e in events if 0 <= e["sample"] < n]
+    w = int(0.1 * SR)
     work = tempfile.mkdtemp(prefix="clicks_", dir=S.out)
+
+    def mixed(sig, k):
+        stem = os.path.join(work, f"clicks{k}.wav")
+        write_wav(ff, stem, sig)
+        enc = os.path.join(work, f"mix{k}.m4a")
+        subprocess.run([ff, "-v", "error", "-y", "-i", S.o(M["music"]), "-i", S.o(M["voice"]), "-i", stem,
+                        "-filter_complex", cut.mix_graph(M, 0, 1, 2), "-map", "[a]", "-c:a", "aac", "-b:a",
+                        M["audio_bitrate"], enc], check=True)
+        return decode(ff, enc).mean(1)
+    lags = np.zeros(len(events))
     try:
-        ys = []
-        for k, stem_sig in enumerate((clicks, np.zeros_like(clicks))):   # with and without the clicks: the
-            stem = os.path.join(work, f"clicks{k}.wav")                  # difference isolates them from voice/music
-            write_wav(ff, stem, stem_sig)
-            args = ["-i", S.o(M["music"]), "-i", S.o(M["voice"]), "-i", stem]
-            enc = os.path.join(work, f"mix{k}.m4a")
-            subprocess.run([ff, "-v", "error", "-y", *args, "-filter_complex", cut.mix_graph(M, 0, 1, 2), "-map", "[a]",
-                            "-c:a", "aac", "-b:a", M["audio_bitrate"], enc], check=True)
-            ys.append(decode(ff, enc).mean(1))
+        base = mixed(np.zeros((n, 2), np.float32), "base")      # without clicks: the difference isolates them
+        for p, idx in enumerate(click_passes([e["sample"] for e in events], 2 * w)):
+            clicks = np.zeros((n, 2), np.float32)
+            for i in idx:
+                clicks[events[i]["sample"]] = 0.95
+            y = mixed(clicks, p)
+            m = min(len(y), len(base))
+            d = np.abs(y[:m] - base[:m])
+            for i in idx:
+                i0 = events[i]["sample"]
+                lo, hi = max(0, i0 - w), min(len(d), i0 + w)
+                lags[i] = (lo + int(np.argmax(d[lo:hi])) - i0) / SR
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    m = min(len(ys[0]), len(ys[1]))
-    d = np.abs(ys[0][:m] - ys[1][:m])
-    w = int(0.1 * SR)
-    lags = []
-    for e in events:
-        i0 = e["sample"]
-        lo, hi = max(0, i0 - w), min(len(d), i0 + w)
-        k = lo + int(np.argmax(d[lo:hi]))
-        lags.append((k - i0) / SR)
-    lags = np.array(lags)
     return {"events": len(lags), "worst_ms": round(float(np.abs(lags).max()) * 1000, 2) if len(lags) else 0.0,
             "median_ms": round(float(np.median(lags)) * 1000, 2) if len(lags) else 0.0,
             "within_1_frame": int((np.abs(lags) <= tol).sum())}
@@ -766,7 +784,8 @@ def click_test(S, ff, events, tol):
 def cmd_check(S, final, fps):
     ff = S.ffmpeg()
     rep = {"final": ebur128(ff, final)}
-    if os.path.exists(S.o("voice_track.wav")):
+    narrated = bool(S.timeline().get("voice"))              # a reel without narration has a silent voice track
+    if narrated and os.path.exists(S.o("voice_track.wav")):
         rep["voice"] = ebur128(ff, S.o("voice_track.wav"))
     mix = decode(ff, final)
     rep["clipped_samples"] = int((np.abs(mix) >= 0.999).sum())
@@ -822,7 +841,8 @@ def cmd_check(S, final, fps):
     rep["cue_tolerance_ms"] = round(tol * 1000, 1)
     sp = S.d.get("mix", {})
     rep["pass"] = {
-        "voice_-14_LUFS": rep.get("voice") is not None and abs(rep["voice"]["I_LUFS"] - sp.get("voice_lufs", -14)) <= 0.5,
+        "voice_-14_LUFS": (not narrated) or (rep.get("voice") is not None
+                                             and abs(rep["voice"]["I_LUFS"] - sp.get("voice_lufs", -14)) <= 0.5),
         "true_peak": rep["final"]["true_peak_dBTP"] is not None and rep["final"]["true_peak_dBTP"] <= sp.get("true_peak", -1.5),
         "no_clipping": rep["clipped_samples"] == 0,
         "cues_placed_exactly": all(r["placed_exactly"] for r in res),

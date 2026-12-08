@@ -166,3 +166,13 @@ def test_a_space_heard_at_both_ends_of_a_loop_reverbs_each_end():
     m = 1 << int(np.ceil(np.log2(len(x) + len(ir))))
     whole = x + 0.5 * np.fft.irfft(np.fft.rfft(x.astype(np.float64), m, axis=0) * np.fft.rfft(ir, m, axis=0), m, axis=0)[:len(x)]
     assert np.abs(sfx.reverberate(x, sp, 0) - whole).max() < 1e-5
+
+
+def test_click_passes_keep_neighbours_apart():
+    t = [0, 50, 90, 400, 410, 2000, 2050]
+    passes = sfx.click_passes(t, 200)
+    assert sorted(i for p in passes for i in p) == list(range(len(t)))
+    for p in passes:
+        ts = sorted(t[i] for i in p)
+        assert all(b - a > 200 for a, b in zip(ts, ts[1:]))
+    assert len(passes) == 3                       # 0/50/90 need three passes; nothing needs more
