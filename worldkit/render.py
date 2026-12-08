@@ -562,7 +562,8 @@ def build(scene_path, out, quality, args):
             "fps": sc.render.fps, "engine": r.engine, "res": [r.resolution_x, r.resolution_y],
             "samples": getattr(sc.cycles, "samples", None) if r.engine == "CYCLES" else None,
             "pattern": pattern, "build_s": round(time.time() - t0, 1), "build_steps": steps, **vram,
-            "data_inputs": deps["units"], "data_listed": deps["listed"], "data_missing": deps["missing"]}
+            "data_inputs": deps["units"], "data_listed": deps["listed"], "data_missing": deps["missing"],
+            "data_paths": deps["paths"]}
     if sc.get("wk_loop"):                            # a seamless loop: the post wraps its in-betweens and shutter
         meta["loop"] = json.loads(sc["wk_loop"])
     mb_mode = sc.get("wk_motion_blur", "render" if r.use_motion_blur else "off")

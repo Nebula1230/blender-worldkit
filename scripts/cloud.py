@@ -562,8 +562,10 @@ def data_plan(m, job_path, mode, job_args, env):
             except (OSError, ValueError):
                 continue
             r = record_fresh(meta, roots, env)
-            if r is None:
-                got = meta["data_inputs"]
+            if r is None:                               # the raw paths when recorded: today's unit rules apply
+                from worldkit import datadeps
+                got = datadeps.units(meta["data_paths"], meta.get("data_listed", [])) if "data_paths" in meta \
+                    else meta["data_inputs"]
                 break
             why.append(f"{s['id']} ({md}): {r}")
         if got is None:
@@ -571,7 +573,7 @@ def data_plan(m, job_path, mode, job_args, env):
                 f"shot {s['id']} has no local build (job.py --build-only records what it reads)"
         units |= set(got)
     from worldkit import datadeps
-    return datadeps.units(units), True, "what the local builds read"
+    return datadeps.merge(units), True, "what the local builds read"
 
 
 def model_plan(m, job_path, mode, job_args, env):

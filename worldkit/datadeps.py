@@ -21,11 +21,15 @@ On a machine that pulled only a plan (WORLDKIT_DATA_PARTIAL=1), a build that tou
 with "DATA MISSING <paths>" before saving (check_partial): the boot pulls the whole data and runs the job again,
 so a gap in the plan costs a rebuild, never a silent fallback in a paid render.
 """
+import fnmatch
 import os
+import re
 import sys
 
-UNIT_DEPTH = {"library": 3}          # library/<kind>/<name>; everything else <top>/<name>
+UNIT_DEPTH = {"library": 3}          # library/<kind>/<name>[/v<n>]; everything else <top>/<name>
 DEFAULT_DEPTH = 2
+VERSION = re.compile(r"^v\d+$")
+META = "item.json"                   # a library version's description: what resolving "latest" reads of each
 LIST_EVENTS = {"os.listdir", "os.scandir", "glob.glob", "glob.glob/2"}
 
 _state = {"on": False, "root": None, "roots": (), "paths": set(), "listed": set()}
@@ -99,21 +103,46 @@ def start():
 
 
 def unit(rel):
-    """A data path -> the unit pulled for it ("library/model/chair_01/v3/x.glb" -> "library/model/chair_01")."""
+    """A data path -> the unit pulled for it. A library item's version is its own unit (2026-12-08: the loop room's
+    room units held 12-14 versions each, 6.4 GB, for one approved version of ~85 MB each), and a version's
+    item.json alone stays a file (resolving a reference reads every version's): "library/model/chair/v3/x.glb" ->
+    "library/model/chair/v3", "library/model/chair/v1/item.json" -> itself, "polyhaven/oak/1k/x.jpg" ->
+    "polyhaven/oak"."""
     parts = rel.split("/")
     depth = UNIT_DEPTH.get(parts[0], DEFAULT_DEPTH)
+    if parts[0] == "library" and len(parts) > depth and VERSION.match(parts[depth]):
+        if len(parts) == depth + 2 and parts[-1] == META:
+            return rel
+        return "/".join(parts[:depth + 1])
     return "/".join(parts[:depth])
 
 
 def units(paths, listed=()):
-    """Sorted unit list from touched paths and listed folders (a folder above unit level is kept whole)."""
+    """Sorted unit list from touched paths and listed folders. A folder listed above unit level is kept whole (what
+    is in it may decide the scene); a library item's folder listed (its versions) brings every version's item.json
+    ("library/<kind>/<name>/*/item.json"), not the versions' files."""
     out = {unit(p) for p in paths}
     for d in listed:
         parts = d.split("/")
-        out.add(d if len(parts) < UNIT_DEPTH.get(parts[0], DEFAULT_DEPTH) else unit(d))
+        depth = UNIT_DEPTH.get(parts[0], DEFAULT_DEPTH)
+        if len(parts) < depth:
+            out.add(d)
+        elif parts[0] == "library" and len(parts) == depth:
+            out.add(f"{d}/*/{META}")
+        else:
+            out.add(unit(d))
     keep = set()
     for u in sorted(out, key=len):                       # a folder kept whole covers its units
-        if not any(u.startswith(k + "/") for k in keep):
+        if not any(covered(u, [k]) for k in keep):
+            keep.add(u)
+    return sorted(keep)
+
+
+def merge(*plans):
+    """Union of unit lists, without re-mapping (patterns stay patterns); a unit another covers is dropped."""
+    keep = set()
+    for u in sorted({u for p in plans for u in p}, key=len):
+        if not any(covered(u, [k]) for k in keep):
             keep.add(u)
     return sorted(keep)
 
@@ -146,12 +175,19 @@ def stop():
     paths = set(_state["paths"]) | blender_paths()
     root = _state["root"] or _root()
     missing = sorted(p for p in paths | _state["listed"] if not os.path.exists(os.path.join(root, p)))
-    return {"units": units(paths, _state["listed"]), "missing": missing, "listed": sorted(_state["listed"])}
+    return {"units": units(paths, _state["listed"]), "missing": missing, "listed": sorted(_state["listed"]),
+            "paths": sorted(paths)}
 
 
 def covered(rel, plan):
-    """Is a data path inside the pulled plan (a unit or a folder kept whole)?"""
-    return any(rel == u or rel.startswith(u + "/") for u in plan)
+    """Is a data path inside the pulled plan (a unit, a folder kept whole, or a pattern such as a library item's
+    "*/item.json"; a listed library item folder is covered by its item.json pattern)?"""
+    for u in plan:
+        if rel == u or rel.startswith(u + "/") or rel + "/*/" + META == u:
+            return True
+        if "*" in u and fnmatch.fnmatchcase(rel, u) and rel.count("/") == u.count("/"):
+            return True
+    return False
 
 
 def gaps(rec, plan):

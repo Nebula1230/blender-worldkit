@@ -20,12 +20,13 @@ from worldkit import config, datadeps as D  # noqa: E402
 
 # ------------------------------------------------------------------ what a build reads
 def test_units_widen_paths_to_assets_and_keep_listed_folders_whole():
-    assert D.unit("library/model/chair_01/v3/chair.glb") == "library/model/chair_01"
+    assert D.unit("library/model/chair_01/v3/chair.glb") == "library/model/chair_01/v3"
     assert D.unit("polyhaven/marble_01/4k/marble_01_diff_4k.jpg") == "polyhaven/marble_01"
     assert D.unit("library/index.json") == "library/index.json"
     got = D.units({"library/model/chair_01/v3/a.glb", "polyhaven/marble_01/1k/x.jpg", "polyhaven/oak/files.json",
                    "library/index.json"}, listed={"library/model/chair_01", "polyhaven"})
-    assert got == ["library/index.json", "library/model/chair_01", "polyhaven"]   # polyhaven listed: kept whole
+    assert got == ["library/index.json", "library/model/chair_01/*/item.json", "library/model/chair_01/v3",
+                   "polyhaven"]                                          # polyhaven listed: kept whole
 
 
 def test_recording_sees_opens_listings_and_existence_probes(tmp_path, monkeypatch):
@@ -46,7 +47,7 @@ def test_recording_sees_opens_listings_and_existence_probes(tmp_path, monkeypatc
     finally:
         rec = D.stop()
     assert os.path.exists is exists0                                                 # unwrapped again
-    assert rec["units"] == ["library/model/chair", "polyhaven/missing_asset", "polyhaven/oak", "sfx/rain"]
+    assert rec["units"] == ["library/model/chair/v1/item.json", "polyhaven/missing_asset", "polyhaven/oak", "sfx/rain"]
     assert rec["missing"] == ["polyhaven/missing_asset/x.jpg"]
     os.path.exists(data / "sfx")                                                     # after stop: nothing recorded
     assert D._state["paths"] == {"library/model/chair/v1/item.json", "polyhaven/missing_asset/x.jpg", "sfx/rain"}
@@ -196,3 +197,14 @@ def test_boot_pulls_the_plan_and_retries_with_everything_on_a_gap():
     assert 'grep -rqs "DATA MISSING"' in tail and tail.index("pull_data_all") < tail.rindex("run_job")
     models = sh[sh.index("models_in() {"):sh.index("models_out() {")]
     assert "MODELS_PLAN" in models and "the run loads no model" in models
+
+
+def test_a_library_version_is_its_own_unit_and_listing_versions_brings_their_descriptions():
+    """2026-12-08: the loop room's 8 room units held 12-14 versions each (6.4 GB) for one approved version each."""
+    paths = {"library/model/zone0/v12/scene.blend", "library/model/zone0/v1/item.json",
+             "library/model/zone0/v12/item.json"}
+    got = D.units(paths, listed=["library/model/zone0"])
+    assert got == ["library/model/zone0/*/item.json", "library/model/zone0/v12"]
+    assert D.covered("library/model/zone0/v3/item.json", got) and not D.covered("library/model/zone0/v3/a.blend", got)
+    assert D.covered("library/model/zone0", got)                          # the listing itself is covered
+    assert D.merge(got, ["polyhaven/oak"], ["library/model/zone0/v12"]) == got + ["polyhaven/oak"]   # no re-mapping
