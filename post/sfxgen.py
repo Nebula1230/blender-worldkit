@@ -339,9 +339,60 @@ def breath(sr, rng, dur=0.45, **_):
     return norm(x * e, 0.5)
 
 
+def _drop(sr, rng, f0=None, d=None):
+    """The ring of one drop hitting water: a bubble resonance whose pitch rises as it closes (Minnaert), sharp
+    attack, fast decay."""
+    f0 = f0 or rng.uniform(900, 2600)
+    d = d or rng.uniform(0.03, 0.08)
+    m = max(8, int(d * sr))
+    t = np.arange(m) / sr
+    fq = f0 * (1 + rng.uniform(0.6, 1.6) * t / d)
+    env = np.exp(-t / (d * 0.3)) * (1 - np.exp(-t / 0.0006))
+    return np.sin(2 * np.pi * np.cumsum(fq) / sr) * env
+
+
+def drip(sr, rng, dur=0.5, **_):
+    """One drop falling into a puddle ("plink"): a tiny click, then the rising bubble tone, sometimes a smaller
+    second drop. 2026-12-08: the loop room's drips were a pitched splash of filtered noise ("pure noise")."""
+    n = int(dur * sr)
+    x = np.zeros(n)
+    k = int(0.004 * sr)
+    x[:k] += spectral(rng.standard_normal(k), sr, band(2500, 9000, 2)) * np.exp(-np.arange(k) / sr / 0.0008) * 0.4
+    for at, amp in [(0.002, 1.0)] + ([(rng.uniform(0.06, 0.14), rng.uniform(0.25, 0.5))] if rng.random() < 0.6 else []):
+        d = _drop(sr, rng, d=rng.uniform(0.05, 0.11))
+        i = int(at * sr)
+        j = min(n, i + len(d))
+        x[i:j] += amp * d[:j - i]
+    return norm(stereo(x, 0.2, rng, sr))
+
+
+def rain(sr, rng, dur=8.0, density=1400.0, rings=30.0, **_):
+    """Rain: many small impacts (dull ticks, a few ringing drops) over a soft hiss of distant rain, its intensity
+    drifting. The impacts make it read as rain; band-limited noise alone (water(), 2026-12-08) reads as hiss.
+    density: impacts per second; rings: ringing drops per second."""
+    n = int(dur * sr)
+    inten = 0.65 + 0.35 * smooth_noise(rng, n, sr, 0.25)
+    hiss = spectral(rng.standard_normal(n), sr,
+                    lambda f, t: band(500, 9000, 1.2)(f, t) * (1500 / np.maximum(f, 1500)) ** 0.5)
+    out = []
+    for _side in range(2):                     # impacts placed per channel: a wide field, not a delayed copy
+        imp = np.zeros(n)
+        k = int(dur * density)
+        imp[rng.integers(0, n, k)] += np.minimum(rng.pareto(3.0, k) + 0.2, 4.0) * rng.choice([-1, 1], k)
+        ticks = spectral(imp, sr, lambda f, t: band(1200, 7000, 1.5)(f, t))
+        drops = np.zeros(n)
+        for _ in range(int(dur * rings)):
+            d = _drop(sr, rng)
+            i = int(rng.integers(0, max(1, n - len(d))))
+            drops[i:i + len(d)] += d * rng.uniform(0.05, 0.3)
+        out.append(ticks / (np.abs(ticks).max() + 1e-9) * 0.8 + drops * 0.6)
+    st = np.stack(out, 1) + 0.12 * np.stack([hiss, np.roll(hiss, int(0.011 * sr))], 1) / (np.abs(hiss).max() + 1e-9)
+    return norm(st * inten[:, None])
+
+
 GENERATORS = {k: v for k, v in globals().items() if callable(v) and k in (
     "thud", "creak", "rope_creak", "splash", "wind", "water", "river", "chisel", "crowd", "cheer", "birds", "drum",
-    "sail_flap", "oars", "riser", "swell", "hit", "resolve", "breath", "bustle", "pigeons")}
+    "sail_flap", "oars", "riser", "swell", "hit", "resolve", "breath", "bustle", "pigeons", "rain", "drip")}
 
 
 # Human voices made from oscillators sound fake in the foreground (2026-12-04: the pyramid's procedural capstone

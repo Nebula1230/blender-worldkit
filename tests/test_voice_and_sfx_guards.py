@@ -129,3 +129,39 @@ def test_a_chatterbox_reference_can_be_a_library_voice(tmp_path, monkeypatch):
         reelcut.voice_reference(S, "voice/missing")
     with pytest.raises(SystemExit):
         reelcut.voice_reference(S, "nope.wav")
+
+
+# 2026-12-08, the loop room: "the rain sound is so bad, only pure noise" (procedural water(): band-limited noise),
+# and the Commons "water dripping" recording was a person saying the words (Lingua Libre).
+def _kurtosis(x):
+    x = np.diff(x - x.mean())
+    return float((x ** 4).mean() / ((x ** 2).mean() ** 2))
+
+
+def test_procedural_rain_is_made_of_impacts_not_hiss():
+    rain = sfxgen.generate("rain", 48000, seed=1, dur=3.0)
+    assert rain.shape == (144000, 2) and np.abs(rain).max() <= 0.91
+    assert _kurtosis(rain[:, 0]) > 10                                   # spiky: drops (noise ~3)
+    assert _kurtosis(sfxgen.generate("water", 48000, seed=1, dur=3.0)[:, 0]) < 6
+    assert np.corrcoef(rain[:, 0], rain[:, 1])[0, 1] < 0.5               # impacts placed per side: a wide field
+
+
+def test_procedural_drip_is_a_rising_plink_that_dies_away():
+    sr = 48000
+    d = sfxgen.generate("drip", sr, seed=3)[:, 0]
+    e = np.abs(d)
+    assert e[:int(0.05 * sr)].sum() > 50 * (e[int(0.3 * sr):].sum() + 1e-9)    # gone well before the end
+
+    def peak(s):
+        sp = np.abs(np.fft.rfft(s * np.hanning(len(s)), 8192))
+        return np.fft.rfftfreq(8192, 1 / sr)[sp.argmax()]
+    seg = d[int(0.004 * sr):int(0.05 * sr)]
+    assert peak(seg[len(seg) // 2:]) > 1.1 * peak(seg[:len(seg) // 2])         # the bubble's pitch rises
+
+
+def test_commons_fetch_refuses_spoken_word_recordings():
+    assert sfx.SPOKEN_WORD.search("File:LL-Q1860 (eng)-Knites-Water dripping.wav")
+    assert not sfx.SPOKEN_WORD.search("File:Rain (1).ogg")
+    src = open(os.path.join(REPO, "post", "sfx.py")).read()
+    fetch = src[src.index("    def fetch(self, name, spec, dest):"):]
+    assert fetch.index("SPOKEN_WORD.search") < fetch.index("FREE_LICENCES.search")      # refused before download

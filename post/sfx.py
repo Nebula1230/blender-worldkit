@@ -55,6 +55,9 @@ UA = "worldkit-reel-post/1.0 (https://github.com/Nebula1230/blender-worldkit; CC
 PACE = 1.5                     # seconds between requests to the same host
 AUDIO = (".wav", ".flac", ".ogg", ".oga", ".mp3", ".aif", ".aiff", ".opus")
 FREE_LICENCES = re.compile(r"^(cc0|cc-zero|public domain|pd\b|pd-|creative commons 0|http://creativecommons.org/publicdomain/zero)", re.I)
+# Lingua Libre files (File:LL-Q<item> (<lang>)-<speaker>-<word>.wav) are CC0 word pronunciations: a search for
+# "water dripping" finds a person saying it (2026-12-08, the loop room's drips)
+SPOKEN_WORD = re.compile(r"^File:LL-Q\d+")
 TOKEN = os.path.expanduser("~/.config/worldkit/freesound_token")
 
 
@@ -131,6 +134,10 @@ class Commons:
             ii = p["imageinfo"][0]
             md = ii.get("extmetadata", {})
             lic = md.get("LicenseShortName", {}).get("value", "")
+            if SPOKEN_WORD.search(p["title"]):
+                print(f"  {name}: {p['title']} refused (a Lingua Libre recording: someone saying the word, not the "
+                      "sound)")
+                continue
             if not FREE_LICENCES.search(lic):
                 print(f"  {name}: {p['title']} refused (licence {lic!r} is not CC0 / public domain)")
                 continue
