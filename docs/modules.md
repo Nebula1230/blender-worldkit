@@ -617,6 +617,24 @@ renders as clay. Workbench takes seconds per frame on a laptop iGPU.
 - `scene.json` carries `"loop"`; `post/retime.py retime_loop` pads the sequence with its own tail and head, so RIFE
   in-betweens and the synthetic shutter wrap across the seam (`reelpost` uses it for a loop shot).
 
+## pixelart: the pixel-art look, built into the 3D
+
+```python
+from worldkit import pixelart
+pixelart.setup(scene, pixel=3, fog=(4, 22))        # Eevee at 360x640 for a 1080x1920 frame, 1 sample, no AA
+m = pixelart.toon("stone", rgb, 3, pattern="brick", scale=1.6)   # flat bands, broken along mortar lines
+pixelart.glow("lantern", rgb) ; pixelart.assign(ob, m)           # unlit flat colour; per-object material slot
+pixelart.upscale_filter(3)                          # ffmpeg: blow the render up with hard pixels
+```
+- **A filter over a photoreal render does not work.** Tried on the loop room on 2026-12-08: it gives noisy dither
+  that also compresses badly. The look comes from three things:
+  - toon materials: a CONSTANT ramp over the light level, with pixel patterns `brick`, `planks`, `tiles`, `noise`
+    and `ripple` breaking the bands;
+  - outlines from depth and normal edges in the compositor, one render pixel wide;
+  - fog from the mist pass toward the world colour.
+- The render size is set exactly to frame / `pixel`, so it must divide 1080×1920. That size is kept on the scene,
+  so calling `setup` again does not shrink the frame again.
+
 ## post kit: one reel spec → finished reel
 
 Everything after the frames (text layer, voice, music, edit, mix) is driven by one `reel.json`; no shot id appears in the code. Full reference (spec schema, components, steps): [pipeline.md](pipeline.md#post-production-the-reel-spec-and-the-post-kit).
