@@ -23,8 +23,18 @@ else the procedural generator (sfxgen.py), so the build never fails. Only CC0 / 
            {"sound": "river", "bed": true, "from": "nile", "to": "nile.end", "gain_db": -20,
             "fade_in": 0.6, "fade_out": 0.8}],                                                  # looped bed
   "silences": [["land-0.35", "land+0.45"]],          # beds and repeats muted (cue "mute": false to keep one)
+  "spaces": {"crypt": {"times": [["moon", "moon.end"]], "rt60": 3.0, "predelay": 0.03, "wet": 0.35}},
+                                                     # room acoustics: a cue starting inside a space's times plays in
+                                                     # its reverb (cue "space": "<name>" or "none" to choose)
   "foley": {"enabled": false, "beds": [{"from": "nile", "to": "nile.end", "prompt": "...", "gain_db": -18}]}
 }
+Cue options for detail and immersion (any cue): "lowpass"/"highpass" Hz (distance, through a wall), "reverse": true
+(a clock running backwards, debris flying back together), "slice": [min_s, max_s] (each event a random window of a
+long recording: one take of assorted creaks gives many), "pan": {"from": 0.2, "to": 0.8} (moves across the event or
+the bed: something passing by); beds "wide": true (left and right from different parts of the recording: around
+the listener, not a point in the middle). A source "use": "<folder>" reads another sound's files (several trims of
+one long recording).
+
 Freesound needs a free API key in ~/.config/worldkit/freesound_token (chmod 600): https://freesound.org/apiv2/apply
 """
 import argparse
@@ -288,7 +298,7 @@ class Library:
         self.cache, self.used = {}, {}
 
     def files(self, name):
-        d = os.path.join(self.dir, name)
+        d = os.path.join(self.dir, self.srcs.get(name, {}).get("use", name))
         fs = sorted(f for f in glob.glob(os.path.join(d, "*")) if f.lower().endswith(AUDIO))
         only = self.srcs.get(name, {}).get("files")
         if only:
@@ -377,6 +387,59 @@ def rnd(rng, v, default=0.0):
     return float(v)
 
 
+def shape(x, c):
+    """A cue's tone: "lowpass" / "highpass" (Hz, 2nd-order slopes) and "reverse"."""
+    if c.get("reverse"):
+        x = x[::-1].copy()
+    lp, hp = c.get("lowpass"), c.get("highpass")
+    if not (lp or hp) or len(x) < 2:
+        return x
+    f = np.fft.rfftfreq(len(x), 1 / SR)
+    h = np.ones_like(f)
+    if lp:
+        h /= np.sqrt(1 + (f / lp) ** 4)
+    if hp:
+        h /= np.sqrt(1 + (hp / np.maximum(f, 1e-3)) ** 4)
+    return np.fft.irfft(np.fft.rfft(x, axis=0) * h[:, None], len(x), axis=0).astype(np.float32)
+
+
+def take_slice(x, rng, span):
+    """A random window of span = [min_s, max_s] seconds from a long recording, with 10 ms edges."""
+    n = min(len(x), int(rnd(rng, span) * SR))
+    o = int(rng.uniform(0, len(x) - n)) if len(x) > n else 0
+    y = x[o:o + n].copy()
+    e = min(len(y) // 2, int(0.01 * SR))
+    if e:
+        y[:e] *= np.linspace(0, 1, e, dtype=np.float32)[:, None]
+        y[-e:] *= np.linspace(1, 0, e, dtype=np.float32)[:, None]
+    return y
+
+
+def pan_of(c, rng):
+    """A cue's pan: a number, a random range [a, b], or a move {"from": a, "to": b} (returned as a pair)."""
+    p = c.get("pan")
+    if isinstance(p, dict):
+        return (float(p.get("from", 0.5)), float(p.get("to", 0.5)))
+    return rnd(rng, p, 0.5)
+
+
+def space_ir(sp, seed=0):
+    """A space's impulse response (stereo, unit energy per channel), from musicinst.hall_ir."""
+    import musicinst as mi
+    keys = ("rt60", "predelay", "low", "damp", "early", "width")
+    ir = mi.hall_ir(SR, seed=seed, **{k: sp[k] for k in keys if k in sp}).astype(np.float64)
+    return ir / (np.sqrt((ir ** 2).sum(0, keepdims=True)) + 1e-12)
+
+
+def reverberate(x, sp, seed=0):
+    """x (n, 2) through a space: dry * x + wet * (x convolved with the space's IR), cut to n samples."""
+    ir = space_ir(sp, seed)
+    n = len(x)
+    m = 1 << int(np.ceil(np.log2(n + len(ir))))
+    w = np.fft.irfft(np.fft.rfft(x.astype(np.float64), m, axis=0) * np.fft.rfft(ir, m, axis=0), m, axis=0)[:n]
+    return (sp.get("dry", 1.0) * x + sp.get("wet", 0.25) * w).astype(np.float32)
+
+
 class Cues:
     def __init__(self, S, tl, lib):
         self.S, self.tl, self.lib = S, tl, lib
@@ -385,6 +448,20 @@ class Cues:
         self.loop = S.loop_tail() if hasattr(S, "loop_tail") else 0.0
         self.N = int(round((tl["total"] + self.loop) * SR))    # a loop: beds run on past the end (folded at the mix)
         self.sil = [(self.at(a), self.at(b)) for a, b in self.sec.get("silences", [])]
+        self.spaces = {k: [(self.at(a), self.at(b)) for a, b in v.get("times", [])]
+                       for k, v in self.sec.get("spaces", {}).items()}
+
+    def space(self, c, t):
+        """The space a cue plays in: its "space" ("none" = dry), else the space whose times hold its start."""
+        want = c.get("space", "auto")
+        if want != "auto":
+            if want not in (None, "none") and want not in self.spaces:
+                raise KeyError(f"cue {c.get('sound')!r}: no space {want!r} in sound.spaces")
+            return None if want in (None, "none") else want
+        for k, wins in self.spaces.items():
+            if any(a - 1e-6 <= t < b for a, b in wins):
+                return k
+        return None
 
     def events(self, ci, c):
         """A cue -> list of (time, rng) for one-shots/repeats, or [] for beds."""
@@ -423,9 +500,13 @@ class Cues:
         if i >= self.N or i + len(x) <= 0:
             return None
         x = x * (10 ** (gain_db / 20))
-        gl, gr = pan_gains(pan)
-        x = x * np.array([gl, gr], np.float32)
         n = len(x)
+        if isinstance(pan, tuple):                        # a move across the sound
+            p = np.linspace(pan[0], pan[1], n, dtype=np.float32)
+            x = x * np.stack([np.minimum(1, 2 * (1 - p)), np.minimum(1, 2 * p)], 1)
+        else:
+            gl, gr = pan_gains(pan)
+            x = x * np.array([gl, gr], np.float32)
         if fi:
             m = min(n, int(fi * SR))
             x[:m] *= np.linspace(0, 1, m, dtype=np.float32)[:, None]
@@ -440,7 +521,16 @@ class Cues:
         return i
 
     def render(self, only=None, skip=None):
-        out = np.zeros((self.N, 2), np.float32)
+        dry = np.zeros((self.N, 2), np.float32)
+        buses = {}
+
+        def bus(c, t):
+            k = self.space(c, t)
+            if k is None:
+                return dry
+            if k not in buses:
+                buses[k] = np.zeros((self.N, 2), np.float32)
+            return buses[k]
         log = []
         for ci, c in enumerate(self.sec.get("cues", [])):
             if (only is not None and ci != only) or ci == skip:
@@ -455,26 +545,40 @@ class Cues:
                 to_end = self.loop and str(c["to"]).strip() == "end"
                 if to_end:                                # through the seam: on into the tail, no fade-out there
                     b += self.loop
-                src = level(var[int(rng.integers(len(var)))], c.get("norm", "rms"))
-                x = loop_to(resample(src, 2 ** (rnd(rng, c.get("pitch")) / 12)), int((b - a) * SR), rng, int(0.4 * SR))
-                i = self.place(out, x, a, c.get("gain_db", -20), rnd(rng, c.get("pan"), 0.5), c.get("fade_in", 0.5),
+                src = shape(level(var[int(rng.integers(len(var)))], c.get("norm", "rms")), c)
+                src = resample(src, 2 ** (rnd(rng, c.get("pitch")) / 12))
+                n = int((b - a) * SR)
+                x = loop_to(src, n, rng, int(0.4 * SR))
+                if c.get("wide"):                         # the right channel from another part of the recording
+                    r2 = np.random.default_rng([int(self.sec.get("seed", 0)), ci, 7919])
+                    h = len(src) // 2                     # half a recording away, even when it barely covers the bed
+                    other = loop_to(src, n + h, r2, int(0.4 * SR))[h:]
+                    x = np.stack([x.mean(1), other.mean(1)], 1).astype(np.float32)
+                i = self.place(bus(c, a), x, a, c.get("gain_db", -20), pan_of(c, rng), c.get("fade_in", 0.5),
                                0.0 if to_end else c.get("fade_out", 0.5), c.get("mute", True))
-                log.append({"cue": ci, "sound": c["sound"], "kind": "bed", "t": a, "to": b, "sample": i})
+                log.append({"cue": ci, "sound": c["sound"], "kind": "bed", "t": a, "to": b, "sample": i,
+                            "space": self.space(c, a)})
                 continue
             evs = self.events(ci, c)
             for k, (t, rng) in enumerate(evs):
                 src = var[int(rng.integers(len(var)))]
-                x = level(resample(src, 2 ** (rnd(rng, c.get("pitch")) / 12)), c.get("norm", "peak"))
+                if c.get("slice"):
+                    src = take_slice(src, rng, c["slice"])
+                x = level(shape(resample(src, 2 ** (rnd(rng, c.get("pitch")) / 12)), c), c.get("norm", "peak"))
                 if c.get("dur"):
                     x = x[:int(c["dur"] * SR)]
                 g0 = c.get("gain_db", -6)                 # repeats can ramp: gain_db -> gain_end_db over the events
                 g0 += (c.get("gain_end_db", g0) - g0) * (k / max(1, len(evs) - 1))
                 g = g0 + rnd(rng, c.get("gain_jitter_db") and [-c["gain_jitter_db"], 0])
-                i = self.place(out, x, t, g, rnd(rng, c.get("pan"), 0.5), c.get("fade_in", 0.0), c.get("fade_out", 0.05),
+                i = self.place(bus(c, t), x, t, g, pan_of(c, rng), c.get("fade_in", 0.0), c.get("fade_out", 0.05),
                                c.get("mute", "every" in c))
                 if i is not None:
                     log.append({"cue": ci, "sound": c["sound"], "kind": "repeat" if "every" in c else "one-shot",
-                                "t": round(t, 4), "sample": i, "len": len(x), "gain_db": round(g, 2)})
+                                "t": round(t, 4), "sample": i, "len": len(x), "gain_db": round(g, 2),
+                                "space": self.space(c, t)})
+        out = dry
+        for k, x in buses.items():                        # each room's cues through its own acoustics
+            out += reverberate(x, self.sec["spaces"][k], seed=int(self.sec.get("seed", 0)))
         return out, log
 
 
