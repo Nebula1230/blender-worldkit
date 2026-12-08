@@ -108,3 +108,17 @@ def test_a_bed_to_the_end_runs_through_the_seam(tmp_path):
     S2.d["sound"] = S.d["sound"]
     out2, _ = sfx.Cues(S2, tl, Lib()).render()
     assert len(out2) == int(4.0 * SR) and float(np.abs(out2[-1]).mean()) < 0.05   # a reel that ends still fades
+
+
+def test_a_reel_without_narration_gets_a_silent_voice_track(tmp_path, monkeypatch):
+    """2026-12-08: the loop room dropped its narration; the voice step built an amix of 0 inputs and failed."""
+    ff = _ff()
+    if not ff:
+        pytest.skip("no ffmpeg")
+    monkeypatch.setattr(reelspec.Spec, "ffmpeg", lambda self: ff)
+    S = _spec(tmp_path, None)
+    monkeypatch.setitem(sys.modules, "chatterbox", None)                 # never loaded for a reel with no lines
+    assert reelcut.Cut(S).voice() == 0
+    y = _read(ff, S.o("voice_track.wav"))
+    assert abs(len(y) / SR - 4.0) < 0.01 and float(np.abs(y).max()) == 0.0
+    assert json.load(open(S.o("voice_lines.json"))) == [] and json.load(open(S.o("credits_voice.json"))) == []

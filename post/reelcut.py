@@ -176,7 +176,21 @@ class Cut:
         print(f"timeline: {total}s, {len(frames)} frames, {len(voice)} voice lines -> {S.o('timeline.json')}{warn}")
 
     # ------------------------------------------------------------------ voice
+    def silent_voice(self):
+        """A reel without narration (no shot has a voice line): a silent voice track of the film's length, no lines,
+        no credits, and no TTS model loaded. 2026-12-08: the loop room dropped its narration and the voice step built
+        an amix of 0 inputs (ffmpeg: "Numerical result out of range")."""
+        S = self.S
+        total = S.timeline()["total"]
+        json.dump([], open(S.o("voice_lines.json"), "w"))
+        json.dump([], open(S.o("credits_voice.json"), "w"))
+        self.run(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{total:.6f}", S.o("voice_track.wav")])
+        print(f"voice: no voice lines in the spec: silent {S.o('voice_track.wav')} ({total:g} s)")
+        return 0
+
     def voice(self):
+        if not self.S.timeline()["voice"]:
+            return self.silent_voice()
         eng = merged(VOICE, self.S.voice)["engine"]
         try:
             import soundfile as sf
