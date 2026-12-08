@@ -110,6 +110,8 @@ def unit(rel):
     "polyhaven/oak"."""
     parts = rel.split("/")
     depth = UNIT_DEPTH.get(parts[0], DEFAULT_DEPTH)
+    if parts[0] == "library" and len(parts) == depth:       # the item folder probed (library._versions: isdir)
+        return f"{rel}/*/{META}"
     if parts[0] == "library" and len(parts) > depth and VERSION.match(parts[depth]):
         if len(parts) == depth + 2 and parts[-1] == META:
             return rel

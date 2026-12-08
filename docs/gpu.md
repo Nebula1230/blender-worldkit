@@ -337,8 +337,9 @@ project inputs and the whole model cache, an upscale bench included). `launch` p
   files Python opens or lists under the data root (audit hook), existence probes on data paths
   (`os.path.exists`/`isdir`/`isfile`/`getsize`, wrapped during the build: a fallback when an asset is absent counts),
   and the files Blender's data points to (`bpy.data.file_path_map`). Each path widens to its unit
-  (`library/<kind>/<name>`, `polyhaven/<asset>`, `<dir>/<name>`), so another quality's textures come with it; a folder
-  listed above unit level is pulled whole. Builds on the GPU machine record too, so a fetched run makes the next one
+  (a library version `library/<kind>/<name>/v<n>`, `polyhaven/<asset>`, `<dir>/<name>`), so another quality's textures
+  come with it; probing or listing a library item folder brings its versions' `item.json` only (`*/item.json`), not
+  their files; a folder listed above unit level is pulled whole. Builds on the GPU machine record too, so a fetched run makes the next one
   lean.
 - **Fresh** (`cloud.record_fresh`): every file the build hashed (engine and project code, the scene's data files,
   the asset lock) hashes the same in the local checkouts (a machine's record maps through its repo tops), and the
@@ -347,6 +348,9 @@ project inputs and the whole model cache, an upscale bench included). `launch` p
 - **A gap never degrades a render:** on a machine that pulled a plan (`WORLDKIT_DATA_PARTIAL=1`), a build that touches
   data outside it stops before saving (`DATA MISSING ...`, exit 75); the boot pulls the whole data folder and runs the
   job again (frames already done are kept).
+- **Seed frames stay out of the result:** `--seed` writes the seeded paths to `runs/<run>/seeded.txt`; the boot
+  exports `WORLDKIT_SEEDED` and `scripts/results.py pack` leaves those files out of the archive (a bench on 1680
+  seeded frames uploaded them all back, 6 GB). `--seed-frames A-B` seeds only the frames the run reads.
 - **Model weights** (`cloud.model_plan`): `post/upscale.py needed_files` (the VAE and the chosen model, or every
   `WORLDKIT_UPSCALE_BENCH` model, none when the spec does not opt in) and `post/realism.py needed_files` (encoder,
   VAE, the candidate Wan models it picks from per card, the speed-up LoRA); GPU side tasks or an unknown ComfyUI

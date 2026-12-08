@@ -850,10 +850,16 @@ def seed_outputs(st, run, seeds, dry=False, job_path=None, frames=None):
             die(f"--seed {sd}: that run has no outputs")
         plan.append((sd, st.path("runs", sd, "out"), st.path("runs", run, "out"), f"runs/{sd}/out -> runs/{run}/out",
                      None))
-    for _sd, src, dst, what, files in plan:
+    seeded = []                     # runs/<run>/seeded.txt: the machine leaves these out of its results archive
+    for sd, src, dst, what, files in plan:
         print(f"== seed: {what}" + (" (dry run)" if dry else ""))
         if dry:
             continue
+        if os.path.isdir(sd):
+            rel = local_seed(sd, job_path)
+            seeded += [f"{rel}/{f}" for f in (files or seed_files(sd))]
+        else:
+            seeded += [x for x in st._read("lsf", "-R", "--files-only", "runs", sd, "out").splitlines() if x]
         if files is None:
             st.copy(src, dst)
             continue
@@ -863,6 +869,8 @@ def seed_outputs(st, run, seeds, dry=False, job_path=None, frames=None):
             st.copy(src, dst, extra=["--files-from", fh.name])
         finally:
             os.unlink(fh.name)
+    if seeded and not dry:
+        st.put_text("".join(x + "\n" for x in sorted(set(seeded))), "runs", run, "seeded.txt")
     return list(seeds)
 
 

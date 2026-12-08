@@ -84,6 +84,19 @@ def new_library_units(since, root=None):
     return out
 
 
+def _seeded(out_root):
+    """Paths (relative to the machine's output root) that a launch --seed put there (cloud.py seed_outputs ->
+    runs/<run>/seeded.txt -> $WORLDKIT_SEEDED): packing them again sends the input back (2026-12-08: an upscale
+    bench of a seeded film packed and uploaded the 1680 seeded frames, 6 GB, for 3 bench windows)."""
+    p = os.environ.get("WORLDKIT_SEEDED")
+    if not p or not out_root:
+        return set()
+    try:
+        return {x.strip() for x in open(p) if x.strip()}
+    except OSError:
+        return set()
+
+
 def pack(job_path, mode, dest=None, with_blend=False, out_root=None, since=None):
     """Pack one run (look / preview / final) of the job: returns the archive path. since (epoch s, job.py passes its
     start): the library units the run generated go in too, so later runs and videos reuse them (a job works on a
@@ -93,12 +106,19 @@ def pack(job_path, mode, dest=None, with_blend=False, out_root=None, since=None)
     if not os.path.isdir(run_dir):
         raise SystemExit(f"results: nothing to pack, {run_dir} does not exist")
     entries = []                                           # (abs path, kind, relative path)
+    seeded = _seeded(out_root)
+    left_out = 0
     for dp, _, fs in os.walk(run_dir):
         for f in fs:
             if f.endswith(SKIP) or (f.endswith(".blend") and not with_blend):
                 continue
             p = os.path.join(dp, f)
+            if seeded and os.path.relpath(p, out_root).replace(os.sep, "/") in seeded:
+                left_out += 1                              # came from a seed: already where it came from
+                continue
             entries.append((p, "run", os.path.relpath(p, run_dir)))
+    if left_out:
+        print(f"results: {left_out} seeded file(s) left out (WORLDKIT_SEEDED: they came from the laptop or a run)")
     for extra in (m.get("results") or {}).get("extra", []):
         root = os.path.normpath(os.path.join(base, extra))
         for dp, _, fs in os.walk(root):

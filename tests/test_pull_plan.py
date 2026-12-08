@@ -208,3 +208,59 @@ def test_a_library_version_is_its_own_unit_and_listing_versions_brings_their_des
     assert D.covered("library/model/zone0/v3/item.json", got) and not D.covered("library/model/zone0/v3/a.blend", got)
     assert D.covered("library/model/zone0", got)                          # the listing itself is covered
     assert D.merge(got, ["polyhaven/oak"], ["library/model/zone0/v12"]) == got + ["polyhaven/oak"]   # no re-mapping
+
+
+def test_probing_a_library_item_folder_brings_its_descriptions_not_its_versions():
+    """library._versions checks isdir(item) before listing it: the real loop room build recorded the 8 room folders
+    themselves, and the plan pulled every version again."""
+    assert D.unit("library/model/zone0") == "library/model/zone0/*/item.json"
+    assert D.units({"library/model/zone0", "library/model/zone0/v12/scene.blend"}) == \
+        ["library/model/zone0/*/item.json", "library/model/zone0/v12"]
+
+
+def test_results_leave_the_seeded_files_out(tmp_path, monkeypatch):
+    """2026-12-08: the upscale bench packed the 1680 seeded frames (6 GB) with its 3 bench windows."""
+    import tarfile
+    import results
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "job.json").write_text(json.dumps({"name": "loop", "out": "out/loop", "shots": []}))
+    root = tmp_path / "w_out"
+    fr = root / "out" / "loop" / "final" / "A" / "frames"
+    fr.mkdir(parents=True)
+    for f in range(3):
+        (fr / f"f_{f:04d}.png").write_text("seed")
+    new = root / "out" / "loop" / "final" / "A" / "upscale_bench"
+    new.mkdir()
+    (new / "compare.png").write_text("new")
+    seeded = tmp_path / "seeded.txt"
+    seeded.write_text("".join(f"out/loop/final/A/frames/f_{f:04d}.png\n" for f in range(3)))
+    monkeypatch.setenv("WORLDKIT_SEEDED", str(seeded))
+    arc = results.pack(str(proj / "job.json"), "final", out_root=str(root))
+    names = tarfile.open(arc).getnames()
+    assert any(n.endswith("upscale_bench/compare.png") for n in names)
+    assert not any("frames/f_" in n for n in names)
+    monkeypatch.delenv("WORLDKIT_SEEDED")
+    arc = results.pack(str(proj / "job.json"), "final", out_root=str(root))
+    assert sum("frames/f_" in n for n in tarfile.open(arc).getnames()) == 3          # no seed: everything
+
+
+def test_seeding_records_what_it_put_there(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORLDKIT_CLOUD_STORE_DIR", str(tmp_path / "store"))
+    monkeypatch.delenv("WORLDKIT_OUT_ROOT", raising=False)
+    try:
+        st = C.Store(C.store_conf())
+    except SystemExit:
+        pytest.skip("no rclone here")
+    proj = tmp_path / "proj"
+    final = proj / "out" / "loop" / "final"
+    (final / "A" / "frames").mkdir(parents=True)
+    for f in range(5):
+        (final / "A" / "frames" / f"f_{f:04d}.png").write_text("x")
+    (proj / "job.json").write_text("{}")
+    C.seed_outputs(st, "up", [str(final)], job_path=str(proj / "job.json"), frames="1-2")
+    runs = tmp_path / "store" / "worldkit" / "runs" / "up"
+    assert (runs / "seeded.txt").read_text() == \
+        "out/loop/final/A/frames/f_0001.png\nout/loop/final/A/frames/f_0002.png\n"
+    assert sorted(p.name for p in (runs / "out" / "out" / "loop" / "final" / "A" / "frames").iterdir()) == \
+        ["f_0001.png", "f_0002.png"]

@@ -264,6 +264,11 @@ if [[ -n "$(rclone lsf "$R/out" --max-depth 1 2>/dev/null | head -1)" ]]; then
   "${RCLONE[@]}" copy "$R/out" "$W/out" || log "WARN could not pull the earlier outputs: those frames render again"
 fi
 log "resume: $(frames) frame(s) already done"
+# files that came from --seed (cloud.py seed_outputs): already on the laptop, left out of the results archive
+if "${RCLONE[@]}" copyto "$R/seeded.txt" "$W/seeded.txt" 2>/dev/null; then
+  export WORLDKIT_SEEDED="$W/seeded.txt"
+  log "seeded: $(grep -c . "$W/seeded.txt") file(s) (not packed again)"
+fi
 
 # ---- the job, with outputs streamed out while it runs; every WK_BUDGET_EVERY s (300) the run's projected cost
 # against its budget (scripts/budget.py: warns at 80 % and 100 % by email from here, never stops the run)
