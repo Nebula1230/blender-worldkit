@@ -493,6 +493,137 @@ def launch_work(m, job_path, mode, job_args):
     return w
 
 
+def _local_twin(path, tops, roots):
+    """A file recorded on another machine -> the same file in a local checkout (its path under the recorded repo
+    top, looked up in each local root), or None."""
+    top = next((t for t in sorted(tops, key=len, reverse=True) if path.startswith(t.rstrip("/") + "/")), None)
+    if top is None:
+        return None
+    rel = os.path.relpath(path, top)
+    return next((os.path.join(r, rel) for r in roots if os.path.isfile(os.path.join(r, rel))), None)
+
+
+def record_fresh(meta, roots, env):
+    """None when a build's recorded data needs still hold for a build now, else why not: the build's files (engine
+    and project code, the scene's data files, the asset lock) hash the same in the local checkouts, and it chose
+    asset versions the same way (WORLDKIT_ASSET_VERSIONS). A record from the GPU machine maps through its repo tops."""
+    sys.path.insert(0, os.path.join(REPO, "scripts"))
+    import buildkey
+    if "data_inputs" not in meta:
+        return "no data record (a build before 2026-12-08)"
+    inp = meta.get("build_inputs") or {}
+    tops = list((inp.get("commits") or {}).keys())
+    for f, h in (inp.get("files") or {}).items():
+        local = f if os.path.isfile(f) and any(f.startswith(r + "/") for r in roots) else _local_twin(f, tops, roots)
+        if local is None:
+            if any(f.startswith(t.rstrip("/") + "/") for t in tops):
+                return f"{os.path.basename(f)} is gone"
+            continue                                        # a generated file outside the repos (the run's asset list)
+        if buildkey.file_hash(local) != h:
+            return f"{os.path.basename(f)} changed since that build"
+    then = (inp.get("env") or {}).get("WORLDKIT_ASSET_VERSIONS")
+    if then != env.get("WORLDKIT_ASSET_VERSIONS"):
+        return f"asset versions {then or 'default'} then, {env.get('WORLDKIT_ASSET_VERSIONS') or 'default'} now"
+    return None
+
+
+BUILD_MODES = ("look", "preview", "final", "probe")
+
+
+def data_plan(m, job_path, mode, job_args, env):
+    """What the machine pulls: (data units or None for everything, project inputs needed, why). 2026-12-08: every
+    run pulled the whole data folder (9.3 GB) and the project inputs, an upscale of seeded frames included.
+    No build on the machine (--after-only, --prebuilt): no data, no inputs. A build run: the union of the data units
+    the local builds of its shots recorded (scene.json "data_inputs", worldkit/datadeps.py; this mode's build first,
+    then the other modes'), when every shot has a fresh record (record_fresh); else everything."""
+    if "--after-only" in job_args:
+        return [], False, "after step only, nothing built"
+    if "--prebuilt" in job_args:
+        return [], False, "the laptop's packed build"
+    if mode not in BUILD_MODES:
+        return None, True, f"{mode} builds do not record their data"
+
+    def arg(name):
+        return job_args[job_args.index(name) + 1] if name in job_args[:-1] else None
+    base = os.path.dirname(os.path.abspath(job_path))
+    out = m.get("out", os.path.join("out", m.get("name", "job")))
+    out = out if os.path.isabs(out) else os.path.join(os.environ.get("WORLDKIT_OUT_ROOT") or base, out)
+    roots = [REPO, repo_state(job_path)["top"]]
+    only = set(arg("--only").split(",")) if arg("--only") else None
+    first = "final" if mode == "probe" else mode
+    units, why = set(), []
+    for s in m.get("shots", []):
+        if only and s["id"] not in only:
+            continue
+        got = None
+        for md in [first] + [x for x in ("final", "preview", "look") if x != first]:
+            try:
+                meta = json.load(open(os.path.join(out, md, s["id"], "scene.json")))
+            except (OSError, ValueError):
+                continue
+            r = record_fresh(meta, roots, env)
+            if r is None:
+                got = meta["data_inputs"]
+                break
+            why.append(f"{s['id']} ({md}): {r}")
+        if got is None:
+            return None, True, ("no fresh local build record: " + "; ".join(why[:3])) if why else \
+                f"shot {s['id']} has no local build (job.py --build-only records what it reads)"
+        units |= set(got)
+    from worldkit import datadeps
+    return datadeps.units(units), True, "what the local builds read"
+
+
+def model_plan(m, job_path, mode, job_args, env):
+    """(weight file names the machine pulls from the model cache, or None for the whole cache, why). The AI passes
+    of the run's after step say what they load (post/upscale.py, post/realism.py needed_files); no after step, no
+    weights. 2026-12-08: every ai machine copied the whole cache (the realism pass's Wan models with it) for a
+    SeedVR2 bench."""
+    if "--no-after" in job_args or mode != "final":
+        return [], "no after step"
+    if m.get("gpu_tasks") and "--after-only" not in job_args:
+        return None, "the job's GPU side tasks may load any model"
+    after = job_args[job_args.index("--after") + 1] if "--after" in job_args[:-1] else m.get("after", "")
+    if not after:
+        return [], "no after step"
+    project = os.path.dirname(os.path.abspath(job_path))
+    files, what = [], []
+    sys.path.insert(0, os.path.join(REPO, "post"))
+    for cmd in re.split(r"&&|;|\|\|", after):
+        cmd = cmd.replace("{repo}", REPO).replace("{project}", project).replace("{manifest_dir}", project)
+        spec = re.search(r"--spec\s+(\S+)", cmd)
+        spec = spec.group(1).strip("'\"") if spec else None
+        if "upscale.py" in cmd or "realism.py" in cmd:
+            mod = __import__("upscale" if "upscale.py" in cmd else "realism")
+            got = mod.needed_files(spec, env)
+            what.append(f"{mod.__name__}: {len(got)} file(s)")
+            files += [f for f in got if f not in files]
+        elif re.search(r"comfy|gen3d|trellis", cmd, re.I):
+            return None, f"an after step that may load any model ({cmd.strip()[:60]})"
+    return files, ", ".join(what) or "the after step loads no model"
+
+
+FRAME_FILE = re.compile(r"f_(\d+)\.(png|exr|jpg|jpeg)$", re.I)
+
+
+def seed_files(path, frames=None):
+    """The files of a local seed folder to upload (relative): all, or with frames "A-B" only the frame images in
+    that range (every other file, the shot's scene.json and records, kept)."""
+    lo, hi = (int(x) for x in frames.split("-")) if frames else (None, None)
+    out = []
+    for d, _, fs in os.walk(path):
+        for f in fs:
+            hit = FRAME_FILE.search(f)
+            if frames and hit and not lo <= int(hit.group(1)) <= hi:
+                continue
+            out.append(os.path.relpath(os.path.join(d, f), path))
+    return sorted(out)
+
+
+def seed_size_gb(path, frames=None):
+    return sum(os.path.getsize(os.path.join(path, f)) for f in seed_files(path, frames)) / 1e9
+
+
 def measured_offers(work, offers, max_hours):
     """(offers kept, speed function, hours) for rank() from measured work: offers whose card fits one render and
     that finish within 80 % of the time cap; speed = 1 / the offer's hours, so rank(hours=1) costs the whole run."""
@@ -692,28 +823,44 @@ def local_seed(path, job_path):
     return rel.replace(os.sep, "/")
 
 
-def seed_outputs(st, run, seeds, dry=False, job_path=None):
+def seed_outputs(st, run, seeds, dry=False, job_path=None, frames=None):
     """Copy earlier outputs into this run's (in order: a later seed wins for the same file), so its machine starts
     with them: job.py skips frames on disk, and --after-only works on them. A seed is an earlier run (copied
     storage-side) or a local folder of the job's output tree, e.g. out/<name>/final of a fetched run (uploaded to the
-    same place under the run's outputs). Returns the seeds."""
+    same place under the run's outputs). frames "A-B": a local seed's frame images in that range only (the machine
+    downloads what the run reads: an upscale bench needs one window, not the whole film). Returns the seeds."""
     plan = []
     for sd in seeds:
         if os.path.isdir(sd):
             job_path or die(f"--seed {sd}: a local seed needs the job (not with --resume)")
             rel = local_seed(sd, job_path)
-            plan.append((sd, os.path.abspath(sd), st.path("runs", run, "out", rel), f"{sd} -> runs/{run}/out/{rel}"))
+            files = seed_files(sd, frames) if frames else None
+            plan.append((sd, os.path.abspath(sd), st.path("runs", run, "out", rel),
+                         f"{sd} -> runs/{run}/out/{rel}" + (f" ({len(files)} files, frames {frames})" if files else ""),
+                         files))
             continue
+        if frames:
+            die(f"--seed-frames applies to local seed folders, not to run {sd}")
         if not st.exists("runs", sd, "run.json"):
             die(f"--seed {sd}: no such run in storage (nor a local folder; a fetched run's storage is purged: seed "
                 "its local output folder instead)")
         if not st.exists("runs", sd, "out"):
             die(f"--seed {sd}: that run has no outputs")
-        plan.append((sd, st.path("runs", sd, "out"), st.path("runs", run, "out"), f"runs/{sd}/out -> runs/{run}/out"))
-    for _sd, src, dst, what in plan:
+        plan.append((sd, st.path("runs", sd, "out"), st.path("runs", run, "out"), f"runs/{sd}/out -> runs/{run}/out",
+                     None))
+    for _sd, src, dst, what, files in plan:
         print(f"== seed: {what}" + (" (dry run)" if dry else ""))
-        if not dry:
+        if dry:
+            continue
+        if files is None:
             st.copy(src, dst)
+            continue
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
+            fh.write("\n".join(files) + "\n")
+        try:
+            st.copy(src, dst, extra=["--files-from", fh.name])
+        finally:
+            os.unlink(fh.name)
     return list(seeds)
 
 
@@ -1162,13 +1309,30 @@ def cmd_launch(a):
                                    dry=a.dry_run))
         from worldkit import config
         excl = a.data_exclude if a.data_exclude is not None else DEFAULT_DATA_EXCLUDE
-        down_gb = img_gb + du_gb([config.DATA], excl) + du_gb([s for s, _ in items])
+        # the machine pulls only what this run reads (data_plan): no data or inputs for an after step or a laptop
+        # build, the units the local builds recorded for a build run, everything only when nothing tells
+        plan, needs_inputs, why = data_plan(m, job_path, mode, job_args + (["--prebuilt"] if a.prebuilt else []),
+                                            job_env(a.env))
+        data_gb = du_gb([config.DATA], excl) if plan is None else du_gb([os.path.join(config.DATA, u) for u in plan])
+        in_gb = du_gb([s for s, _ in items]) if needs_inputs else 0.0
+        seed_gb = sum(seed_size_gb(sd, a.seed_frames) for sd in (a.seed or []) if os.path.isdir(sd))
+        print(f"   pulls   data {'everything' if plan is None else f'{len(plan)} unit(s)'} ({data_gb:.1f} GB: {why}), "
+              f"inputs {'yes' if needs_inputs else 'no'} ({in_gb:.1f} GB)"
+              + (f", local seeds {seed_gb:.1f} GB" if seed_gb else ""))
+        models, mwhy = model_plan(m, job_path, mode, job_args, job_env(a.env)) if a.target == "ai" else ([], "")
+        if a.target == "ai":
+            print(f"   models  {'the whole cache' if models is None else ', '.join(models) or 'none'} ({mwhy})")
+        down_gb = img_gb + data_gb + in_gb + seed_gb
         spec = {"run": run, "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                 "image": image, "mode": mode, "job": os.path.relpath(job_path, proj["top"]), "job_args": job_args,
                 "engine": {k: eng[k] for k in ("dir", "branch", "commit")},
                 "project": {k: proj[k] for k in ("dir", "branch", "commit")},
                 "data_prefix": DATA_PREFIX, "inputs_prefix": f"projects/{m['name']}/inputs", "inputs_root": root_rel,
-                "max_hours": a.max_hours, "down_gb": round(down_gb, 2)}
+                "max_hours": a.max_hours, "down_gb": round(down_gb, 2), "inputs": needs_inputs}
+        if plan is not None:
+            spec["data"] = plan                     # cloud_boot.sh pulls these units only (absent: everything)
+        if models is not None:
+            spec["models"] = models                 # model cache files to pull (absent: the whole cache)
         env = job_env(a.env)
         if env:
             spec["env"] = env
@@ -1195,7 +1359,7 @@ def cmd_launch(a):
             spec["job_args"] = job_args
             spec["prebuilt"] = upload_prebuilt(st, run, pre, a.prebuilt, a.dry_run)
         if a.seed:
-            spec["seeds"] = seed_outputs(st, run, a.seed, a.dry_run, job_path)
+            spec["seeds"] = seed_outputs(st, run, a.seed, a.dry_run, job_path, a.seed_frames)
         if not a.dry_run:
             st.put_text(json.dumps(spec, indent=1), "runs", run, "run.json")
 
@@ -1691,6 +1855,9 @@ def main(argv=None):
                     help="start from this earlier run's outputs, or a local folder of the job's output tree (e.g. "
                          "out/<name>/final of a fetched run: uploaded) (repeatable, later wins): frames on disk are "
                          "skipped; with -- --after-only, only the manifest's after step runs on them")
+    la.add_argument("--seed-frames", metavar="A-B",
+                    help="with a local --seed folder: upload only the frame images numbered A to B (the rest of the "
+                         "folder is kept), e.g. 0-120 for an upscale bench's first window")
     la.add_argument("--env", metavar="K=V", action="append", default=[],
                     help="an environment variable for the job on the machine (repeatable), e.g. "
                          "WORLDKIT_UPSCALE_BENCH=3b,7b: stored in run.json in the bucket, so never a key or password")

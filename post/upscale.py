@@ -61,6 +61,19 @@ def log(*a):
 
 
 # ------------------------------------------------------------------ settings and plan
+def needed_files(spec=None, env=None):
+    """The weight files this pass loads in a run (cloud.py launch: the machine pulls only these from the model
+    cache): the VAE and the chosen model, every bench model with WORLDKIT_UPSCALE_BENCH, none when the spec does not
+    opt in."""
+    env = os.environ if env is None else env
+    bench = env.get("WORLDKIT_UPSCALE_BENCH")
+    if bench:
+        return [VAE] + [MODELS[m] for m in bench.split(",") if m in MODELS]
+    if spec and "upscale" not in json.load(open(spec)):
+        return []
+    return [VAE, MODELS[settings(spec)["model"]]]
+
+
 def settings(spec=None, **over):
     """DEFAULTS < the spec's "upscale" section < the command line (values not None)."""
     sec = {}
@@ -195,6 +208,17 @@ def source_of(shot_dir):
     """(folder, [names]) a shot is upscaled from: what its grade would read without the upscale."""
     d = reelpost.pick_frames(shot_dir)
     return d, (reelpost.frames_in(d) if os.path.isdir(d) else [])
+
+
+def film_frames(shot_dir, present):
+    """Frames the whole shot has (its scene.json range on its step), not only those on disk: a bench machine is
+    seeded with one window (cloud.py --seed-frames) and must still price the whole video. Falls back to present."""
+    try:
+        meta = json.load(open(os.path.join(shot_dir, "scene.json")))
+        step = max(1, int(meta.get("frame_step") or 1))
+        return max(present, (int(meta["frame_end"]) - int(meta["frame_start"])) // step + 1)
+    except (OSError, ValueError, KeyError, TypeError):
+        return present
 
 
 def png_size(path):
@@ -376,7 +400,7 @@ def bench(a, s, shots, url, serve_ns, comfy, gpu, ffmpeg):
     """The first window of the first shot with each model: seconds per frame, whole-video cost, a comparison crop."""
     sid, d = shots[0]
     price = float(os.environ.get("WK_PRICE") or 0)
-    total = sum(len(source_of(dd)[1]) for _, dd in shots)
+    total = sum(film_frames(dd, len(source_of(dd)[1])) for _, dd in shots)
     src, names = source_of(d)
     w, h = target_size(*png_size(os.path.join(src, names[0])), int(s["height"]))
     rows, crops = [], []

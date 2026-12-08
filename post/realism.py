@@ -350,6 +350,16 @@ def _library():
     return library
 
 
+def needed_files(spec=None, env=None):
+    """The weight files this pass may load (cloud.py launch: the machine pulls only these from the model cache): the
+    text encoder, the VAE, every candidate model (the run picks one per card at its start) and the speed-up LoRA."""
+    out = [CLIP, VAE]
+    for m in MODELS.values():
+        out += [u for u in m["unet"] if u not in out]
+    out += [a["lora"] for a in ACCEL.values() if a["lora"] not in out]
+    return out
+
+
 def settings_for(sec, sid):
     """Merged settings of one shot (see the module docstring for the order)."""
     s = copy.deepcopy(DEFAULTS)

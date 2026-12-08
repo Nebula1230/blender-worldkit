@@ -99,7 +99,13 @@ self_destroy() {   # the log is uploaded once more first: nothing after the DELE
 }
 models_in() {    # the cached model files into ComfyUI before the job: its setup then finds them ("have ...")
   [[ -d "$COMFY_MODELS" ]] || return 0
-  "${RCLONE[@]}" copy "$WK_MODEL_CACHE" "$COMFY_MODELS" "${MODEL_FILES[@]}" \
+  local want=("${MODEL_FILES[@]}")
+  if [[ -n "${MODELS_PLAN:-}" ]]; then   # only the files the run's passes load (run.json "models", cloud.py model_plan)
+    [[ -s "$MODELS_PLAN" ]] || { log "model cache: the run loads no model"; return 0; }
+    want=()
+    while read -r f; do [[ -n "$f" ]] && want+=(--include "/$f" --include "**/$f"); done < "$MODELS_PLAN"
+  fi
+  "${RCLONE[@]}" copy "$WK_MODEL_CACHE" "$COMFY_MODELS" "${want[@]}" \
     && log "model cache: ComfyUI models now $(du -sh "$COMFY_MODELS" 2>/dev/null | cut -f1)" \
     || log "model cache: not reachable (the setup downloads what it needs)"
   # the realism pass's measured speed per card, shared: a known card skips calibrating, launch ranks cards by it
@@ -197,6 +203,17 @@ args = d["job_args"]
 for k, flag in (("EVERY", "--every"), ("ONLY", "--only")):     # the budget check counts the frames this job wants
     v[k] = args[args.index(flag) + 1] if flag in args[:-1] else ""
 v["NO_RENDER"] = "1" if "--after-only" in args else ""        # ... and none when the job only runs its after step
+v["INPUTS"] = "1" if d.get("inputs", True) else ""            # what to pull (cloud.py data_plan): project inputs,
+v["DATA_PLAN"] = ""                                            # and the data units (absent: the whole data folder)
+if "data" in d:
+    v["DATA_PLAN"] = sys.argv[1] + ".data"
+    with open(v["DATA_PLAN"], "w") as fh:
+        fh.write("".join(u + "\n" for u in d["data"]))
+v["MODELS_PLAN"] = ""                                          # model cache files (absent: all of them)
+if "models" in d:
+    v["MODELS_PLAN"] = sys.argv[1] + ".models"
+    with open(v["MODELS_PLAN"], "w") as fh:
+        fh.write("".join(f + "\n" for f in d["models"]))
 for k, x in v.items():
     print(f"{k}={shlex.quote(str(x))}")
 for k, x in (d.get("env") or {}).items():                        # cloud.py launch --env K=V: for the job
@@ -216,12 +233,29 @@ clone() {   # side dir branch sha
 clone engine "$ENGINE" "$ENGINE_BRANCH" "$ENGINE_SHA"
 clone project "$PROJECT" "$PROJECT_BRANCH" "$PROJECT_SHA"
 
-# ---- data and inputs
+# ---- data and inputs: only what the run reads (run.json "data" / "inputs", cloud.py data_plan). 2026-12-08: every
+# run pulled the whole data folder (9.3 GB) and the inputs, an upscale of seeded frames included
 status data "engine data and project inputs"
 mkdir -p "${WORLDKIT_DATA:?}" "$PROJECT/$INPUTS_ROOT"
-"${RCLONE[@]}" copy "wk:$WK_BUCKET/$DATA_PREFIX" "$WORLDKIT_DATA" || finish 4
-"${RCLONE[@]}" copy "wk:$WK_BUCKET/$INPUTS_PREFIX" "$PROJECT/$INPUTS_ROOT" || finish 4
-log "data in $WORLDKIT_DATA ($(du -sh "$WORLDKIT_DATA" | cut -f1)), inputs in $PROJECT/$INPUTS_ROOT"
+pull_data_all() { "${RCLONE[@]}" copy "wk:$WK_BUCKET/$DATA_PREFIX" "$WORLDKIT_DATA" || finish 4; }
+if [[ -n "$DATA_PLAN" ]]; then
+  if [[ -s "$DATA_PLAN" ]]; then           # a unit is a file or a folder: both rules, then nothing else
+    { while read -r u; do [[ -n "$u" ]] && printf '+ /%s\n+ /%s/**\n' "$u" "$u"; done < "$DATA_PLAN"; echo '- **'; } \
+      > "$DATA_PLAN.filter"
+    "${RCLONE[@]}" copy "wk:$WK_BUCKET/$DATA_PREFIX" "$WORLDKIT_DATA" --filter-from "$DATA_PLAN.filter" || finish 4
+  fi
+  export WORLDKIT_DATA_PARTIAL=1 WORLDKIT_DATA_PLAN="$DATA_PLAN"   # a build outside the plan stops: DATA MISSING
+  log "data: $(grep -c . "$DATA_PLAN" || true) unit(s) of the run's plan ($(du -sh "$WORLDKIT_DATA" | cut -f1))"
+else
+  pull_data_all
+  log "data: everything ($(du -sh "$WORLDKIT_DATA" | cut -f1))"
+fi
+if [[ -n "$INPUTS" ]]; then
+  "${RCLONE[@]}" copy "wk:$WK_BUCKET/$INPUTS_PREFIX" "$PROJECT/$INPUTS_ROOT" || finish 4
+  log "inputs in $PROJECT/$INPUTS_ROOT"
+else
+  log "inputs: not needed (nothing is built)"
+fi
 models_in
 
 # ---- resume: whatever an earlier start of this run already pushed
@@ -250,8 +284,22 @@ SYNC_PID=$!
 status running "job.py $JOB_REL ${JOB_ARGS[*]}"
 now > "$W/job_started"   # the run-end email: the setup before it (boot, image, data) is paid time with no work
 cd "$PROJECT" || finish 5
-WORLDKIT_OUT_ROOT="$W/out" timeout --signal=INT --kill-after=300 "${MAX_HOURS}h" \
-  python3 "$ENGINE/scripts/job.py" "$JOB" "${JOB_ARGS[@]}" > >(tee -a "$W/job.log") 2>&1
+run_job() {
+  WORLDKIT_OUT_ROOT="$W/out" timeout --signal=INT --kill-after=300 "${MAX_HOURS}h" \
+    python3 "$ENGINE/scripts/job.py" "$JOB" "${JOB_ARGS[@]}" > >(tee -a "$W/job.log") 2>&1
+}
+run_job
 code=$?
+# a build touched data outside the plan (worldkit/datadeps.py check_partial): pull everything, run again (the frames
+# done stay; the build redoes with the data it needs) rather than render a scene that fell back on something
+if [[ -n "${WORLDKIT_DATA_PARTIAL:-}" ]] && grep -rqs "DATA MISSING" "$W/job.log" "$W/out"; then
+  log "a build needed data outside the run's plan ($(grep -rhos 'DATA MISSING.*' "$W/job.log" "$W/out" | head -1)):"\
+" pulling the whole data folder and running the job again"
+  status data "the whole data folder (the plan missed some)"
+  pull_data_all
+  unset WORLDKIT_DATA_PARTIAL WORLDKIT_DATA_PLAN
+  run_job
+  code=$?
+fi
 [[ $code == 124 ]] && log "stopped at the time cap ($MAX_HOURS h): cloud.py launch --resume $WK_RUN continues it"
 finish "$code"
