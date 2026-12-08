@@ -469,14 +469,17 @@ def _ts(x):
     return datetime.datetime.fromisoformat(str(x).replace("Z", "+00:00")).timestamp()
 
 
-def bill(rec, status=None, now=None):
+def bill(rec, status=None, now=None, finished=False):
     """Estimated cost of a run from its rental record and its heartbeat: {hours, compute, bandwidth, storage, total}.
-    Ends at the machine's own end time, else the time it was destroyed, else now (still running)."""
+    Ends at the machine's own end time, else the time it was destroyed, else (finished: the run is DONE / FAILED or
+    its machine is gone) its last heartbeat, else now (still running). 2026-12-08: the guard slept with the laptop,
+    the last heartbeat had no end time, and status billed a 1.7 h run until the next morning ($11.63 for $2.81)."""
     p = rec.get("pricing") or {}
     t0 = _ts(rec.get("rented"))
     if t0 is None or not p:
         return None
-    t1 = _ts((status or {}).get("ended")) or _ts(rec.get("ended")) or (now if now is not None else time.time())
+    t1 = _ts((status or {}).get("ended")) or _ts(rec.get("ended")) or \
+        (_ts((status or {}).get("time")) if finished else None) or (now if now is not None else time.time())
     h = max(0.0, (t1 - t0) / 3600)
     compute = h * float(p.get("price") or 0)
     bandwidth = (float(p.get("down_gb") or 0) * float(p.get("inet_down_cost") or 0)
@@ -1344,6 +1347,7 @@ def cmd_status(a):
     rec = load_runs().get(run, {})
     s = json.loads(st.cat("runs", run, "status.json") or "null")
     done = "DONE" if st.exists("runs", run, "DONE") else "FAILED" if st.exists("runs", run, "FAILED") else None
+    gone = False
     local = None
     if not s and rec.get("fetched"):
         try:
@@ -1365,7 +1369,9 @@ def cmd_status(a):
                 vast.destroy(rec["instance"])
         else:
             print(f"instance {rec['instance']}: gone")
-    b = (rec.get("bill") if rec.get("ended") else bill(rec, s)) if rec.get("pricing") else None
+            gone = True
+    b = (rec.get("bill") if rec.get("ended") else bill(rec, s, finished=bool(done) or gone)) \
+        if rec.get("pricing") else None
     if b:
         print(f"bill {'(final) ' if rec.get('ended') else 'so far '}~${b['total']:.2f}: {b['hours']:.2f} h compute "
               f"${b['compute']:.2f} + bandwidth ${b['bandwidth']:.2f} + disk ${b['storage']:.2f}"

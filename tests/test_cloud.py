@@ -957,3 +957,13 @@ def test_an_outbid_machine_reads_paused_and_is_waited_for():
     a, why, _ = C.watch_decision(_rec(bid=0.22), st, None, "paused", T0 + 50 * 60, grace_min=0)
     assert a == "wait" and "paused by the host" in why
     assert C.watch_decision(_rec(), st, None, "exited", T0 + 50 * 60, grace_min=0)[0] == "destroy"
+
+
+def test_a_finished_runs_bill_ends_at_its_last_heartbeat():
+    # 2026-12-08: the guard slept with the laptop; the last heartbeat had no end time and status billed a 1.7 h run
+    # until the next morning ($11.63 for $2.81)
+    beat = {"time": _iso(T0 + 1.7 * 3600), "phase": "running"}
+    assert C.bill(_rec(), beat, now=T0 + 7 * 3600, finished=True)["hours"] == pytest.approx(1.7)
+    assert C.bill(_rec(), beat, now=T0 + 7 * 3600)["hours"] == pytest.approx(7.0)          # still running: up to now
+    assert C.bill(_rec(), dict(beat, ended=_iso(T0 + 1.8 * 3600)), now=T0 + 7 * 3600,
+                  finished=True)["hours"] == pytest.approx(1.8)                            # its own end time wins
