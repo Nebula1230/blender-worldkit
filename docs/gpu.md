@@ -103,7 +103,18 @@ share / its CPU's per-core speed) against an RTX 4090 on a current desktop CPU (
 medians; `CPU_CORE`, by CPU model, since Vast's cpu_ghz is unreliable), the run's hours are `--hours` / that speed,
 and offers are ranked by $ for the whole run; one too slow (under the profile's `min_speed`, or past 80 % of
 `--max-hours`) is dropped. A 4090 on a 2016 Xeon wins a render and loses a review to a slower card on a current CPU.
-`--gpu`, `--min-vram`, `--min-ram`, `--min-cpus` still override. The offers table shows each one's speed and CPU.
+`--gpu`, `--min-vram`, `--min-ram`, `--min-cpus` still override. The offers table shows each one's hours and CPU.
+
+**A render measured before is costed from its measurements** (final / preview / look without `--hours`;
+`costplan.measured_work`, `cloud.offer_hours`): the job's local outputs of the same mode (a probe writes into
+`final/`) give each shot's seconds per frame split into GPU (path tracing + denoise) and CPU (sync, BVH, saving), its
+memory per render and the card that measured it. On each offer, renders per card come from job.py's own fit
+(`gpuplan.renders_alone`: VRAM budget, cores, RAM); per card the GPU part (scaled by the card's speed) is the floor
+and the CPU part overlaps it once two renders share the card: hours = max(gpu, (gpu + cpu) / renders per card) /
+cards. Offers whose card cannot hold one render, or that would pass 80 % of `--max-hours`, are dropped; the rest are
+ranked by $ for the whole run, and launch prints `== this run: ~H h ... ~$X` before renting. Checked on the loop
+room (1680 frames, 12.8 s GPU + 13 s CPU on a 4090, 8.8 GB per render): 4 x 4090 = 1.5 h (measured 1.5 h of
+rendering), 1 x 4080 = 14.6 h (one render per card). A `--quality` other than the measured one is warned about.
 On the machine, the review sheet then fills the card on its own: `assets.py sheet --jobs auto` adds Blender
 workers on one shared queue while the measured VRAM and RAM hold one more (docs/modules.md, the asset stage),
 so one worker's loading and syncing overlaps another's rendering.

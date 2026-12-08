@@ -446,6 +446,76 @@ def work_speed(profile, offer):
     return 1.0 / (pr["gpu"] / g + pr["cpu"] / c)
 
 
+def offer_hours(work, offer):
+    """(hours, renders per card) the measured work (costplan.measured_work) takes on an offer, or (None, 0) when one
+    render does not fit its card. Renders per card come from job.py's own fit (gpuplan.renders_alone: VRAM budget per
+    card, then CPU cores and RAM); the frames split over the machine's cards. Per card, the GPU part (scaled by the
+    card's Cycles speed vs the card that measured it) is the floor, and the CPU part overlaps it when two or more
+    renders share the card: max(gpu, (gpu + cpu) / renders). 2026-12-08, 4 x RTX 4090, 2 renders per card:
+    12.8 s GPU + 13.0 s CPU per frame -> 1.5 h for 1680 frames, measured 1.5 h of rendering."""
+    import gpuplan
+    n = max(1, int(offer.get("num_gpus") or 1))
+    hw = {"gpus": [{"index": i, "name": str(offer.get("gpu_name") or ""), "vram_mb": float(offer.get("gpu_ram") or 0),
+                    "used_mb": 0} for i in range(n)],
+          "cpu_cores": float(offer.get("cpu_cores_effective") or offer.get("cpu_cores") or 1),
+          "ram_free_mb": float(offer.get("cpu_ram") or 0)}
+    renders = n
+    if work.get("need_mb"):
+        fit = gpuplan.renders_alone(work["need_mb"], hw, pinned=True)
+        if not any(fit["fits"].values()):
+            return None, 0
+        renders = fit["renders"]
+    per_card = max(1.0, renders / n)
+    ref = gpu_speed({"gpu_name": work.get("card") or "RTX 4090"})[0] or 1.0
+    g_ratio = gpu_speed(offer)[0] / ref
+    if g_ratio <= 0:
+        return None, 0
+    g = work["gpu_s"] / g_ratio
+    return max(g, (g + work["cpu_s"]) / per_card) / n / 3600, per_card
+
+
+def launch_work(m, job_path, mode, job_args):
+    """costplan.measured_work for a launch of `mode` from the job's local outputs (fetched earlier runs; a probe
+    writes into final/), with the job args' --every and --only. None: nothing measured yet."""
+    if mode not in ("final", "preview", "look"):
+        return None
+    def arg(name):
+        return job_args[job_args.index(name) + 1] if name in job_args[:-1] else None
+    import costplan
+    out = m.get("out", os.path.join("out", m.get("name", "job")))
+    out = out if os.path.isabs(out) else os.path.join(os.environ.get("WORLDKIT_OUT_ROOT")
+                                                      or os.path.dirname(os.path.abspath(job_path)), out)
+    only = set(arg("--only").split(",")) if arg("--only") else None
+    w = costplan.measured_work(m, [os.path.join(out, mode)], mode, int(arg("--every")) if arg("--every") else None,
+                               only)
+    if w and arg("--quality") and w.get("quality") and arg("--quality") != w["quality"]:
+        w["warning"] = f"timing measured at {w['quality']}, this run renders at {arg('--quality')}"
+    return w
+
+
+def measured_offers(work, offers, max_hours):
+    """(offers kept, speed function, hours) for rank() from measured work: offers whose card fits one render and
+    that finish within 80 % of the time cap; speed = 1 / the offer's hours, so rank(hours=1) costs the whole run."""
+    oh = {id(o): offer_hours(work, o)[0] for o in offers}
+    need = (work.get("need_mb") or 0) / 1024
+    print(f"== measured work: {work['frames']} frames, {work['gpu_s'] / 3600:.1f} h GPU + {work['cpu_s'] / 3600:.1f} h "
+          f"CPU on {work.get('card') or 'an unknown card'} at {work.get('quality') or '?'}, {need:.1f} GB per render"
+          + (f"; not measured (counted at the mean): {', '.join(work['unknown'])}" if work.get("unknown") else ""))
+    if work.get("warning"):
+        print(f"   WARNING: {work['warning']}: the hours below are off by the quality's difference")
+    fit = [o for o in offers if oh[id(o)] is not None]
+    if not fit:
+        die(f"no offer's card fits one render (~{need:.1f} GB measured per render): --min-vram {need * 1.15:.0f}")
+    keep = [o for o in fit if oh[id(o)] <= 0.8 * max_hours]
+    if not keep:
+        die(f"every offer needs more than 80 % of --max-hours {max_hours:g} (fastest ~{min(oh[id(o)] for o in fit):.1f} h)"
+            ": more cards (--gpus N), a faster --quality, or a higher --max-hours")
+    if len(keep) < len(offers):
+        print(f"== {len(offers) - len(keep)} offer(s) dropped: a render does not fit the card, or the run would pass "
+              f"80 % of --max-hours {max_hours:g}")
+    return keep, (lambda o: 1.0 / max(1e-6, oh[id(o)])), 1.0
+
+
 def profile_offers(profile, offers, hours, max_hours):
     """Offers fast enough for a profile: work speed at least its min_speed and the run's hours on it within 80 % of
     the machine's time cap. Returns (kept, speed function, a one-line summary per card)."""
@@ -1151,18 +1221,31 @@ def cmd_launch(a):
         speed = realism_ranker(st, offers) if len({o.get("gpu_name") for o in offers}) > 1 else None
     else:
         speed = work
+    # a render run measured before (probe, earlier final or preview): hours per offer from its measured seconds and
+    # memory per render, so the ranking, the time cap check and the printed cost are this run's, not 1 h guesses
+    measured = launch_work(m, job_local, mode, job_args) if (profile == "render" and a.hours is None
+                                                              and not a.resume) else None
+    if measured:
+        offers, speed, hours = measured_offers(measured, offers, a.max_hours)
     ranked = rank(offers, hours, down_gb, a.up_gb, a.disk, a.interruptible, speed)
-    print(f"== offers for: {query}   (estimate for {hours:g} h on the reference machine / the offer's speed, "
-          f"{down_gb:.1f} GB in, {a.up_gb:g} GB out)")
-    print("   id          gpu              $/h     speed  est $   rel    down Mb/s  $/GB in  cpu                       where")
+    print(f"== offers for: {query}   (" + ("hours from the measured work" if measured else
+                                         f"estimate for {hours:g} h on the reference machine / the offer's speed")
+          + f", {down_gb:.1f} GB in, {a.up_gb:g} GB out)")
+    print("   id          gpu              $/h     est h  est $   rel    down Mb/s  $/GB in  cpu                       where")
     for o in ranked[:8]:
         sp_ = speed(o) if speed else 1.0
         print(f"   {o.get('id'):<11} {str(o.get('gpu_name'))[:16]:<16} {float(o.get('dph_total') or 0):<7.3f} "
-              f"{sp_:<6.2f} {estimate(o, hours / max(0.05, sp_), down_gb, a.up_gb, a.disk, a.interruptible):<7.2f} "
+              f"{hours / max(0.05, sp_):<6.2f} "
+              f"{estimate(o, hours / max(0.05, sp_), down_gb, a.up_gb, a.disk, a.interruptible):<7.2f} "
               f"{float(o.get('reliability2') or o.get('reliability') or 0):<6.3f} {float(o.get('inet_down') or 0):<10.0f} "
               f"{float(o.get('inet_down_cost') or 0):<8.4f} {str(o.get('cpu_name') or '').strip()[:25]:<25} "
               f"{o.get('geolocation', '')}")
     best = ranked[0]
+    if measured:
+        h_best, k_best = offer_hours(measured, best)
+        print(f"== this run: ~{h_best:.1f} h of rendering on {int(best.get('num_gpus') or 1)} x {best.get('gpu_name')} "
+              f"({k_best:g} render(s) per card), ~${estimate(best, h_best, down_gb, a.up_gb, a.disk, a.interruptible):.2f}"
+              f" + boot and build")
     bid = None
     if a.interruptible:
         bid = round(float(best.get("min_bid") or best.get("dph_total") or 0) * (1 + a.bid_margin), 4)

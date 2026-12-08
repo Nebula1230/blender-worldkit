@@ -114,6 +114,60 @@ def per_frame(recs):
     return None, "no timing"
 
 
+def _median(xs):
+    xs = [x for x in xs if x is not None]
+    return statistics.median(xs) if xs else None
+
+
+def measured_work(manifest, dirs, mode="final", every=None, only=None):
+    """What a NEW run of `mode` will render, from what earlier runs measured (cloud.py launch ranks offers with it;
+    2026-12-07: a final was rented on a card that fits one render and took 18 h, and nothing said so before):
+    {"frames", "gpu_s", "cpu_s", "need_mb", "card", "quality", "measured", "unknown"} or None when no shot has
+    frame records. gpu_s / cpu_s are the frames' total seconds of path tracing + denoise (trace_s, the GPU) and of
+    everything else (scene sync, BVH, compositing, saving: the CPU), medians of the steady frames per shot; shots
+    not measured take the mean of the measured ones. need_mb is the largest MiB per render (gpuplan.shot_need:
+    measured > build estimate > label); card is the GPU that measured it. Every wanted frame counts: a new run
+    starts from nothing."""
+    import gpuplan
+    m = manifest if isinstance(manifest, dict) else _load(manifest, {})
+    rows, need, card, quality = [], None, None, None
+    for s in m.get("shots", []):
+        sid = s["id"]
+        if only and sid not in only:
+            continue
+        recs, meta, hist = {}, {}, {}
+        for d in dirs:
+            sd = os.path.join(d, sid)
+            got = records(sd)
+            if got:
+                recs = got
+            mt = _load(os.path.join(sd, "scene.json"), {})
+            if mt:
+                meta, hist = mt, gpuplan.load_history(sd).get(gpuplan.history_key(sd, mt), {})
+        want = wanted_frames(mode, s, m, shot_range(s, dirs), every)
+        steady = [r for r in recs.values() if not r.get("first")] or list(recs.values())
+        total = _median([r.get("total_s") for r in steady])
+        gpu = _median([r.get("trace_s") for r in steady])
+        if total is not None and gpu is None:
+            gpu = total                                    # no phase split recorded: all of it counts as GPU
+        rows.append((sid, len(want), gpu, None if total is None else max(0.0, total - gpu)))
+        mb, _ = gpuplan.shot_need(meta, hist, s)
+        if mb and (need is None or mb > need):
+            need = mb
+        card = card or (meta.get("vram_measured") or {}).get("gpu") or hist.get("gpu") or meta.get("gpu")
+        quality = quality or meta.get("quality")
+    known = [(g, c) for _, _, g, c in rows if g is not None]
+    if not known:
+        return None
+    mg, mc = statistics.mean(g for g, _ in known), statistics.mean(c for _, c in known)
+    return {"frames": sum(n for _, n, _, _ in rows),
+            "gpu_s": sum(n * (mg if g is None else g) for _, n, g, _ in rows),
+            "cpu_s": sum(n * (mc if c is None else c) for _, n, _, c in rows),
+            "need_mb": need, "card": card, "quality": quality,
+            "measured": [sid for sid, _, g, _ in rows if g is not None],
+            "unknown": [sid for sid, _, g, _ in rows if g is None]}
+
+
 def vram_mb(shot_dir):
     for f in ("workers.json", os.path.join("queue", "status.json")):     # finished shot / one still rendering
         wk = _load(os.path.join(shot_dir, f), {})
